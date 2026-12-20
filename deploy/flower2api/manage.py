@@ -35,8 +35,9 @@ from tui_capacity import tui_process_override
 from native_release_record import IMAGE_LABEL
 from native_sender import prewarm_account_id, stage_asset
 from agy_auth import (
-    CANDIDATE_BACKENDS, CANDIDATE_LABEL, CANDIDATE_VERSION, TUI_BACKEND, auth_asset_identity,
-    native_candidate_asset_identity, stage_native_candidate,
+    CANDIDATE_161_LABEL, CANDIDATE_BACKENDS, CANDIDATE_LABEL, CANDIDATE_VERSION, TUI_BACKEND, auth_asset_identity,
+    native_161_candidate_asset_identity, native_candidate_asset_identity, stage_native_161_candidate,
+    stage_native_candidate,
 )
 from cpu_resources import default_cpu_limits
 from cli_telemetry_policy import cli_telemetry_mode
@@ -109,6 +110,8 @@ def inspect_images(values: dict) -> dict:
     values["V3_RELEASE"] = manifest["release"]
     agy_asset = auth_asset_identity(manifest.get('agy_auth'))
     candidate = native_candidate_asset_identity(manifest.get('agy_native_candidate'), builtin=manifest.get('agy_auth'))
+    candidate_161 = native_161_candidate_asset_identity(
+        manifest.get('agy_native_161_candidate'), builtin=manifest.get('agy_auth'))
     for role in ("control", "account"):
         name = values[f"V3_{role.upper()}_IMAGE"]
         if name.endswith(":latest") or ":v3-" not in name:
@@ -130,6 +133,8 @@ def inspect_images(values: dict) -> dict:
                 raise ValueError('账号镜像AGY制品身份与清单不符')
         if role == 'account' and candidate is not None and TUI_BACKEND not in (labels.get(CANDIDATE_LABEL) or '').split(','):
             raise ValueError('账号镜像缺少固定 AGY 1.5.20 候选执行能力')
+        if role == 'account' and candidate_161 is not None and TUI_BACKEND not in (labels.get(CANDIDATE_161_LABEL) or '').split(','):
+            raise ValueError('账号镜像缺少固定 AGY 1.6.1 候选执行能力')
         if manifest["layout_version"] == 2 and labels.get("vibebench.isolation-version") != "2":
             raise ValueError("联合镜像缺少三角色隔离能力")
         if manifest.get('credential_ownership_protocol') == 1 and labels.get('vibebench.credential-ownership-protocol') != '1':
@@ -624,6 +629,7 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
         native_runtime = stage_asset(snapshot / "native-runtime/ccrb-runtime")
         runtime_identity = {name: value for name, value in native_runtime.items() if name != 'version'}
         agy_auth, candidate = stage_native_candidate(snapshot / 'agy-native-candidate', agy_candidate_version)
+        candidate_161 = stage_native_161_candidate(snapshot / 'agy-native-candidate') if candidate else None
         registration = version_file.parent / 'agy-registration'
         registration.mkdir()
         if candidate:
@@ -676,6 +682,8 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
                 "--build-arg", f"V3_GATEWAY_REV={gateway}",
                 "--build-arg", f"V3_AGY_NATIVE_CANDIDATE_SHA256={candidate['sha256'] if candidate else ''}",
                 "--build-arg", f"V3_AGY_NATIVE_CANDIDATE_BACKENDS={CANDIDATE_BACKENDS if candidate else ''}",
+                "--build-arg", f"V3_AGY_NATIVE_161_SHA256={candidate_161['sha256'] if candidate_161 else ''}",
+                "--build-arg", f"V3_AGY_NATIVE_161_BACKENDS={CANDIDATE_BACKENDS if candidate_161 else ''}",
                 "-t", reference, str(snapshot)]
         if build_commands['control'][:2] == ['docker', 'buildx']:
             # 两个封装只共享只读快照与编译产物，同一 builder 内并发可缩短关键路径；普通 Docker 保持串行。
@@ -708,7 +716,8 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
         json.dump({"schema": 3, "bridge_protocol": 1, "credential_ownership_protocol": 1, "system_update_protocol": 1, "layout_version": 2, "default_cli_version": "2.1.293",
             "release": release, "parent_revision": parent, "gateway_revision": gateway,
             "dirty_worktree": dirty, "source_content_sha256": source_hash, "native_runtime": native_runtime, "agy_auth": agy_auth,
-            **({'agy_native_candidate': candidate} if candidate else {}), "images": images}, output, indent=2)
+            **({'agy_native_candidate': candidate} if candidate else {}),
+            **({'agy_native_161_candidate': candidate_161} if candidate_161 else {}), "images": images}, output, indent=2)
         output.write("\n")
     print(json.dumps({'event': 'flower2api-build-complete', 'prebuilt': prebuilt,
         'revision': parent, 'source_content_sha256': source_hash,

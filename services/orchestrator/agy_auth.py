@@ -29,10 +29,24 @@ CANDIDATE_BYTES = 281662176
 CANDIDATE_SHA256 = 'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48'
 CANDIDATE_BINARY = '/usr/local/bin/agy-1.5.20'
 CANDIDATE_LABEL = 'vibebench.agy-runtime-1520-candidates'
+CANDIDATE_161_VERSION = '1.6.1'
+CANDIDATE_161_BYTES = 369959912
+CANDIDATE_161_SHA256 = '93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57'
+CANDIDATE_161_BINARY = '/usr/local/bin/agy-1.6.1'
+CANDIDATE_161_LABEL = 'vibebench.agy-runtime-161-candidates'
 TUI_BACKEND = 'agy_tui'
 CANDIDATE_BACKENDS = TUI_BACKEND
 TOKEN_PATH = Path('.gemini/antigravity-cli/antigravity-oauth-token')
 TTL_SECONDS = 1800
+
+ACTIVE_TUI_SOURCES = {
+    CANDIDATE_VERSION: (CANDIDATE_SHA256, CANDIDATE_BYTES, CANDIDATE_BINARY, CANDIDATE_LABEL),
+    CANDIDATE_161_VERSION: (CANDIDATE_161_SHA256, CANDIDATE_161_BYTES, CANDIDATE_161_BINARY, CANDIDATE_161_LABEL),
+}
+ACTIVE_TUI_SOURCES_BY_SHA256 = {
+    sha: (version, size, binary, label)
+    for version, (sha, size, binary, label) in ACTIVE_TUI_SOURCES.items()
+}
 
 _KNOWN_AUTH_ASSETS = {
     CANDIDATE_VERSION: (CANDIDATE_SHA256, CANDIDATE_BYTES),
@@ -72,7 +86,7 @@ def require_auth_asset(value: dict | None) -> dict:
 
 
 def native_candidate_asset_identity(value: dict | None, *, builtin: dict | None) -> dict | None:
-    """核对候选清单。@param value 候选身份。@param builtin 授权身份。@return 已核验候选或空值。"""
+    """核对 1.5.20 候选清单。@param value 候选身份。@param builtin 授权身份。@return 已核验候选或空值。"""
     if value is None:
         return None
     require_auth_asset(builtin)
@@ -81,6 +95,19 @@ def native_candidate_asset_identity(value: dict | None, *, builtin: dict | None)
     if (not isinstance(value, dict) or type(value.get('bytes')) is not int
             or value.get('available') is not True or value != expected):
         raise ValueError('AGY 1.5.20 候选制品身份不匹配')
+    return expected
+
+
+def native_161_candidate_asset_identity(value: dict | None, *, builtin: dict | None) -> dict | None:
+    """核对可选的 1.6.1 候选清单。@param value 1.6.1 候选身份。@param builtin 授权身份。@return 已核验候选或空值。"""
+    if value is None:
+        return None
+    require_auth_asset(builtin)
+    expected = {'available': True, 'source_version': CANDIDATE_161_VERSION,
+                'bytes': CANDIDATE_161_BYTES, 'sha256': CANDIDATE_161_SHA256}
+    if (not isinstance(value, dict) or type(value.get('bytes')) is not int
+            or value.get('available') is not True or value != expected):
+        raise ValueError('AGY 1.6.1 候选制品身份不匹配')
     return expected
 
 
@@ -116,6 +143,22 @@ def stage_native_candidate(destination: Path, version: str | None = None, *, sou
     asset = {'available': True, 'source_version': CANDIDATE_VERSION,
              'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
     return dict(asset), dict(asset)
+
+
+def stage_native_161_candidate(destination: Path, *, source: str | None = None) -> dict | None:
+    """按需暂存官方 1.6.1 执行体至同批构建上下文。
+    @param destination 快照目录。
+    @param source 可选本地 1.6.1 执行体路径；缺省时读取 V3_AGY_NATIVE_161_ASSET。
+    @return 已核验的 agy_native_161_candidate 记录或 None。
+    """
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resolved_source = source if source is not None else os.environ.get('V3_AGY_NATIVE_161_ASSET')
+    if not resolved_source:
+        return None
+    _stage_executable(resolved_source, destination / Path(CANDIDATE_161_BINARY).name, CANDIDATE_161_BYTES,
+                      CANDIDATE_161_SHA256, '1.6.1 执行体')
+    return {'available': True, 'source_version': CANDIDATE_161_VERSION,
+            'bytes': CANDIDATE_161_BYTES, 'sha256': CANDIDATE_161_SHA256}
 
 
 def native_document(value: dict, *, require_refresh: bool = True) -> dict:

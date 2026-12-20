@@ -6,7 +6,8 @@ from pathlib import Path
 import manage
 from agy_artifact import REGISTRATION_BYTES, REGISTRATION_IMAGE_PATH, REGISTRATION_SHA256
 from agy_auth import (
-    CANDIDATE_BINARY, CANDIDATE_VERSION, LEGACY_BINARY, native_candidate_asset_identity, require_auth_asset,
+    CANDIDATE_161_BINARY, CANDIDATE_BINARY, CANDIDATE_VERSION, LEGACY_BINARY,
+    native_161_candidate_asset_identity, native_candidate_asset_identity, require_auth_asset,
 )
 from verify_agy_runtime import native_probe
 
@@ -19,10 +20,14 @@ def verify_images(manifest: Path) -> dict:
     value = json.loads(manifest.read_text())
     auth = require_auth_asset(value.get('agy_auth'))
     if auth['source_version'] != CANDIDATE_VERSION:
-        raise ValueError('AGY 发行镜像须使用统一 1.5.20 执行体')
+        raise ValueError('AGY 发行镜像须使用统一 1.5.20 授权执行体')
     candidate = native_candidate_asset_identity(value.get('agy_native_candidate'), builtin=value.get('agy_auth'))
     if candidate is None:
         raise ValueError('AGY 发行镜像需要 1.5.20 请求内核配套')
+    candidate_161 = native_161_candidate_asset_identity(
+        value.get('agy_native_161_candidate'), builtin=value.get('agy_auth'))
+    if candidate_161 is None:
+        raise ValueError('AGY 发行镜像需要 1.6.1 请求内核配套')
     manage.inspect_images(manage._manifest_values(manifest))
     for role in ('control', 'account'):
         path = '/app:/usr/local/bin' if role == 'control' else '/opt/v3/python:/usr/local/bin'
@@ -53,6 +58,9 @@ def verify_images(manifest: Path) -> dict:
                 f'path = Path({CANDIDATE_BINARY!r})\nassert path.stat().st_size == {candidate["bytes"]}\n'
                 'with path.open("rb") as stream:\n'
                 f'    assert file_digest(stream, "sha256").hexdigest() == {candidate["sha256"]!r}\n'
+                f'path = Path({CANDIDATE_161_BINARY!r})\nassert path.stat().st_size == {candidate_161["bytes"]}\n'
+                'with path.open("rb") as stream:\n'
+                f'    assert file_digest(stream, "sha256").hexdigest() == {candidate_161["sha256"]!r}\n'
                 f'path = Path({REGISTRATION_IMAGE_PATH!r})\n'
                 f'assert not path.is_symlink() and path.stat().st_size == {REGISTRATION_BYTES}\n'
                 'with path.open("rb") as stream:\n'
@@ -65,9 +73,14 @@ def verify_images(manifest: Path) -> dict:
             '--security-opt', 'no-new-privileges:true', '--entrypoint', 'python3',
             '-e', 'PYTHONPATH=' + path, value['images'][role]['reference'], '-c', probe)
     account = value['images']['account']['reference']
-    normal = native_probe(account, image_package=True)
-    crash = native_probe(account, crash=True, image_package=True)
-    return {'passed': True, 'normal': normal, 'crash': crash, 'real_model_requests': 0}
+    normal = native_probe(account, image_package=True, preset='1.5.20-v2')
+    crash = native_probe(account, crash=True, image_package=True, preset='1.5.20-v2')
+    normal_161 = native_probe(account, image_package=True, preset='1.6.1-v2')
+    crash_161 = native_probe(account, crash=True, image_package=True, preset='1.6.1-v2')
+    return {
+        'passed': True, 'normal': normal, 'crash': crash,
+        'normal_161': normal_161, 'crash_161': crash_161, 'real_model_requests': 0,
+    }
 
 
 def main() -> None:

@@ -13,7 +13,8 @@ use crate::model::request_diagnostics::{
     NativeRuntimeObservation, SystemPromptDiagnostic, ToolTurnDiagnostic,
 };
 use crate::service::agy_contract::{
-    AGY_CANDIDATE_SHA256, AgyModelId, AgySystemPromptPolicy, AgyToolContinuationMode, source_version,
+    AgyModelId, AgySystemPromptPolicy, AgyToolContinuationMode, is_active_tui_source,
+    source_version,
 };
 use crate::service::gemini::tui_history_conflict;
 use crate::service::v3_scheduling::SchedulingRequest;
@@ -210,19 +211,27 @@ impl AgyAttemptTrace {
         }) else {
             return;
         };
+        let Some(digest) = envelope["source_sha256"]
+            .as_str()
+            .filter(|value| is_active_tui_source(value))
+        else {
+            return;
+        };
+        let Some(version) = source_version(digest) else {
+            return;
+        };
         let context = self.record.context.as_mut().expect("AGY固定上下文");
         if context.kernel.is_none()
             && envelope["backend"] == "agy_tui"
             && envelope["protocol_version"] == 2
-            && envelope["source_sha256"] == AGY_CANDIDATE_SHA256
         {
             context.kernel = Some("agy_tui".into());
-            context.kernel_version = Some("1.5.20".into());
-            context.source_sha256 = Some(AGY_CANDIDATE_SHA256.into());
+            context.kernel_version = Some(version.into());
+            context.source_sha256 = Some(digest.into());
             context.agy_protocol_version = Some(2);
             context.agy_adapter_revision = Some(revision.into());
             context.submitted_model = None;
-            self.record.profile_version = "1.5.20".into();
+            self.record.profile_version = version.into();
             self.publish();
         }
     }
@@ -234,6 +243,9 @@ impl AgyAttemptTrace {
     fn owns_tui_attempt(&self, envelope: &Value) -> bool {
         let context = self.record.context.as_ref().expect("AGY固定上下文");
         let Some(revision) = context.agy_adapter_revision.as_deref() else {
+            return false;
+        };
+        let Some(expected_source) = context.source_sha256.as_deref() else {
             return false;
         };
         envelope["request_id"] == self.record.attempt_id
@@ -248,7 +260,8 @@ impl AgyAttemptTrace {
                 })
             && envelope["backend"] == "agy_tui"
             && envelope["protocol_version"] == 2
-            && envelope["source_sha256"] == AGY_CANDIDATE_SHA256
+            && is_active_tui_source(expected_source)
+            && envelope["source_sha256"].as_str() == Some(expected_source)
             && context.kernel.as_deref() == Some("agy_tui")
             && envelope["adapter_revision"].as_str() == Some(revision)
             && envelope["credential_generation"].as_i64() == context.credential_generation
@@ -365,10 +378,12 @@ impl AgyAttemptTrace {
                         "spawn_worker"
                             | "wait_ready"
                             | "mcp_list"
+                            | "experiments_ready"
                             | "continue_interrupted"
                             | "seed_db"
                             | "seed_wait_ready"
                             | "seed_mcp_list"
+                            | "seed_experiments_ready"
                             | "seed_adopted"
                             | "attach_images"
                             | "prompt_write"
@@ -377,6 +392,10 @@ impl AgyAttemptTrace {
                 .map(str::to_owned),
             ready_ms: report["ready_ms"].as_u64(),
             mcp_listed_ms: report["mcp_listed_ms"].as_u64(),
+            experiments_ready_ms: report["experiments_ready_ms"].as_u64(),
+            experiments_wait_timeout: report["experiments_wait_timeout"]
+                .as_bool()
+                .filter(|timed_out| *timed_out),
             history_seed_ms: report["history_seed_ms"].as_u64(),
             history_seed_reason: report["history_seed_reason"]
                 .as_str()
@@ -2710,5 +2729,58 @@ mod tests {
         let (safe, complete) = usage_metadata(&raw);
         assert!(!complete);
         assert!(safe.as_object().unwrap().len() <= 32);
+    }
+
+    /// 1.6.1 V2 上报应记录 1.6.1 版本、隔离跨源 1.5.20 事件并投影实验标志等待诊断字段。@return 无。
+    #[tokio::test]
+    async fn tui_161_identity_and_experiments_diagnostics_are_projected_and_isolated() {
+        let (mut observer, store, _trace) = fixture_protocol(Some("anthropic_messages")).await;
+        let rev = "c".repeat(64);
+        let source_161 = crate::service::agy_contract::AGY_161_SHA256;
+        let env_161 = json!({
+            "type": "job_finalized",
+            "request_id": observer.record.attempt_id,
+            "account_id": 7,
+            "environment_id": "synthetic-agy",
+            "environment_generation": 3,
+            "credential_generation": 1,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": source_161,
+            "adapter_revision": rev,
+            "tui_diagnostic": {
+                "pre_write_stage": "experiments_ready",
+                "ready_ms": 110,
+                "mcp_listed_ms": 160,
+                "experiments_ready_ms": 1420,
+                "experiments_wait_timeout": true
+            }
+        });
+        observer.source(&env_161);
+        assert_eq!(observer.record.profile_version, "1.6.1");
+        let ctx = observer.record.context.as_ref().unwrap();
+        assert_eq!(ctx.kernel_version.as_deref(), Some("1.6.1"));
+        assert_eq!(ctx.source_sha256.as_deref(), Some(source_161));
+
+        // 跨源 1.5.20 事件不能污染 1.6.1 尝试诊断。
+        let mut cross_source = env_161.clone();
+        cross_source["source_sha256"] = json!(AGY_CANDIDATE_SHA256);
+        assert!(!observer.tui_diagnostic(&cross_source));
+
+        // 同源 1.6.1 事件正确投影 pre_write_stage 与实验标志等待耗时/超时。
+        assert!(observer.tui_diagnostic(&env_161));
+        observer.finish("completed", None);
+        store.flush().await.unwrap();
+        let detail = store.detail(&observer.record.request_id).await.unwrap();
+        let diag = detail.attempts[0]
+            .context
+            .as_ref()
+            .unwrap()
+            .agy_tui_diagnostic
+            .as_ref()
+            .unwrap();
+        assert_eq!(diag.pre_write_stage.as_deref(), Some("experiments_ready"));
+        assert_eq!(diag.experiments_ready_ms, Some(1420));
+        assert_eq!(diag.experiments_wait_timeout, Some(true));
     }
 }

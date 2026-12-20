@@ -214,11 +214,23 @@ async def verify_kernels(page, fixture, first, second):
         await expect(group.get_by_role('radio', name='1.5.20 V2（交互终端）')).to_be_enabled()
 
     await open_editor(first)
-    await expect(group.get_by_role('radio')).to_have_count(1)
+    await expect(group.get_by_role('radio')).to_have_count(2)
     await expect(group.get_by_role('radio', name='1.5.20 V2（交互终端）')).to_be_checked()
+    await expect(group.get_by_role('radio', name='1.6.1 V2（交互终端）')).to_be_enabled()
     await expect(dialog.get_by_role('combobox', name='客户端系统提示词')).to_contain_text('保留客户端扩展上下文')
     await expect(dialog).not_to_contain_text('V1 沿用原设置')
-    await dialog.get_by_role('button', name='取消', exact=True).click()
+    # 验证 1.6.1 V2 灰度切换、卡片回读及切回 1.5.20 V2。
+    await group.get_by_role('radio', name='1.6.1 V2（交互终端）').click()
+    await save.click()
+    await expect(dialog).to_have_count(0)
+    await expect(first.locator('.account-routing')).to_contain_text('1.6.1 V2（交互终端）')
+    await page.reload()
+    await open_editor(first)
+    await expect(group.get_by_role('radio', name='1.6.1 V2（交互终端）')).to_be_checked()
+    await group.get_by_role('radio', name='1.5.20 V2（交互终端）').click()
+    await save.click()
+    await expect(dialog).to_have_count(0)
+    await expect(first.locator('.account-routing')).to_contain_text('1.5.20 V2（交互终端）')
     await expect(second_routing).to_contain_text('1.5.9（已退役）')
 
     fixture.kernels[2]['current'] = {'kernel':'f'*64, 'preset':None, 'source_version':'1.5.20', 'backend':'agy'}

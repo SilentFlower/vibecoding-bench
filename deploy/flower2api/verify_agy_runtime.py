@@ -11,9 +11,13 @@ from pathlib import Path
 
 from agy_artifact import (
     CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_SHA256, REGISTRATION_BYTES, REGISTRATION_IMAGE_PATH, REGISTRATION_KERNELS,
-    REGISTRATION_SHA256,
+    REGISTRATION_SHA256, _copy_tui_source,
 )
 from source_layout import source_path
+
+sys.path.insert(0, str(source_path(Path(__file__).resolve().parents[2], 'orchestrator')))
+from agy_auth import ACTIVE_TUI_SOURCES, CANDIDATE_VERSION, TUI_BACKEND
+from agy_kernel_release import PRESET_KERNELS, PRESET_VERSIONS
 
 # 覆盖 V2 监督器冷解码 1.5.20 封存映像并拉起原生进程的时间预算。
 PREPARE_SECONDS = 120
@@ -93,8 +97,10 @@ time.sleep(600)
 """
 
 
-def _image_wrapper() -> str:
-    """以镜像中的已核验单 V2 登记归档运行监督器，完整提取 kernel.json 与 agy_runtime。@return 容器入口。"""
+def _image_wrapper(kernel: str = V2_KERNEL) -> str:
+    """以镜像中的已核验双 V2 登记归档运行监督器，完整提取 kernel.json 与 agy_runtime。
+    @param kernel 目标登记内核摘要。@return 容器入口。
+    """
     return f"""
 import hashlib
 import tarfile
@@ -104,7 +110,7 @@ archive = Path({REGISTRATION_IMAGE_PATH!r})
 if (archive.is_symlink() or archive.stat().st_size != {REGISTRATION_BYTES}
         or hashlib.sha256(archive.read_bytes()).hexdigest() != {REGISTRATION_SHA256!r}):
     raise ValueError('AGY 请求内核归档身份失配')
-kernel = {V2_KERNEL!r}
+kernel = {kernel!r}
 prefix = kernel + '/'
 with tarfile.open(archive, 'r:gz') as packed:
     entries = [item for item in packed if item.name == kernel or item.name.startswith(prefix)]
@@ -114,9 +120,9 @@ with tarfile.open(archive, 'r:gz') as packed:
 """ + _proxy_and_launch_snippet("'/state/' + kernel")
 
 
-def _source_wrapper(kernel_folder: str) -> str:
-    """以宿主机暂存的同批 V2 源码目录运行监督器。@param kernel_folder 暂存子目录名。@return 容器入口。"""
-    return _proxy_and_launch_snippet(repr(f'/state/staged/{kernel_folder}/{V2_KERNEL}'))
+def _source_wrapper(kernel_folder: str, kernel: str = V2_KERNEL) -> str:
+    """以宿主机暂存的同批 V2 源码目录运行监督器。@param kernel_folder 暂存子目录名。@param kernel 目标摘要。@return 容器入口。"""
+    return _proxy_and_launch_snippet(repr(f'/state/staged/{kernel_folder}/{kernel}'))
 
 
 def _failure_evidence(container, phase: str, generation: int) -> dict:
@@ -195,15 +201,22 @@ print(json.dumps(result))
     return result
 
 
-def native_probe(image: str, *, crash: bool = False, image_package: bool = False) -> dict:
-    """验证 1.5.20 V2 请求内核零模型启动、写前拒绝、真实原生子进程拉起与物理收口。
+def native_probe(image: str, *, crash: bool = False, image_package: bool = False,
+                 preset: str = '1.5.20-v2') -> dict:
+    """验证指定 V2 请求内核零模型启动、写前拒绝、真实原生子进程拉起与物理收口。
 
     @param image 已有测试镜像。
     @param crash 是否对监督器注入 SIGKILL 故障。
-    @param image_package 是否使用镜像内置单 V2 登记归档。
+    @param image_package 是否使用镜像内置 V2 登记归档。
+    @param preset 目标产品预设（1.5.20-v2 或 1.6.1-v2）。
     @return 分项验收证据。
     """
     import docker
+    if preset not in PRESET_KERNELS:
+        raise ValueError(f'AGY V2 探针预设无效：{preset}')
+    target_kernel = PRESET_KERNELS[preset]
+    version = PRESET_VERSIONS[preset]
+    expected_sha256, _, expected_binary, _ = ACTIVE_TUI_SOURCES[version]
     root = Path(__file__).resolve().parents[2]
     temporary = Path(tempfile.mkdtemp(prefix='agy-v2-offline-'))
     client = None
@@ -214,24 +227,30 @@ def native_probe(image: str, *, crash: bool = False, image_package: bool = False
         temporary.chmod(0o700)
         os.chown(temporary, 1001, 1001)
         if not image_package:
-            sys.path.insert(0, str(source_path(root, 'orchestrator')))
             from agy_kernel import KERNEL_FOLDER, stage
 
             staged = temporary / 'staged'
             staged.mkdir(mode=0o755)
-            identifier = stage(root / 'agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime', staged)
-            if identifier != V2_KERNEL:
+            source = root / 'agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime'
+            if version == CANDIDATE_VERSION:
+                identifier = stage(source, staged)
+            else:
+                with tempfile.TemporaryDirectory(prefix='agy-probe-src-') as src_tmp:
+                    prepared = Path(src_tmp) / 'agy_runtime'
+                    _copy_tui_source(source, prepared, {'backend': TUI_BACKEND, 'source_version': version})
+                    identifier = stage(prepared, staged)
+            if identifier != target_kernel:
                 raise ValueError('源码暂存的 V2 内核摘要与发行常量不一致')
             for item in [staged, *staged.rglob('*')]:
                 os.chown(item, 1001, 1001)
-            wrapper = _source_wrapper(KERNEL_FOLDER)
+            wrapper = _source_wrapper(KERNEL_FOLDER, target_kernel)
         else:
-            wrapper = _image_wrapper()
+            wrapper = _image_wrapper(target_kernel)
         config = {
             'account_id': 17, 'environment_id': 'synthetic-env', 'environment_generation': 2,
             'max_workers': 1, 'memory_mib': 768,
-            'binary_path': CANDIDATE_BINARY, 'source_sha256': CANDIDATE_SHA256,
-            'adapter_revision': V2_KERNEL,
+            'binary_path': expected_binary, 'source_sha256': expected_sha256,
+            'adapter_revision': target_kernel,
             'work_root': '/state/root', 'session_root': '/state/sessions',
             'proxy_url': '', 'capture_enabled': False, 'capture_root': '/state/capture',
         }
@@ -279,7 +298,7 @@ def native_probe(image: str, *, crash: bool = False, image_package: bool = False
 
         ready = wait('supervisor_ready')
         if (ready.get('backend') != 'agy_tui' or ready.get('protocol_version') != 2
-                or ready.get('source_sha256') != CANDIDATE_SHA256 or ready.get('adapter_revision') != V2_KERNEL
+                or ready.get('source_sha256') != expected_sha256 or ready.get('adapter_revision') != target_kernel
                 or ready.get('agy_subagent_prompt_protocol') != 1
                 or any(ready.get(cap) is not True for cap in REQUIRED_V2_CAPABILITIES)):
             raise ValueError('AGY V2 监督器就绪身份或能力声明失配')
@@ -289,7 +308,7 @@ def native_probe(image: str, *, crash: bool = False, image_package: bool = False
         status = wait('status', status_request)['status']
         if (status.get('state') != 'ready' or status.get('active') != 0 or status.get('workers') != 0
                 or status.get('retirable') is not True or status.get('max_workers') != 1
-                or status.get('source_sha256') != CANDIDATE_SHA256 or status.get('adapter_revision') != V2_KERNEL):
+                or status.get('source_sha256') != expected_sha256 or status.get('adapter_revision') != target_kernel):
             raise ValueError('AGY V2 监督器初始状态不符合冻结配置')
 
         invalid_request = str(uuid.uuid4())
@@ -396,7 +415,8 @@ print(json.dumps({'terminated': not any(running(pid) for pid in pids) and not an
             'passed': True, 'evidence': 'v2_offline', 'package_source': 'image' if image_package else 'source_mount',
             'network': 'none', 'model_submissions': count,
             'backend': 'agy_tui', 'protocol_version': 2,
-            'source_sha256': CANDIDATE_SHA256, 'adapter_revision': V2_KERNEL,
+            'preset': preset, 'source_version': version,
+            'source_sha256': expected_sha256, 'adapter_revision': target_kernel,
             'native_children_observed': len(native_pids),
             'spawn_seconds': spawn_seconds, 'prepare_deadline_seconds': PREPARE_SECONDS,
             'shutdown_seconds': round(time.monotonic() - shutdown_started, 3),
@@ -439,8 +459,10 @@ def main() -> None:
     parser.add_argument('--native-image', required=True)
     parser.add_argument('--crash', action='store_true')
     parser.add_argument('--image-package', action='store_true')
+    parser.add_argument('--preset', choices=tuple(PRESET_KERNELS), default='1.5.20-v2')
     args = parser.parse_args()
-    print(json.dumps(native_probe(args.native_image, crash=args.crash, image_package=args.image_package), ensure_ascii=False))
+    print(json.dumps(native_probe(args.native_image, crash=args.crash, image_package=args.image_package,
+                                  preset=args.preset), ensure_ascii=False))
 
 
 if __name__ == '__main__':

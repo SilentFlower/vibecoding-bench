@@ -1807,7 +1807,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             request = AgyPreparation(node_key=job['node_key'], account_id=account_id,
                 environment_id=environment['environment_id'], assignment_revision=revision,
                 generation=environment['generation'], environment=environment,
-                configuration=configuration, wake=True).model_dump()
+                configuration=configuration, wake=True).model_dump(exclude_none=True)
             peer = node.agy_environment(name, request, 'agy-prepare')
             self._adopt_agy_remote(account_id, environment, revision, job['node_id'], peer, selected_release)
             if str(account_id) not in job.get('agy_restored', []):
@@ -2053,6 +2053,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             self._rows(node_row['id'])
             self._agy_rows(node_row['id'])
         peer_roles = None
+        peer_kernel = None
         if quiescent and not staged:
             self._rows(node_row['id'])
             self._agy_rows(node_row['id'])
@@ -2069,6 +2070,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     or observed.get('busy') is not False):
                 raise NodeSynchronizationWait('节点 AGY 实际代次或活动仍需收口')
             peer_roles = observed.get('role_status') or {}
+            peer_kernel = observed.get('agy_effective_kernel')
             capacity_state = node.agy_environment(container_name, location, 'agy-capacity-state')
             if capacity_state.get('receipt') is not None:
                 raise NodeSynchronizationWait('节点 AGY 容量调整尚未收口')
@@ -2120,7 +2122,8 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             if not verified:
                 raise ValueError('远程 AGY 账号镜像内容与受信来源不一致')
             origin = {'release': release, 'image_id': actual, 'reference': reference, 'verified': True}
-        return {**base, 'node_kind': 'ssh', 'node_id': node_row['id'], 'roles': roles, 'origin': origin, 'blockers': []}
+        return {**base, 'node_kind': 'ssh', 'node_id': node_row['id'], 'roles': roles, 'origin': origin, 'blockers': [],
+                **({'agy_effective_kernel': peer_kernel} if peer_kernel is not None else {})}
 
     def platform_status(self, operation_id: str, epoch: str) -> dict:
         """读取同一平台操作的节点备份与同步阶段。:param operation_id: 宿主操作。:param epoch: 原代次。:return: 脱敏进度。"""

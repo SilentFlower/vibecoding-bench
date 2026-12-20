@@ -1,6 +1,7 @@
 """用合成官方归档验证 AGY 1.5.20 执行体准备与单 V2 登记包交付，全部断开外部下载。"""
 import hashlib
 import io
+import json
 import subprocess
 import sys
 import tarfile
@@ -53,6 +54,21 @@ class AgyArtifactTests(unittest.TestCase):
             binary = artifact.prepare_candidate(self.root / 'downloaded')
             download.assert_called_once_with(artifact.CANDIDATE_URL, timeout=60)
             self.assertEqual(self.image, binary.read_bytes())
+        # 验证 1.6.1 独立归档通道使用独立长度/摘要校验并产出 agy-1.6.1。
+        image_161 = b'synthetic-161-image' * 220
+        source_161 = self.root / 'official-161.tar.gz'
+        self._pack(source_161, [('antigravity', image_161)])
+        raw_161 = source_161.read_bytes()
+        with patch.multiple(artifact,
+                            CANDIDATE_161_ARCHIVE_BYTES=len(raw_161),
+                            CANDIDATE_161_ARCHIVE_SHA256=hashlib.sha256(raw_161).hexdigest(),
+                            CANDIDATE_161_BYTES=len(image_161),
+                            CANDIDATE_161_SHA256=hashlib.sha256(image_161).hexdigest()):
+            with patch.object(artifact, 'urlopen', return_value=io.BytesIO(raw_161)) as download_161:
+                binary_161 = artifact.prepare_candidate(self.root / 'downloaded-161', version='1.6.1')
+                download_161.assert_called_once_with(artifact.CANDIDATE_161_URL, timeout=60)
+                self.assertEqual('agy-1.6.1', binary_161.name)
+                self.assertEqual(image_161, binary_161.read_bytes())
 
     def test_changed_archive_or_binary_digest_never_publishes_output(self) -> None:
         """外层归档摘要、内层执行体摘要或成员名不符均拒绝交付。@return 无。"""
@@ -1768,10 +1784,11 @@ with tempfile.TemporaryDirectory() as folder:
                         str(artifact.REPO / 'services/orchestrator')], check=True)
 
     def test_tui_resume_seed_waits_for_current_process_tools(self) -> None:
-        """验证新进程在旧就绪标记清理后独立完成工具发现。@return 无。"""
+        """验证新进程在旧就绪标记清理后独立完成工具发现与实验标志刷新。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
         program = r"""
 import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -1782,33 +1799,213 @@ from agy_runtime import interactive
 
 with TemporaryDirectory() as folder:
     home = Path(folder)
+    log_dir = home / '.gemini/antigravity-cli/log'
+    log_dir.mkdir(parents=True)
+    # 启动前旧日志已有成功标记，新进程不得误读它而提前放行。
+    (log_dir / 'cli-old.log').write_bytes(b'I1219 Experiments refreshed after login\n')
     listed = home / 'listed'
     listed.touch()
     old = Mock()
     new = SimpleNamespace(recent=b'', projection=object())
     stages = []
+    until = time.monotonic() + 30
 
-    def advance(until, cancelled):
-        stages.append(until)
+    def advance(deadline, cancelled):
+        stages.append(len(stages) + 1)
         if len(stages) == 1:
             assert not listed.exists()
             new.recent = interactive.READY
-        else:
+        elif len(stages) == 2:
             listed.touch()
+        else:
+            (log_dir / 'cli-new.log').write_bytes(b'I1219 Experiments refreshed after login\n')
 
     new.advance = advance
     actor = SimpleNamespace(terminal=old, home=home, work=home, model='fixture', compact='800K',
                             trust=home / 'trust.pem',
                             caller=SimpleNamespace(folder=home, listed=lambda _: listed.is_file()),
-                            _seed_adopted=lambda path: path == home / 'cli-fixture.log')
+                            _seed_adopted=lambda path: path == log_dir / 'cli-new.log')
     with (patch.object(interactive.tui_native_history, 'seed', return_value=('session', 10)),
           patch.object(interactive, 'Terminal', return_value=new) as terminal,
-          patch.object(interactive, '_log_cursor', return_value=(home / 'cli-fixture.log',))):
-        assert interactive.Conversation._resume_seed(actor, None, '', [], 123, None) is new
-    assert stages == [123, 123] and listed.is_file()
+          patch.object(interactive, '_log_cursor', return_value=(log_dir / 'cli-new.log',))):
+        assert interactive.Conversation._resume_seed(actor, None, '', [], until, None) is new
+    assert stages == [1, 2, 3] and listed.is_file()
     old.close.assert_called_once()
     # 冷导入换用的二次进程沿用同一账号阈值和受管刷新信任根。
     assert terminal.call_args.args[-2:] == ('800K', home / 'trust.pem')
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
+    def test_tui_wait_terminal_ready_isolates_old_log_handles_same_second_and_bounds_timeout(self) -> None:
+        """验证 _wait_terminal_ready 隔离旧日志、兼容同秒追加、覆盖附件重启，且实验等待超时不误判请求超时。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import sys
+import threading
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive
+
+with TemporaryDirectory() as folder:
+    home = Path(folder)
+    log_dir = home / '.gemini/antigravity-cli/log'
+    log_dir.mkdir(parents=True)
+    same_log = log_dir / 'cli-20261219_120000.log'
+    same_log.write_bytes(b'I1219 Experiments refreshed after login\n')
+    known = interactive._log_offsets(home)
+    # 1. 同秒日志已有旧标记时不能误命中；只有同文件追加的新字节或新日志才放行。
+    assert not interactive._experiments_refreshed(home, known)
+    ticks = []
+    term = SimpleNamespace(recent=interactive.READY)
+    def advance_append(deadline, cancelled):
+        ticks.append(deadline)
+        with same_log.open('ab') as stream:
+            stream.write(b'I1219 Experiments refreshed after login\n')
+    term.advance = advance_append
+    diag = interactive.AttemptDiagnostics()
+    caller = SimpleNamespace(listed=lambda _: True)
+    seen_stages = []
+    interactive._wait_terminal_ready(home, caller, term, known, time.monotonic() + 30, threading.Event(),
+                                     diagnostic=diag, on_stage=seen_stages.append)
+    assert len(ticks) == 1
+    assert 'experiments_ready_ms' in diag.facts and 'experiments_wait_timeout' not in diag.facts
+    assert seen_stages == ['wait_ready', 'mcp_list', 'experiments_ready']
+
+    # 2. 可控单调时钟验证两种截止顺序：
+    #    (a) 请求剩余预算 > 8s：8s 实验等待上限先到，记录 experiments_wait_timeout=True 并优雅放行；
+    #    (b) 请求剩余预算 < 8s：真实请求截止先到，必须抛出 request_deadline_exceeded 而非放行。
+    known2 = interactive._log_offsets(home)
+    clock = [100.0]
+    def fake_monotonic():
+        return clock[0]
+    diag2 = interactive.AttemptDiagnostics()
+    term2 = SimpleNamespace(recent=interactive.READY)
+    def advance_clock_step(deadline, cancelled):
+        clock[0] = deadline + 0.01
+        raise interactive.InputError('request_deadline_exceeded')
+    term2.advance = advance_clock_step
+    with patch.object(interactive.time, 'monotonic', side_effect=fake_monotonic), \
+            patch.object(interactive, 'EXPERIMENT_REFRESH_WAIT_SECONDS', 8.0):
+        interactive._wait_terminal_ready(home, caller, term2, known2, 130.0, threading.Event(), diagnostic=diag2)
+    assert diag2.facts.get('experiments_wait_timeout') is True
+    assert 'experiments_ready_ms' not in diag2.facts
+
+    clock[0] = 200.0
+    diag3 = interactive.AttemptDiagnostics()
+    with patch.object(interactive.time, 'monotonic', side_effect=fake_monotonic), \
+            patch.object(interactive, 'EXPERIMENT_REFRESH_WAIT_SECONDS', 8.0):
+        try:
+            interactive._wait_terminal_ready(home, caller, term2, known2, 203.0, threading.Event(), diagnostic=diag3)
+            raise AssertionError('expected request_deadline_exceeded when request until < exp_until')
+        except interactive.InputError as error:
+            assert str(error) == 'request_deadline_exceeded'
+    assert 'experiments_wait_timeout' not in diag3.facts
+
+    # 3. 取消信号依然立即抛出 request_cancelled。
+    cancel = threading.Event()
+    cancel.set()
+    try:
+        interactive._wait_terminal_ready(home, caller, term2, known2, time.monotonic() + 30, cancel)
+        raise AssertionError('expected request_cancelled')
+    except interactive.InputError as error:
+        assert str(error) == 'request_cancelled'
+
+    # 4. 附件停滞重启路径：旧日志已含刷新标记，重启前重拍偏移快照后必须等待新进程刷新日志才放行。
+    restart_home = Path(folder) / 'restart-home'
+    restart_log_dir = restart_home / '.gemini/antigravity-cli/log'
+    restart_log_dir.mkdir(parents=True)
+    (restart_log_dir / 'cli-before.log').write_bytes(b'I1219 Experiments refreshed after login\n')
+    restart_listed = restart_home / 'listed'
+    restart_listed.touch()
+    old_t = SimpleNamespace(close=lambda: None, recent=interactive.READY, projection=SimpleNamespace(_visible_rows=lambda: []),
+                            pending=bytearray(), prompt_write_diagnostic=None)
+    new_t = SimpleNamespace(close=lambda: None, recent=b'', projection=SimpleNamespace(_visible_rows=lambda: []),
+                            pending=bytearray(), prompt_write_diagnostic=None,
+                            send=lambda prompt, *, before_write=None, diagnostic=None: before_write())
+    restart_steps = []
+    def new_t_advance(deadline, cancelled):
+        restart_steps.append(len(restart_steps) + 1)
+        if len(restart_steps) == 1:
+            assert not restart_listed.exists()
+            new_t.recent = interactive.READY
+        elif len(restart_steps) == 2:
+            restart_listed.touch()
+        else:
+            (restart_log_dir / 'cli-after.log').write_bytes(b'I1219 Experiments refreshed after login\n')
+    new_t.advance = new_t_advance
+    attach_calls = [0]
+    def fake_attach(images, work, terminal, until, cancelled, *, clear_previous=False):
+        attach_calls[0] += 1
+        if attach_calls[0] == 1:
+            raise interactive.tui_history.AttachmentStalled(1, 0)
+    restart_actor = interactive.Conversation.__new__(interactive.Conversation)
+    restart_actor.home = restart_home
+    restart_actor.work = restart_home
+    restart_actor.model = 'fixture'
+    restart_actor.proxy = ''
+    restart_actor.resume = None
+    restart_actor.compact = ''
+    restart_actor.trust = None
+    restart_actor.relay = None
+    restart_actor.ready = True
+    restart_actor.interrupted_step = None
+    restart_actor.prompt = None
+    restart_actor.importing = False
+    restart_actor.pending_seed = None
+    restart_actor.input_image_count = 0
+    restart_actor.terminal = old_t
+    restart_actor.caller = SimpleNamespace(folder=restart_home, listed=lambda _: restart_listed.is_file())
+    diag_r = interactive.AttemptDiagnostics()
+    with (patch.object(interactive.tui_history, 'attach_images', side_effect=fake_attach),
+          patch.object(interactive, 'Terminal', return_value=new_t),
+          patch.object(interactive, '_log_cursor', return_value=None)):
+        try:
+            restart_actor.ask('img prompt', time.monotonic() + 30, threading.Event(),
+                              images=[{'mimeType': 'image/png', 'data': 'AA=='}],
+                              diagnostic=diag_r, restart_image=99,
+                              before_write=lambda: (_ for _ in ()).throw(RuntimeError('stop_before_send')))
+        except RuntimeError as marker:
+            assert str(marker) == 'stop_before_send'
+    assert attach_calls[0] == 2 and restart_steps == [1, 2, 3]
+    assert 'experiments_ready_ms' in diag_r.facts
+
+    # 5. 双版本 adapter.json 身份解析、篡改拒绝以及 1.6.1 --no-server / OSC94 / GRAPHICS 启动参数验证。
+    assert interactive._source_identity(Path(interactive.__file__).with_name('adapter.json')) == (
+        '1.5.20', 281662176, 'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48')
+    d161 = home / 'adapter-161.json'
+    d161.write_text('{"backend":"agy_tui","source_version":"1.6.1"}\n')
+    assert interactive._source_identity(d161) == (
+        '1.6.1', 369959912, '93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57')
+    dbad = home / 'adapter-bad.json'
+    dbad.write_text('{"backend":"agy_tui","source_version":"9.9.9"}\n')
+    try:
+        interactive._source_identity(dbad)
+        raise AssertionError('expected ValueError')
+    except ValueError:
+        pass
+    for ver, expect_no_server in (('1.5.20', False), ('1.6.1', True)):
+        captured = {}
+        def fake_popen(cmd, **kw):
+            captured['cmd'] = cmd
+            captured['env'] = kw['env']
+            return SimpleNamespace(poll=lambda: None)
+        t_home = home / f'term-{ver}'
+        t_home.mkdir(mode=0o700)
+        with (patch.object(interactive, 'SOURCE_VERSION', ver),
+              patch.object(interactive, 'TextProjection', return_value=SimpleNamespace()),
+              patch.object(interactive.subprocess, 'Popen', side_effect=fake_popen)):
+            t = interactive.Terminal(7, t_home, t_home, 'm', '', None)
+            import os
+            os.close(t.master)
+        assert ('--no-server' in captured['cmd']) is expect_no_server
+        assert captured['env']['AGY_CLI_OSC94'] == 'off'
+        assert captured['env']['AGY_CLI_GRAPHICS'] == 'off'
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)
@@ -7032,7 +7229,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        check=True)
 
     def test_registration_rebuild_matches_frozen_release(self) -> None:
-        """禁用站点依赖后实际登记唯一 V2 候选，核对归档和收据。@return 无。"""
+        """禁用站点依赖后实际登记双 V2 候选（1.5.20 与 1.6.1），核对归档、双收据与 adapter.json 摘要保护。@return 无。"""
         with tempfile.TemporaryDirectory() as temporary:
             subprocess.run([sys.executable, '-B', '-E', '-S', artifact.__file__,
                 'prepare-registration', '--directory', temporary], check=True, stdout=subprocess.DEVNULL)
@@ -7041,16 +7238,27 @@ with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(artifact.REGISTRATION_SHA256, hashlib.sha256(target.read_bytes()).hexdigest())
             with tarfile.open(target, 'r:gz') as archive:
                 files = {item.name for item in archive.getmembers() if item.isfile()}
-            self.assertEqual(46, len(files))
-            self.assertEqual(1, len(artifact.REGISTRATION_KERNELS))
-            v2_kernel = artifact.REGISTRATION_KERNELS[0]
-            self.assertIn(f'{v2_kernel}/agy_runtime/token_relay.py', files)
-            self.assertIn(f'{v2_kernel}/agy_runtime/subagent_prompt.py', files)
-            self.assertIn(f'{v2_kernel}/agy_runtime/tui_native_history.py', files)
-            self.assertIn(f'{v2_kernel}/agy_runtime/tui_stream.py', files)
-            self.assertIn(f'{v2_kernel}/agy_runtime/auto_compact.py', files)
-            self.assertIn(f'{v2_kernel}/agy_runtime/unicode17.py', files)
-            self.assertEqual({f'{v2_kernel}/kernel.json'},
+                receipts = {}
+                for kernel_id in artifact.REGISTRATION_KERNELS:
+                    with archive.extractfile(f'{kernel_id}/kernel.json') as stream:
+                        receipts[kernel_id] = json.loads(stream.read())
+            self.assertEqual(92, len(files))
+            self.assertEqual(2, len(artifact.REGISTRATION_KERNELS))
+            v1520, v161 = artifact.REGISTRATION_KERNELS
+            self.assertNotEqual(v1520, v161)
+            self.assertEqual('1.5.20', receipts[v1520]['source_version'])
+            self.assertEqual(artifact.CANDIDATE_SHA256, receipts[v1520]['source_sha256'])
+            self.assertEqual('1.6.1', receipts[v161]['source_version'])
+            self.assertEqual(artifact.CANDIDATE_161_SHA256, receipts[v161]['source_sha256'])
+            for v2_kernel in (v1520, v161):
+                self.assertIn(f'{v2_kernel}/agy_runtime/token_relay.py', files)
+                self.assertIn(f'{v2_kernel}/agy_runtime/subagent_prompt.py', files)
+                self.assertIn(f'{v2_kernel}/agy_runtime/tui_native_history.py', files)
+                self.assertIn(f'{v2_kernel}/agy_runtime/tui_stream.py', files)
+                self.assertIn(f'{v2_kernel}/agy_runtime/auto_compact.py', files)
+                self.assertIn(f'{v2_kernel}/agy_runtime/unicode17.py', files)
+                self.assertIn(f'{v2_kernel}/agy_runtime/adapter.json', files)
+            self.assertEqual({f'{v1520}/kernel.json', f'{v161}/kernel.json'},
                 {name for name in files if name.endswith('/kernel.json')})
 
     def test_registration_digest_failure_preserves_prior_output(self) -> None:

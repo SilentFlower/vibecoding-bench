@@ -10,9 +10,10 @@ from pydantic import Field, StrictStr
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, role_container
 from account_runtime import RuntimeBusy, RuntimeCapacityUnavailable, _read_json, active_account_environments
 from account_update_identity import configured_release
+from agy_auth import ACTIVE_TUI_SOURCES, TUI_BACKEND
 from agy_capacity import CapacityError, _receipt as capacity_receipt, change_capacity
 from agy_environment import account_input, capture, lookup, sender_config, stop_environment, summary, transport
-from agy_kernel import kernel_control, selection, verify_candidate
+from agy_kernel import candidate_receipt, kernel_control, selection, verify_candidate
 from agy_node_contract import AgyCapacity, AgyCapture, AgyControl, AgyIngress, AgyLocation, AgyPreparation
 from agy_runtime.capture import read_snapshot, save_ingress
 from cluster_archive import AgyArchiveIdentity
@@ -169,6 +170,10 @@ class AgyNode:
                 'vibebench.role': 'account', 'vibebench.release': release,
                 'vibebench.isolation-version': str(ISOLATION_VERSION)}.items()):
             raise ValueError('AGY 迁移目标镜像批次或能力不一致')
+        if request.kernel_source_version is not None:
+            required_label = ACTIVE_TUI_SOURCES[request.kernel_source_version][3]
+            if TUI_BACKEND not in (labels.get(required_label) or '').split(','):
+                raise ValueError(f'AGY 迁移目标镜像未声明所选 {request.kernel_source_version} 内核能力')
         fingerprint = json.loads(row['fingerprint_json'])
         sender_config(configuration, fingerprint, labels)
         if 'system_profile' in fingerprint:
@@ -207,9 +212,14 @@ class AgyNode:
         with self.executor._locked(read_only=True, environment_id=request.environment_id), self._runtime(request, source=True) as runtime:
             row = self._row(runtime, request, ready=self.key != 'local')
             kernel = selection(runtime, row)
+            source_version = None
             if kernel is not None:
-                verify_candidate(runtime._root(row), kernel)
-            return {'protocol': 1, **request.model_dump(), 'fingerprint_json': row['fingerprint_json'], 'kernel': kernel}
+                receipt = candidate_receipt(runtime._root(row), kernel, verify=True)
+                source_version = receipt.get('source_version')
+            result = {'protocol': 1, **request.model_dump(), 'fingerprint_json': row['fingerprint_json'], 'kernel': kernel}
+            if source_version in ACTIVE_TUI_SOURCES:
+                result['kernel_source_version'] = source_version
+            return result
 
     def _capacity_state(self, request):
         with self.executor._locked(read_only=True, environment_id=request.environment_id), self._runtime(request) as runtime:

@@ -72,11 +72,12 @@ def _is_completed_internal_step(metadata):
     return is_internal_call(call)
 
 
-def resume_copy(source, target, session, step, tail, planner_sha256=None):
+def resume_copy(source, target, session, step, tail, planner_sha256=None, *, reject_external_media=False):
     """复制已关闭的同版原生会话。仅在新副本中把待回填批次改成已确认的历史文字。
     @param source 已停止写入的本机库。@param target 新工作区的空目标路径。
     @param session 原生会话标识。@param step 已核验的模型步骤。@param tail 已配对的模型调用和用户结果，普通续问为空。
     @param planner_sha256 首次绑定工具时冻结的原生计划摘要。
+    @param reject_external_media 升级交接时拒绝含已清理外存媒体路径的会话库，改走历史重导入。
     @return 恢复后最后一个已完成的步骤编号。校验失败时由调用方走原历史导入。
     """
     if (not source.is_file() or source.is_symlink() or source.resolve() != source
@@ -114,6 +115,13 @@ def resume_copy(source, target, session, step, tail, planner_sha256=None):
                     raise ValueError('原会话已推进')
                 if status in (3, 4, 7) and not _is_completed_internal_step(metadata):
                     raise ValueError('原会话已推进')
+        if reject_external_media:
+            # 1.5.32+ 将用户上传媒体外存于原 HOME 的 .user_uploaded 目录并在 step_payload 写入绝对路径；
+            # 升级交接时旧 HOME 已清理，保留步骤若含外存路径标记则放弃复用 upgrade.db，改走历史重导入防丢图。
+            kept_limit = step - 1 if tail else step
+            for (payload,) in src.execute('SELECT step_payload FROM steps WHERE idx<=?', (kept_limit,)):
+                if isinstance(payload, bytes) and b'/.user_uploaded/' in payload:
+                    raise ValueError('原生会话含已清理外存媒体')
         with target.open('xb') as stream:
             os.fchmod(stream.fileno(), 0o600)
         with closing(sqlite3.connect(target.as_uri() + '?mode=rw', uri=True, timeout=0)) as dst, dst:

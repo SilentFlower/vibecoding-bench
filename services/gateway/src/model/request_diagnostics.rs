@@ -488,6 +488,12 @@ pub struct AgyTuiDiagnostic {
     pub ready_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_listed_ms: Option<u64>,
+    /// 新启动带工具进程完成登录后实验标志刷新的到达毫秒数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiments_ready_ms: Option<u64>,
+    /// 登录后实验标志刷新等待达到 8 秒上限后放行时为真。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiments_wait_timeout: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_seed_ms: Option<u64>,
     /// 同一尝试已写入原生历史时记录的导入原因。

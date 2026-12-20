@@ -26,7 +26,7 @@ def installed_revision(expected, backend, module_paths):
     if (receipt['backend'] != backend or receipt['protocol_version'] != OFFICIAL_BACKENDS[backend]
             or folder.parent.name != expected or manifest_digest(receipt) != expected):
         raise ValueError('AGY 实际适配包身份失配')
-    for module in (__file__, *module_paths):
+    for module in (__file__, *module_paths, folder / 'adapter.json'):
         path = Path(module).resolve()
         if path.parent != folder or digest(path) != receipt['files'].get(path.name):
             raise ValueError('AGY 实际加载模块与适配包不一致')

@@ -16,7 +16,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(source_path(REPO, 'orchestrator')))
 from database_migrations import schema_checksum
 from native_release_record import validate as validate_native_release
-from agy_auth import auth_asset_identity, native_candidate_asset_identity
+from agy_auth import auth_asset_identity, native_161_candidate_asset_identity, native_candidate_asset_identity
 from agy_kernel_release import REGISTRATION_SHA256
 from database_migration_contract import load_registry, registry_contract
 from system_update_contract import INDEX_LIMIT, MANIFEST_LIMIT, ROLES, strict_json, utc_now, validate_index, validate_release, validate_migration_evidence, validate_migration_plan
@@ -192,6 +192,8 @@ def create_release(manifest_path: Path, policy_path: Path, output: Path, key: Pa
     contracts = data_contracts(root)
     agy_asset = auth_asset_identity(build.get('agy_auth'))
     candidate = native_candidate_asset_identity(build.get('agy_native_candidate'), builtin=build.get('agy_auth'))
+    candidate_161 = native_161_candidate_asset_identity(
+        build.get('agy_native_161_candidate'), builtin=build.get('agy_auth'))
     version = 2 if migration_evidence is not None else 1
     value = {'schema_version': version, 'release': 'system-' + build['release'], 'sequence': sequence,
         'published_at': utc_now(), 'platform': 'linux/amd64', 'changes': changes,
@@ -235,6 +237,8 @@ def create_release(manifest_path: Path, policy_path: Path, output: Path, key: Pa
                 identity['agy_native_candidate'] = candidate
                 # 登记包也随候选执行体进入账号镜像，配套变化需要选用新镜像。
                 identity['agy_registration_sha256'] = REGISTRATION_SHA256
+            if candidate_161 is not None:
+                identity['agy_native_161_candidate'] = candidate_161
             value[role]['content_sha256'] = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     evidence = None
     if migration_evidence is not None:

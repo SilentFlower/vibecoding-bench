@@ -402,3 +402,50 @@ class AgyMigrationTests(unittest.TestCase):
                         connection.execute("UPDATE agy_node_assignments SET phase='ready' WHERE account_id=7")
                 finally:
                     connection.close()
+
+    def test_161_migration_preflight_rejects_target_without_161_label_before_fence(self) -> None:
+        """源环境已选 1.6.1 时，预检阶段即校验目标节点 1.6.1 标签并在隔离前拒绝。@return 无。"""
+        from contextlib import nullcontext
+        from agy_auth import CANDIDATE_161_LABEL, CANDIDATE_LABEL
+        from agy_node import AgyNode
+        from agy_node_contract import AgyPreparation
+        from account_isolation import ISOLATION_VERSION
+
+        # 直接验证目标节点 _preflight 在缺少 1.6.1 标签时拒绝，带 1.6.1 标签时放行。
+        base_labels = {
+            'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'rel-1',
+            'vibebench.isolation-version': str(ISOLATION_VERSION),
+            'vibebench.agy-runtime-protocol': '1', 'vibebench.agy-tool-continuation-protocol': '1',
+            'vibebench.agy-progress-prompt-protocol': '1', 'vibebench.agy-subagent-prompt-protocol': '1',
+            'vibebench.agy-auto-compact-protocol': '1', 'vibebench.agy-credential-relay-protocol': '1',
+            'vibebench.agy-runtime-source-sha256': 'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48',
+            CANDIDATE_LABEL: 'agy_tui',
+        }
+        client = Mock()
+        client.images.get.return_value = SimpleNamespace(attrs={'Config': {'Labels': dict(base_labels)}})
+        local_rt = SimpleNamespace(image='target-img', network='net-1', capacity_lock=nullcontext(),
+                                   _make_room=Mock(), deployment='dep')
+        executor = SimpleNamespace(client=client, local_runtime=local_rt, deployment='dep')
+        node_svc = object.__new__(AgyNode)
+        node_svc.executor = executor
+        node_svc.key = 'local'
+        env_row = {'environment_id': 'a' * 32, 'name': 'agy:7', 'account_id': None, 'generation': 2,
+                   'fingerprint_json': json.dumps({'platform': 'antigravity'})}
+        cfg = {'account_id': 7, 'platform': 'antigravity', 'auth_type': 'oauth', 'status': 'active',
+               'credential_state': {'phase': 'ready'}}
+        req_161 = AgyPreparation(node_key='local', account_id=7, environment_id='a' * 32,
+                                 assignment_revision=2, generation=2, environment=env_row,
+                                 configuration=cfg, kernel_source_version='1.6.1')
+        with patch('agy_node.configured_release', return_value='rel-1'), \
+                patch('agy_node.account_input'), patch('agy_node.sender_config'):
+            with self.assertRaisesRegex(ValueError, '1.6.1 内核能力'):
+                node_svc._preflight(req_161)
+            client.images.get.return_value = SimpleNamespace(
+                attrs={'Config': {'Labels': {**base_labels, CANDIDATE_161_LABEL: 'agy_tui'}}})
+            receipt = node_svc._preflight(req_161)
+            self.assertEqual(receipt['phase'], 'compatible')
+        # 普通 agy-prepare / 节点恢复未传 kernel_source_version 时，exclude_none=True 必须省略该字段以兼容旧节点。
+        req_default = AgyPreparation(node_key='local', account_id=7, environment_id='a' * 32,
+                                     assignment_revision=2, generation=2, environment=env_row,
+                                     configuration=cfg)
+        self.assertNotIn('kernel_source_version', req_default.model_dump(exclude_none=True))

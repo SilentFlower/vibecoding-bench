@@ -16,12 +16,14 @@ from pathlib import Path
 from threading import Event, Thread
 
 from agy_auth import (
+    ACTIVE_TUI_SOURCES, ACTIVE_TUI_SOURCES_BY_SHA256,
+    CANDIDATE_161_BINARY, CANDIDATE_161_BYTES, CANDIDATE_161_SHA256, CANDIDATE_161_VERSION,
     CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_LABEL, CANDIDATE_SHA256, CANDIDATE_VERSION,
     LEGACY_BINARY, LEGACY_SOURCE_BYTES, LEGACY_SOURCE_SHA256, LEGACY_SOURCE_VERSION, TUI_BACKEND,
 )
 from account_update_identity import configured_release
 from agy_kernel_release import (
-    DEFAULT_KERNEL, PRESET_KERNELS, REGISTRATION_ARCHIVE, REGISTRATION_BYTES, REGISTRATION_IMAGE_PATH,
+    DEFAULT_KERNEL, PRESET_KERNELS, PRESET_VERSIONS, REGISTRATION_ARCHIVE, REGISTRATION_BYTES, REGISTRATION_IMAGE_PATH,
     REGISTRATION_SHA256, RETIRED_KERNEL_ERROR, RETIRED_PRESET,
 )
 from runtime_files import atomic_json, directory_fd, private_directory
@@ -40,7 +42,8 @@ MAX_BUNDLE_BYTES = 64 * 1024 ** 2
 FORCE_DRAIN_SECONDS = 30
 FORCE_SETTLE_SECONDS = 60
 NATIVE_SOURCES = {LEGACY_SOURCE_SHA256: (LEGACY_SOURCE_VERSION, LEGACY_SOURCE_BYTES, LEGACY_BINARY),
-                  CANDIDATE_SHA256: (CANDIDATE_VERSION, CANDIDATE_BYTES, CANDIDATE_BINARY)}
+                  CANDIDATE_SHA256: (CANDIDATE_VERSION, CANDIDATE_BYTES, CANDIDATE_BINARY),
+                  CANDIDATE_161_SHA256: (CANDIDATE_161_VERSION, CANDIDATE_161_BYTES, CANDIDATE_161_BINARY)}
 TUI_MODULES = ('__init__.py', 'adapter.py', 'interactive.py', 'storage.py', 'tui_catalog.py', 'tui_supervisor.py')
 
 
@@ -80,11 +83,22 @@ def _inventory(package, *, deployed=False):
     modules = sorted(package.glob('*.py'))
     descriptor = package / 'adapter.json'
     tui = descriptor.exists() or descriptor.is_symlink()
+    tui_version = None
     if tui:
         if (_ordinary(descriptor, deployed=deployed).st_size > MAX_BUNDLE_BYTES
-                or json.loads(descriptor.read_bytes()) != {'backend': TUI_BACKEND}
                 or resources.exists() or resources.is_symlink()):
             raise ValueError('AGY V2 候选目录身份不符')
+        try:
+            descriptor_data = json.loads(descriptor.read_bytes())
+        except (OSError, ValueError) as error:
+            raise ValueError('AGY V2 候选目录身份不符') from error
+        if (not isinstance(descriptor_data, dict)
+                or descriptor_data.get('backend') != TUI_BACKEND
+                or set(descriptor_data) - {'backend', 'source_version'}):
+            raise ValueError('AGY V2 候选目录身份不符')
+        tui_version = descriptor_data.get('source_version', CANDIDATE_VERSION)
+        if not isinstance(tui_version, str) or tui_version not in ACTIVE_TUI_SOURCES:
+            raise ValueError('AGY V2 候选目录目标版本不受支持')
         required, entries = TUI_MODULES, [*modules, descriptor]
     else:
         _ordinary(resources, deployed=deployed, directory=True)
@@ -107,8 +121,9 @@ def _inventory(package, *, deployed=False):
             raise ValueError('候选内核缺少执行权限')
         files[path.relative_to(package).as_posix()] = _digest(path)
     if tui:
-        return {'backend': TUI_BACKEND, 'protocol_version': 2, 'source_version': CANDIDATE_VERSION,
-                'source_sha256': CANDIDATE_SHA256, 'files': files}
+        source_sha = ACTIVE_TUI_SOURCES[tui_version][0]
+        return {'backend': TUI_BACKEND, 'protocol_version': 2, 'source_version': tui_version,
+                'source_sha256': source_sha, 'files': files}
     admission = json.loads((resources / 'admission.json').read_bytes())
     expected = admission.get('resource_hashes', {}) if isinstance(admission, dict) else {}
     if (not isinstance(admission, dict)
@@ -137,10 +152,12 @@ def _receipt(folder, *, verify=False):
             or _identity(value) != folder.name):
         raise ValueError('候选内核摘要失配，请重新准备制品')
     if 'backend' in value:
+        source_version = value.get('source_version')
+        expected_source = ACTIVE_TUI_SOURCES.get(source_version) if isinstance(source_version, str) else None
         if (set(value) != {'backend', 'protocol_version', 'source_version', 'source_sha256', 'files'}
                 or value['backend'] != TUI_BACKEND or type(value['protocol_version']) is not int
-                or value['protocol_version'] != 2 or value['source_version'] != CANDIDATE_VERSION
-                or value['source_sha256'] != CANDIDATE_SHA256):
+                or value['protocol_version'] != 2 or expected_source is None
+                or value['source_sha256'] != expected_source[0]):
             raise ValueError('AGY V2 登记版本失配')
     else:
         if type(value.get('protocol_version')) is not int or value['protocol_version'] != 1:
@@ -152,18 +169,22 @@ def _receipt(folder, *, verify=False):
 
 
 def _is_active_kernel(metadata: dict | None) -> bool:
-    """判断候选清单是否为现役 1.5.20 V2 请求内核。@param metadata 候选清单。@return 现役 V2 时为真。"""
-    return (isinstance(metadata, dict)
-            and metadata.get('source_sha256') == CANDIDATE_SHA256
+    """判断候选清单是否为现役 V2 请求内核（1.5.20 或 1.6.1）。@param metadata 候选清单。@return 现役 V2 时为真。"""
+    if not isinstance(metadata, dict):
+        return False
+    source = metadata.get('source_sha256')
+    profile = ACTIVE_TUI_SOURCES_BY_SHA256.get(source) if isinstance(source, str) else None
+    return (profile is not None
+            and metadata.get('source_version') == profile[0]
             and metadata.get('backend') == TUI_BACKEND
             and metadata.get('protocol_version') == 2)
 
 
 def _is_active_implementation(identity: object) -> bool:
-    """判断目录项中的候选实现是否为现役 1.5.20 V2。@param identity 候选身份字典。@return 现役 V2 时为真。"""
+    """判断目录项中的候选实现是否为现役 V2。@param identity 候选身份字典。@return 现役 V2 时为真。"""
     return (isinstance(identity, dict)
             and identity.get('backend') == TUI_BACKEND
-            and identity.get('source_version') == CANDIDATE_VERSION)
+            and identity.get('source_version') in ACTIVE_TUI_SOURCES)
 
 
 def filter_active_catalog(value: dict) -> dict:
@@ -255,11 +276,12 @@ def configured_paths(agy: dict, identifier: str | None, metadata: dict | None, l
     if identifier is None or not _is_active_kernel(metadata):
         raise ValueError(RETIRED_KERNEL_ERROR)
     source = metadata['source_sha256']
+    version, _, binary_path, label = ACTIVE_TUI_SOURCES_BY_SHA256[source]
     backend = metadata.get('backend', 'agy')
-    if backend not in (labels.get(CANDIDATE_LABEL) or '').split(','):
-        raise ValueError('目标发送器镜像未声明所选 1.5.20 内核能力')
+    if backend not in (labels.get(label) or '').split(','):
+        raise ValueError(f'目标发送器镜像未声明所选 {version} 内核能力')
     result = {key: value for key, value in agy.items() if key not in ('backend', 'adapter_revision', 'tui_catalog')}
-    result.update(source_sha256=source, binary_path=NATIVE_SOURCES[source][2],
+    result.update(source_sha256=source, binary_path=binary_path,
                   module_root=module_root(identifier), work_root=work_root(identifier),
                   protocol_version=metadata.get('protocol_version', 1))
     if backend == TUI_BACKEND:
@@ -417,6 +439,8 @@ def _read_registration(runtime, image) -> bytes:
 def prepare_preset(runtime, row: dict, preset: str) -> None:
     """从当前配置的目标账号镜像准备一个官方候选。@param runtime 所属运行时。@param row 当前环境。@param preset 产品选择。@return 无。"""
     target = PRESET_KERNELS[preset]
+    version = PRESET_VERSIONS[preset]
+    required_label = ACTIVE_TUI_SOURCES[version][3]
     from account_isolation import ISOLATION_VERSION
     from account_update_identity import role_release
 
@@ -425,13 +449,13 @@ def prepare_preset(runtime, row: dict, preset: str) -> None:
         if (any(labels.get(key) != value for key, value in {
                 'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': release,
                 'vibebench.isolation-version': str(ISOLATION_VERSION)}.items())
-                or TUI_BACKEND not in (labels.get(CANDIDATE_LABEL) or '').split(',')):
-            raise ValueError('账号环境的发行镜像未声明所选 1.5.20 内核能力')
+                or TUI_BACKEND not in (labels.get(required_label) or '').split(',')):
+            raise ValueError(f'账号环境的发行镜像未声明所选 {version} 内核能力')
 
     if row.get('sender_container_id'):
-        # 先确认运行中的发送器镜像支持 V2 依赖，避免向不兼容旧容器热切。
+        # 先确认运行中的发送器镜像支持所选版本的执行体与依赖，避免向不兼容旧容器热切。
         check_image(_account_image(runtime, row), role_release(runtime, row))
-    # 归档摘要绑定当前控制面批次；统一从目标账号镜像提取单 V2 登记包，保证旧镜像上的存量 V1 账号也能热切 V2。
+    # 归档摘要绑定当前控制面批次；统一从目标账号镜像提取登记包，保证旧镜像上的存量账号也能按能力热切。
     target_image = runtime.client.images.get(runtime.image)
     check_image(target_image, configured_release(runtime))
     _prepare_registered_kernel(runtime, row, target_image, target)
@@ -498,9 +522,12 @@ def verify_rebuild_kernel(runtime, row: dict, image_reference: str) -> None:
 
 
 def _probe_running(sender, options: dict) -> None:
-    """检查已登记 V2 模块和 1.5.20 实际执行体。@param sender 当前发送器。@param options 配套配置。@return 无。"""
-    if options.get('backend') != TUI_BACKEND or options.get('source_sha256') != CANDIDATE_SHA256:
+    """检查已登记 V2 模块和对应版本的实际执行体。@param sender 当前发送器。@param options 配套配置。@return 无。"""
+    source = options.get('source_sha256')
+    profile = ACTIVE_TUI_SOURCES_BY_SHA256.get(source) if isinstance(source, str) else None
+    if options.get('backend') != TUI_BACKEND or profile is None:
         raise ValueError(RETIRED_KERNEL_ERROR)
+    _, expected_bytes, expected_binary, _ = profile
     path = options['module_root']
     probe = ('import sys\nfrom hashlib import file_digest\nfrom pathlib import Path\n'
              'from agy_runtime import interactive, storage, tui_catalog, tui_supervisor\n'
@@ -514,7 +541,7 @@ def _probe_running(sender, options: dict) -> None:
              'assert binary.is_file() and binary.stat().st_size == int(sys.argv[-2])\n'
              'with binary.open("rb") as stream:\n'
              '    assert file_digest(stream, "sha256").hexdigest() == sys.argv[-1]')
-    args = [path, options['adapter_revision'], TUI_BACKEND, CANDIDATE_BINARY, str(CANDIDATE_BYTES), CANDIDATE_SHA256]
+    args = [path, options['adapter_revision'], TUI_BACKEND, expected_binary, str(expected_bytes), source]
     result = sender.exec_run(['timeout', '20s', 'env', 'PYTHONPATH=' + path + ':' + PLATFORM_ROOT
         + ':/usr/local/bin', 'python3', '-P', '-c', probe, *args], user='1001:1001')
     if result.exit_code:

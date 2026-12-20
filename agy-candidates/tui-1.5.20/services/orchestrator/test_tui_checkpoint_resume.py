@@ -879,3 +879,97 @@ class CheckpointTests(TestCase):
                 self.assertEqual(data.get('tui_diagnostic', {}).get('shadow_fork'), 'exact', data)
                 break
         self.assertEqual(self.actors[-1].prompts[-1], tui_supervisor.AWAY_SUMMARY_PROMPT)
+
+    def test_161_upgrade_checkpoint_rejects_missing_source_and_external_media_falls_back(self) -> None:
+        """1.6.1 必须拒绝缺失 source_sha256 的历史 1.5.20 检查点，且升级交接遇 .user_uploaded 外存媒体时干净回落历史重导入。@return 无。"""
+        sha_161 = interactive.KNOWN_SOURCES['1.6.1'][1]
+        head = [{'role': 'user', 'parts': [{'text': '带图问题'}]}]
+        self._send(head, messages=True, tools=False)
+
+        # 模拟旧版 1.5.20 检查点未写入 source_sha256 字段，并经 clear_work_copies(upgrade=True) 封存 upgrade.db。
+        sessions = list(self.root.rglob('session.json'))
+        self.assertTrue(sessions)
+        for path in sessions:
+            data = json.loads(path.read_bytes())
+            if isinstance(data.get('restart'), dict):
+                data['restart'].pop('source_sha256', None)
+                path.write_text(json.dumps(data))
+        self.owner.close()
+        runtime = SimpleNamespace(_root=lambda row: self.root)
+        clear_work_copies(runtime, {'generation': 1}, upgrade=True)
+        self.assertTrue(list(self.root.rglob('upgrade.db')))
+
+        # 1. 在 1.6.1 身份下，缺失 source_sha256 的旧 1.5.20 upgrade.db 不得跨二进制复用，必须走标准冷导入。
+        with patch.object(interactive, 'SOURCE_VERSION', '1.6.1'), \
+                patch.object(interactive, 'SOURCE_SHA', sha_161):
+            self.revision = 'b' * 64
+            self._start(2)
+            follow = [*head, ANSWER, {'role': 'user', 'parts': [{'text': '跨二进制续问'}]}]
+            diag_cross = self._send(follow, messages=True, tools=False)
+            self.assertIsNone(diag_cross.get('checkpoint_resume'))
+            self.assertIsNotNone(self.actors[-1].seed)
+
+        # 2. 同 1.6.1 升级交接：使用真实 PNG inlineData 历史，当保留步骤含 /.user_uploaded/ 外存媒体时必须回落冷导入，
+        #    断言重导入完整保留原 PNG 字节与数量，且不泄露任何旧容器 .user_uploaded 路径。
+        with patch.object(interactive, 'SOURCE_VERSION', '1.6.1'), \
+                patch.object(interactive, 'SOURCE_SHA', sha_161):
+            import base64
+            import struct
+            import zlib
+            def _png_chunk(tag, body):
+                raw = tag + body
+                return struct.pack('>I', len(body)) + raw + struct.pack('>I', zlib.crc32(raw) & 0xffffffff)
+            png_bytes = (b'\x89PNG\r\n\x1a\n'
+                         + _png_chunk(b'IHDR', struct.pack('>IIBBBBB', 2, 2, 8, 2, 0, 0, 0))
+                         + _png_chunk(b'IDAT', zlib.compress(b'\x00' + b'\xff\x00\x00' * 2 + b'\x00' + b'\xff\x00\x00' * 2))
+                         + _png_chunk(b'IEND', b''))
+            png_b64 = base64.b64encode(png_bytes).decode('ascii')
+            png_turn = {'role': 'user', 'parts': [{'text': '1.6.1 带图轮'}, {'inlineData': {'mimeType': 'image/png', 'data': png_b64}}]}
+            self.owner.close()
+            self.session = 'c' * 64
+            self.revision = 'c' * 64
+            self._start(3)
+            self._send([png_turn], messages=True, tools=False)
+            dbs = [p for p in self.root.rglob('*.db') if p.name != 'upgrade.db' and 'c' * 64 in str(p)]
+            self.assertTrue(dbs)
+            with sqlite3.connect(dbs[-1]) as con:
+                row0 = con.execute('SELECT step_payload FROM steps WHERE idx=0').fetchone()
+                con.execute('UPDATE steps SET step_payload=? WHERE idx=0',
+                            (row0[0] + b'/native/agy-tui-sessions/old/home/.gemini/antigravity-cli/brain/s/.user_uploaded/uploaded_media_1.png',))
+                con.commit()
+            self.owner.close()
+            clear_work_copies(runtime, {'generation': 3}, upgrade=True)
+            self.revision = 'd' * 64
+            self._start(4)
+            diag_media = self._send(
+                [png_turn, ANSWER, {'role': 'user', 'parts': [{'text': '升级后追问'}]}],
+                messages=True, tools=False,
+            )
+            self.assertIsNone(diag_media.get('checkpoint_resume'))
+            reimported = self.actors[-1]
+            self.assertIsNotNone(reimported.seed)
+            # 核对重导入保留了完整历史 PNG 字节且正文不含任何旧容器 .user_uploaded 路径。
+            seed_steps, seed_images = reimported.seed
+            self.assertEqual(len(seed_images), 1)
+            self.assertEqual(seed_images[0]['mimeType'], 'image/png')
+            self.assertEqual(base64.b64decode(seed_images[0]['data']), png_bytes)
+            self.assertTrue(all('.user_uploaded' not in text for _, text in seed_steps))
+            self.assertNotIn('.user_uploaded', reimported.prompts[-1])
+
+            # 3. 同一 1.6.1 升级交接对不含外存媒体的纯文本会话依然命中 upgrade.db 保缓存。
+            self.owner.close()
+            self.session = 'e' * 64
+            self.revision = 'e' * 64
+            self._start(5)
+            self._send([{'role': 'user', 'parts': [{'text': '1.6.1 纯文本轮'}]}], messages=True, tools=False)
+            self.owner.close()
+            clear_work_copies(runtime, {'generation': 5}, upgrade=True)
+            self.revision = 'f' * 64
+            self._start(6)
+            diag_text = self._send(
+                [{'role': 'user', 'parts': [{'text': '1.6.1 纯文本轮'}]}, ANSWER,
+                 {'role': 'user', 'parts': [{'text': '升级后纯文本追问'}]}],
+                messages=True, tools=False,
+            )
+            self.assertEqual(diag_text.get('checkpoint_resume'), 'upgrade')
+            self.assertIsNone(self.actors[-1].seed)

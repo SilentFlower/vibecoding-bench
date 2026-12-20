@@ -19,16 +19,16 @@ python3 deploy/flower2api/agy_artifact.py prepare-registration --directory <登�
 sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_images.py --manifest releases/v3-local.json
 ```
 
-- `prepare-candidate` 流式下载并双层校验官方 `1.5.20` 归档与唯一成员 `antigravity`（281662176 字节，SHA-256 `f4fd2a6b...`），原子发布为 `agy-1.5.20` 并经 `GITHUB_ENV` 写入 `V3_AGY_NATIVE_CANDIDATE_ASSET`。
-- `verify_agy_runtime.native_probe(image, *, crash=False, image_package=False)` 正式验收以 `image_package=True` 验证镜像内单 V2 登记包（232602 字节，SHA-256 `c45dda1d...`），只挂合成状态。
+- `prepare-candidate --version all` 流式下载并双层校验官方 `1.5.20`（281662176 字节，SHA-256 `f4fd2a6b...`）与 `1.6.1`（369959912 字节，SHA-256 `93a2c733...`）归档与唯一成员 `antigravity`，原子发布为 `agy-1.5.20` 与 `agy-1.6.1` 并经 `GITHUB_ENV` 写入 `V3_AGY_NATIVE_CANDIDATE_ASSET` 与 `V3_AGY_NATIVE_161_ASSET`。
+- `verify_agy_runtime.native_probe(image, *, crash=False, image_package=False, preset='1.5.20-v2')` 正式验收以 `image_package=True` 分别验证镜像内双 V2 登记包（469259 字节，SHA-256 `d31dd0cb...`）的 `1.5.20-v2` 与 `1.6.1-v2`（正常与 `SIGKILL`），只挂合成状态。
 - 探针失败在 stderr 输出脱敏 `event=agy-probe-failure`（含 `phase`、`credential_generation`、`capture_failed` 及白名单 `state/event_counts/error_codes/runtime`）；清理异常另输出 `event=agy-probe-cleanup-failure,steps=[connection|container|state|client]`。
 
 ### 3. Contracts
 
-- 官方 `1.5.20` 归档固定为 103733851 字节、SHA-256 `7a29d559fed896471a846e067023eee84e4bed60654f1dd0c9e00f70671565eb`；执行体固定为 281662176 字节、SHA-256 `f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48`，保持在 Git 源码之外。
-- Dockerfile 专属白名单仅允许 `agy-native-candidate/agy-1.5.20`、缺省标记与 `orchestrator/agy_runtime/**`。`account` 镜像移除 C 编译层，以 `--only-binary=:all: --no-deps` 安装固定版本 `Pillow` 与 `agy-tui-requirements.txt` 至 `/opt/v3/python`，并原位只读保留 `/opt/v3/python/agy_runtime/resources/system-prompt-homoglyph-v1.json`（SHA-256 `5f54c46b...`）；镜像标签收缩为 `vibebench.agy-runtime-1520-candidates=agy_tui`，不再包含 `/usr/local/bin/agy-1.5.9`、`observer-c`、`relocation_reclaim.so` 与 `vibebench.agy-criu`。
-- 正式构建通过 `stage_native_candidate()` 单次暂存执行体，产出统一 `1.5.20` 的 `agy_auth` 与 `agy_native_candidate` 清单字段；读侧 `auth_asset_identity()` 与 `manage.inspect_images` 向后兼容历史 `1.5.9` 清单以支持整批回退。已有 `v2` 宿主在走离线包更新或 GHCR 拉取失败自动降级至离线包前，须按同协议源码刷新流程同步 `manage.py`、`agy_auth.py` 等宿主更新器副本。
-- `verify_agy_images.py` 在发布前通过 `sudo` 调用同一虚拟环境，在 UID 1001、断网、只读根、cap-drop 容器内核对：`pyte`、真实多帧 GIF 逐帧像素解码与 PNG 编码、同形体规则文件摘要、`agy-1.5.20` 与单 V2 登记包、退役文件缺失，以及正常停机（`stopped.json`）与 `SIGKILL` 物理退出的零模型提交门禁（拦截 `model_start`/`gemini_response`/`prompt_write`）。
+- 官方 `1.5.20` 归档固定为 103733851 字节、SHA-256 `7a29d559...`（执行体 281662176 字节，`f4fd2a6b...`）；官方 `1.6.1` 归档固定为 130971707 字节、SHA-256 `773d7e6b...`（执行体 369959912 字节，`93a2c733...`），均保持在 Git 源码之外。
+- Dockerfile 专属白名单允许 `agy-native-candidate/agy-1.5.20`、`agy-native-candidate/agy-1.6.1`、缺省标记与 `orchestrator/agy_runtime/**`。镜像标签发射 `vibebench.agy-runtime-1520-candidates=agy_tui` 与 `vibebench.agy-runtime-161-candidates=agy_tui`，`system_release.py` 将 `agy_native_161_candidate` 纳入账号 `content_sha256` 身份。
+- 正式构建暂存双执行体，产出 `agy_auth`、`agy_native_candidate`（`1.5.20`）与 `agy_native_161_candidate`（`1.6.1`）清单字段；读侧兼容历史 `1.5.20` 单执行体与 `1.5.9` 清单。整批回滚至不含 `1.6.1` 标签的旧镜像前，宿主预检拦截全部本地/远程 `1.6.1` 账号与待切记录。
+- `verify_agy_images.py` 在发布前通过 `sudo` 调用同一虚拟环境，在 UID 1001、断网、只读根、cap-drop 容器内核对：`pyte`、真实多帧 GIF 逐帧像素解码与 PNG 编码、同形体规则文件摘要、`agy-1.5.20`、`agy-1.6.1` 与双 V2 登记包、退役文件缺失，以及 `1.5.20-v2` 与 `1.6.1-v2` 双预设的正常停机（`stopped.json`）与 `SIGKILL` 物理退出零模型提交门禁。
 - 连接、容器、临时状态及 Docker 客户端独立尝试清理；诊断或清理异常保留原验证错误。原验证成功而清理失败时返回非零状态。
 
 ### 4. Validation & Error Matrix

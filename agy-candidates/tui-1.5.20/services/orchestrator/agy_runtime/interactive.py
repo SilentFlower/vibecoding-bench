@@ -37,8 +37,33 @@ from .tui_caller_tools import (
 from .tui_rejections import STANDARD_FIELD
 from .tui_caller_stdio import RESOURCE_PREFIX, SERVER
 
-SOURCE_SHA = 'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48'
-SOURCE_BYTES = 281662176
+KNOWN_SOURCES = {
+    '1.5.20': (281662176, 'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48'),
+    '1.6.1': (369959912, '93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57'),
+}
+
+
+def _source_identity(descriptor=None):
+    """按同级 adapter.json 解析当前 V2 内核绑定的固定原厂执行体身份。
+    @param descriptor 可选描述文件路径，缺省读取模块同级 adapter.json。
+    @return (版本, 字节数, SHA-256)。
+    """
+    path = Path(__file__).resolve().with_name('adapter.json') if descriptor is None else Path(descriptor)
+    try:
+        raw = json.loads(path.read_bytes()) if path.is_file() and not path.is_symlink() else {'backend': 'agy_tui'}
+    except (OSError, ValueError) as error:
+        raise ValueError('AGY V2 适配描述无效') from error
+    if not isinstance(raw, dict) or raw.get('backend') != 'agy_tui':
+        raise ValueError('AGY V2 适配后端无效')
+    extra = set(raw) - {'backend', 'source_version'}
+    version = raw.get('source_version', '1.5.20')
+    if extra or not isinstance(version, str) or version not in KNOWN_SOURCES:
+        raise ValueError('AGY V2 目标执行体版本不受支持')
+    size, digest_hex = KNOWN_SOURCES[version]
+    return version, size, digest_hex
+
+
+SOURCE_VERSION, SOURCE_BYTES, SOURCE_SHA = _source_identity()
 TEXT_PROJECTION = True
 TOOL_PROJECTION = True
 TOOL_TEXT_FOLLOWUP = True
@@ -58,6 +83,10 @@ AUTO_COMPACT = True
 MANAGED_REFRESH = True
 TRANSCRIPT = Path('.gemini/antigravity-cli/brain')
 READY = b'? for shortcuts'
+EXPERIMENTS_REFRESHED = b'Experiments refreshed after login'
+# 带客户端工具的新进程须等待登录后实验标志（含 enable-customization-kind-mcp）刷新完成再提交首轮，
+# 否则真实代理冷启动易发生首轮缺失 MCP 工具与次轮缓存击穿；单独设 8s 有界上限防止离线或故障上游死锁。
+EXPERIMENT_REFRESH_WAIT_SECONDS = 8.0
 TERMINAL_STOP_SECONDS = 2
 # 等待原厂从 PTY 从端消费完粘贴并完成重绘静默后再独立写入回车；有上限防止持续重绘或静默终端饿死提交。
 PASTE_ECHO_TIMEOUT_SECONDS = .5
@@ -837,6 +866,117 @@ def _log_names(home):
         return set()
 
 
+def _log_offsets(home):
+    """记录当前 HOME 下各原生日志的 inode 与字节偏移，兼容同秒内重启复用文件名时的日志隔离。
+    @param home 原生 HOME。@return {文件名: (st_dev, st_ino, st_size)}。
+    """
+    folder = home / TRANSCRIPT.parent / 'log'
+    offsets = {}
+    try:
+        if not folder.is_dir() or folder.resolve() != folder:
+            return offsets
+        for path in folder.glob('cli-*.log'):
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                info = path.stat()
+                offsets[path.name] = (info.st_dev, info.st_ino, info.st_size)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return offsets
+
+
+def _experiments_refreshed(home, known_offsets):
+    """检查本次新启动进程写出的 CLI 日志是否已完成登录后实验刷新。
+    @param home 原生 HOME。@param known_offsets 启动前各日志的 (st_dev, st_ino, st_size) 快照。
+    @return 新日志增量包含刷新完成标记时返回真。
+    """
+    folder = home / TRANSCRIPT.parent / 'log'
+    try:
+        if not folder.is_dir() or folder.resolve() != folder:
+            return False
+        paths = sorted(folder.glob('cli-*.log'), reverse=True)
+    except OSError:
+        return False
+    for path in paths:
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            with open(path, 'rb', opener=lambda target, flags: os.open(target, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+                info = os.fstat(stream.fileno())
+                prior = known_offsets.get(path.name)
+                start = 0
+                if prior is not None and (info.st_dev, info.st_ino) == prior[:2]:
+                    if info.st_size <= prior[2]:
+                        continue
+                    start = prior[2]
+                if start:
+                    stream.seek(start)
+                if EXPERIMENTS_REFRESHED in stream.read(2 * 1024 * 1024):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _wait_terminal_ready(home, caller, terminal, known_offsets, until, cancelled, *, diagnostic=None,
+                         ready_stage='ready_ms', mcp_stage='mcp_listed_ms',
+                         on_stage=None, stage_prefix='', wait_experiments=True):
+    """统一等待新启动的终端完成编辑器就绪、MCP 列表及登录实验标志刷新。
+    覆盖普通首启、历史冷导入二次启动及附件停滞重启三条路径，避免新进程在实验标志返回前抢跑丢工具。
+    @param home 原生 HOME。@param caller 调用方工具对象或空。@param terminal 当前原厂终端实例。
+    @param known_offsets 启动前日志偏移快照。@param until 原请求单调截止。@param cancelled 取消信号。
+    @param diagnostic 本轮诊断或空。@param ready_stage 就绪耗时字段名。@param mcp_stage MCP 耗时字段名。
+    @param on_stage 阶段变更回调或空。@param stage_prefix 阶段名前缀（如 'seed_'）。
+    @param wait_experiments 是否等待登录后实验标志刷新；待立即关闭的冷导入预热终端可跳过。@return 无。
+    """
+    def mark(name):
+        if on_stage is not None:
+            on_stage(stage_prefix + name)
+
+    mark('wait_ready')
+    while READY not in ANSI.sub(b'', terminal.recent):
+        terminal.advance(until, cancelled)
+    if diagnostic is not None:
+        diagnostic.observe(ready_stage)
+    # 原厂可以在工具发现期间重绘冷恢复的历史。就绪提示一经读到即可保留。
+    if not caller:
+        return
+    mark('mcp_list')
+    while not caller.listed(home):
+        terminal.advance(until, cancelled)
+    if diagnostic is not None:
+        diagnostic.observe(mcp_stage)
+    if not wait_experiments:
+        return
+    mark('experiments_ready')
+    exp_until = min(until, time.monotonic() + EXPERIMENT_REFRESH_WAIT_SECONDS)
+    while not _experiments_refreshed(home, known_offsets):
+        if cancelled is not None and cancelled.is_set():
+            raise InputError('request_cancelled')
+        now = time.monotonic()
+        if now >= until:
+            raise InputError('request_deadline_exceeded')
+        if now >= exp_until:
+            if diagnostic is not None:
+                diagnostic.facts['experiments_wait_timeout'] = True
+            return
+        try:
+            terminal.advance(exp_until, cancelled)
+        except InputError as error:
+            if (str(error) == 'request_deadline_exceeded'
+                    and (cancelled is None or not cancelled.is_set())
+                    and time.monotonic() < until):
+                if diagnostic is not None:
+                    diagnostic.facts['experiments_wait_timeout'] = True
+                return
+            raise
+    if diagnostic is not None:
+        diagnostic.observe('experiments_ready_ms')
+
+
 class _ExecutorWatch:
     """一轮进行中增量读取本进程 CLI 日志，识别原厂已放弃本轮的执行器与发送失败错误。"""
 
@@ -1136,6 +1276,7 @@ class Terminal:
             env = {'HOME': str(home), 'TMPDIR': str(private_dir(home / 'tmp')), 'PATH': '/usr/bin:/bin',
                    'SHELL': '/bin/sh', 'LANG': 'C.UTF-8', 'TERM': 'xterm-256color',
                    'AGY_CLI_DISABLE_AUTO_UPDATE': 'true', 'GIT_CONFIG_NOSYSTEM': '1',
+                   'AGY_CLI_OSC94': 'off', 'AGY_CLI_GRAPHICS': 'off',
                    'NO_PROXY': '127.0.0.1,localhost'}
             if proxy:
                 env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy, ALL_PROXY=proxy)
@@ -1145,6 +1286,9 @@ class Terminal:
                 # 系统根证书之外只追加本机刷新端点的叶证书，其余主机校验不变。
                 env['SSL_CERT_FILE'] = str(trust)
             command = ['/usr/bin/setsid', '--ctty', f'/proc/self/fd/{image}', '--model', model, '--agent', AGENT_NAME]
+            if SOURCE_VERSION != '1.5.20':
+                # 1.6.x 引入共享本地 server；受管隔离会话显式禁用避免跨终端串连。
+                command.append('--no-server')
             if resume:
                 command.extend(['--resume', resume])
             self.process = subprocess.Popen(command, cwd=work, env=env, stdin=slave, stdout=slave,
@@ -1627,6 +1771,7 @@ class Conversation:
             if self.resume and not (self.home / '.gemini/antigravity-cli/conversations' / (self.resume + '.db')).is_file():
                 raise InputError('agy_tui_session_missing')
             self._startup_logs = _log_names(self.home)
+            self._startup_log_offsets = _log_offsets(self.home)
             self.terminal = Terminal(image, self.home, work, model, proxy, self.resume, compact, self.trust)
         except Exception:
             if self.caller:
@@ -1663,18 +1808,13 @@ class Conversation:
         try:
             def wait_editor(verify_restored):
                 nonlocal stage
-                stage = 'wait_ready'
-                while READY not in ANSI.sub(b'', terminal.recent):
-                    terminal.advance(until, cancelled)
-                if diagnostic is not None:
-                    diagnostic.observe('ready_ms')
-                # 原厂可以在工具发现期间重绘冷恢复的历史。就绪提示一经读到即可保留。
-                if self.caller:
-                    stage = 'mcp_list'
-                    while not self.caller.listed(self.home):
-                        terminal.advance(until, cancelled)
-                    if diagnostic is not None:
-                        diagnostic.observe('mcp_listed_ms')
+                def mark(name):
+                    nonlocal stage
+                    stage = name
+                _wait_terminal_ready(self.home, self.caller, terminal,
+                                     getattr(self, '_startup_log_offsets', None) or {}, until, cancelled,
+                                     diagnostic=diagnostic, ready_stage='ready_ms', mcp_stage='mcp_listed_ms',
+                                     on_stage=mark, wait_experiments=not (self.pending_seed and self.pending_seed[2]))
                 if verify_restored:
                     # 原厂可能静默创建空会话，但也可能刚就绪尚未刷出启动日志；给 1.5s 有界宽限轮询，避免误杀正常恢复。
                     adopt_until = time.monotonic() + 1.5
@@ -1744,6 +1884,8 @@ class Conversation:
                             raise InputError('request_deadline_exceeded') from None
                         if self.caller:
                             (self.caller.folder / 'listed').unlink(missing_ok=True)
+                        self._startup_logs = _log_names(self.home)
+                        self._startup_log_offsets = _log_offsets(self.home)
                         self.terminal = terminal = Terminal(restart_image, self.home, self.work, self.model,
                                                              self.proxy, self.resume, self.compact, self.trust)
                         # 已经切换到干净编辑器，同一故障持续存在时交还发送权，避免循环重启。
@@ -1815,19 +1957,13 @@ class Conversation:
         if diagnostic is not None:
             diagnostic.observe('history_seed_ms')
         self._startup_logs = _log_names(self.home)
+        self._startup_log_offsets = _log_offsets(self.home)
         self.terminal = terminal = Terminal(image, self.home, self.work, self.model, proxy, self.resume, self.compact,
                                             self.trust)
-        mark('seed_wait_ready')
-        while READY not in ANSI.sub(b'', terminal.recent):
-            terminal.advance(until, cancelled)
-        if diagnostic is not None:
-            diagnostic.observe('seed_ready_ms')
-        if self.caller:
-            mark('seed_mcp_list')
-            while not self.caller.listed(self.home):
-                terminal.advance(until, cancelled)
-            if diagnostic is not None:
-                diagnostic.observe('seed_mcp_listed_ms')
+        _wait_terminal_ready(self.home, self.caller, terminal,
+                             getattr(self, '_startup_log_offsets', None) or {}, until, cancelled,
+                             diagnostic=diagnostic, ready_stage='seed_ready_ms', mcp_stage='seed_mcp_listed_ms',
+                             on_stage=mark, stage_prefix='seed_')
         mark('seed_adopted')
         cursor = _log_cursor(self.home, terminal.projection)
         if cursor is None or not self._seed_adopted(cursor[0]):

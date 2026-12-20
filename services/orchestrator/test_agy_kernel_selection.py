@@ -26,7 +26,10 @@ import main
 from account_isolation import ISOLATION_VERSION, role_labels
 from account_runtime import AccountRuntime, derive_v3_fingerprint
 from agy_artifact import REPO, prepare_registration
-from agy_auth import CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_LABEL, CANDIDATE_SHA256, LEGACY_SOURCE_SHA256
+from agy_auth import (
+    CANDIDATE_161_BINARY, CANDIDATE_161_LABEL, CANDIDATE_161_SHA256,
+    CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_LABEL, CANDIDATE_SHA256, LEGACY_SOURCE_SHA256,
+)
 from agy_environment import lookup_environment, register, transport
 from agy_kernel import (
     KERNEL_FOLDER, _identity, _read_registration, candidate_receipt, configured_paths, force_switch_lease,
@@ -1069,3 +1072,30 @@ class AgyKernelSelectionTests(unittest.TestCase):
         config = self.runtime.read_sender_configuration(row)['agy']
         self.assertEqual(CANDIDATE_SHA256, config['source_sha256'])
         self.assertEqual('agy_tui', config['backend'])
+
+    def test_dual_v2_presets_switch_between_1520_and_161_and_guard_image_label(self) -> None:
+        """支持 1.5.20-v2 与 1.6.1-v2 双预设热切与回切，并在镜像缺少 1.6.1 标签时明确拒绝。@return 无。"""
+        row = self.rows[17]
+        # 1. 目标镜像未声明 vibebench.agy-runtime-161-candidates 时，切换 1.6.1-v2 必须受控失败（409）。
+        self.labels.pop(CANDIDATE_161_LABEL, None)
+        rejected = self.submit(17, '1.6.1-v2')
+        self.assertEqual(409, rejected.status_code, rejected.text)
+        self.assertIn('1.6.1', rejected.text)
+
+        # 2. 镜像声明 1.6.1 能力后，新建默认仍为 1.5.20-v2；可单账号灰度切到 1.6.1-v2，再随时切回 1.5.20-v2。
+        self.labels[CANDIDATE_161_LABEL] = 'agy_tui'
+        self.apply(17, '1.5.20-v2')
+        self.assert_preset(17, '1.5.20-v2')
+        self.apply(17, '1.6.1-v2')
+        self.assert_preset(17, '1.6.1-v2')
+        startup = json.loads((self.runtime._root(row) / 'runtime/agy-kernel-startup.json').read_bytes())
+        self.assertTrue(startup['module_root'].endswith(PRESET_KERNELS['1.6.1-v2']))
+        receipt = candidate_receipt(self.runtime._root(row), PRESET_KERNELS['1.6.1-v2'], verify=True)
+        self.assertEqual('1.6.1', receipt['source_version'])
+        self.assertEqual(CANDIDATE_161_SHA256, receipt['source_sha256'])
+        paths = configured_paths({}, PRESET_KERNELS['1.6.1-v2'], receipt, self.labels)
+        self.assertEqual(CANDIDATE_161_BINARY, paths['binary_path'])
+        self.assertEqual(CANDIDATE_161_SHA256, paths['source_sha256'])
+        # 随时切回 1.5.20-v2 仍正常生效。
+        self.apply(17, '1.5.20-v2')
+        self.assert_preset(17, '1.5.20-v2')

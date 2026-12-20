@@ -97,6 +97,7 @@ const agyKernelReadError = ref('');
 const agyKernelLoading = ref(false);
 const agyKernelOptions = [
   { value: '1.5.20-v2', label: '1.5.20 V2（交互终端）' },
+  { value: '1.6.1-v2', label: '1.6.1 V2（交互终端）' },
 ] as const;
 const agyEditSelection = computed(() => agyEditor.value?.catalog.selection);
 const agySelectedPreset = computed(() => agyKernelDraft.value
@@ -2186,7 +2187,7 @@ async function copyText(text: string, event?: MouseEvent) {
               <p class="form-help">在支持此设置的内核上，新会话使用保存后的位置。使用原生默认系统词时，选择「追加到用户提醒」应用子代理提示。旧运行时升级后生效。</p>
             </template>
             <label class="approved-field"><span>自动压缩阈值</span><Input v-model="form.agy_auto_compact_override" data-agy-auto-compact autocomplete="off" spellcheck="false" placeholder="留空 = AGY 默认（新模型约 512K）" /></label>
-            <p class="form-help">仅对 1.5.20 V2 生效。可填 token 数（700000）、K/M 简写（800K、0.5M）或百分比（90%），最高为模型上下文上限，无法完全关闭。保存后同账号会话的下一轮请求按新值运行。</p>
+            <p class="form-help">仅对 V2 交互终端生效。可填 token 数（700000）、K/M 简写（800K、0.5M）或百分比（90%），最高为模型上下文上限，无法完全关闭。保存后同账号会话的下一轮请求按新值运行。</p>
             <Checkbox v-model="form.agy_gif_frames_enabled" class="account-check"><strong>GIF 抽帧兼容</strong><small>开启后每张 GIF 最多抽取 8 帧 PNG。</small></Checkbox>
             <Checkbox v-model="form.agy_disable_safety_filtering" class="account-check"><strong>使用 AGY 原生安全开关</strong><small>启用 disableSafetyFiltering，由 AGY 生成安全字段。客户端逐类阈值在关闭时应用。</small></Checkbox>
             <div v-if="editing" class="account-form-actions">

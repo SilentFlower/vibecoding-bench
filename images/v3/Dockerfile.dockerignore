@@ -12,6 +12,7 @@ runtime-build/agy-registration/**
 !native-runtime/runtime-release.json
 !agy-native-candidate
 !agy-native-candidate/agy-1.5.20
+!agy-native-candidate/agy-1.6.1
 !agy-native-candidate/agy-native-candidate-unavailable
 !cc2api
 !cc2api/Cargo.toml

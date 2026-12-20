@@ -48,7 +48,7 @@ use crate::service::account::{
 };
 use crate::service::agy_contract::{
     AGY_CANDIDATE_SHA256, AGY_REQUEST_SECONDS, AGY_REQUEST_VERSION, AgyAccessSnapshot, AgyModelId,
-    AgyOperation, AgySession, AgySystemPromptPolicy, AgyToolContinuationMode,
+    AgyOperation, AgySession, AgySystemPromptPolicy, AgyToolContinuationMode, is_active_tui_source,
 };
 use crate::service::diagnostics::agy::{AgyAttemptTrace, tui_error_code};
 use crate::service::diagnostics::{
@@ -7511,7 +7511,9 @@ fn receipt_scope(recorded: &str, session: Option<&str>) -> String {
 fn tui_adapter_revision(event: &Value) -> Option<&str> {
     if event["backend"] != "agy_tui"
         || event["protocol_version"] != 2
-        || event["source_sha256"] != AGY_CANDIDATE_SHA256
+        || !event["source_sha256"]
+            .as_str()
+            .is_some_and(is_active_tui_source)
     {
         return None;
     }
@@ -17729,7 +17731,11 @@ async fn drive(
                 observe_agy_rejection(observation.as_mut(), &error);
                 return Err(error);
             }
-            if event["backend"] == "agy_tui" && event["source_sha256"] == AGY_CANDIDATE_SHA256 {
+            if event["backend"] == "agy_tui"
+                && event["source_sha256"]
+                    .as_str()
+                    .is_some_and(is_active_tui_source)
+            {
                 if code == "agy_tui_system_prompt_session_changed"
                     && unsent_rejection
                     && !attempted_recovery

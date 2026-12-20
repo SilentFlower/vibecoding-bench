@@ -136,6 +136,8 @@ FROM python:3.12-slim-bookworm AS account
 ARG HEV_VERSION=2.15.0
 ARG V3_AGY_NATIVE_CANDIDATE_SHA256=""
 ARG V3_AGY_NATIVE_CANDIDATE_BACKENDS=""
+ARG V3_AGY_NATIVE_161_SHA256=""
+ARG V3_AGY_NATIVE_161_BACKENDS=""
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential pkg-config git curl wget unzip \
@@ -156,6 +158,15 @@ RUN case "$V3_AGY_NATIVE_CANDIDATE_SHA256:$V3_AGY_NATIVE_CANDIDATE_BACKENDS" in 
         test "$(stat -c %s /usr/local/bin/agy-1.5.20)" = 281662176 \
         && echo "$V3_AGY_NATIVE_CANDIDATE_SHA256  /usr/local/bin/agy-1.5.20" | sha256sum -c - \
         && chmod 755 /usr/local/bin/agy-1.5.20 ;; \
+      *) exit 1 ;; \
+    esac \
+    && case "$V3_AGY_NATIVE_161_SHA256:$V3_AGY_NATIVE_161_BACKENDS" in \
+      :) test ! -e /usr/local/bin/agy-1.6.1 ;; \
+      93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57:agy_tui) \
+        test -f /usr/local/bin/agy-1.5.20 \
+        && test "$(stat -c %s /usr/local/bin/agy-1.6.1)" = 369959912 \
+        && echo "$V3_AGY_NATIVE_161_SHA256  /usr/local/bin/agy-1.6.1" | sha256sum -c - \
+        && chmod 755 /usr/local/bin/agy-1.6.1 ;; \
       *) exit 1 ;; \
     esac
 RUN python3 -m venv /opt/mitm && /opt/mitm/bin/pip install --no-cache-dir mitmproxy==11.1.3
@@ -241,6 +252,7 @@ LABEL vibebench.product="v3" vibebench.role="account" vibebench.release=$V3_RELE
     vibebench.agy-credential-relay-protocol="1" \
     vibebench.sender-body-zstd-protocol="1" \
     vibebench.agy-runtime-1520-candidates=$V3_AGY_NATIVE_CANDIDATE_BACKENDS \
+    vibebench.agy-runtime-161-candidates=$V3_AGY_NATIVE_161_BACKENDS \
     vibebench.agy-generation-seconds="240" \
     vibebench.agy-tui-stream-seconds="1800" \
     vibebench.account-platforms="1" vibebench.agy-auth-source-sha256=$V3_AGY_NATIVE_CANDIDATE_SHA256 \

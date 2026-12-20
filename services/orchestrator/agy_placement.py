@@ -96,7 +96,7 @@ class AgyPlacement:
             scope = self.scope(row, assignment)
             peer = self.command(assignment['node_id'], 'agy-prepare', AgyPreparation(
                 **scope, environment=row, configuration=configuration if background else self.configuration(account_id),
-                wake=wake).model_dump())
+                wake=wake).model_dump(exclude_none=True))
             if background and wake and peer.get('preparation_reason') == 'waiting_capacity':
                 self.prepared(peer, scope, wake=False)
                 raise RuntimeCapacityUnavailable('AGY 所属节点没有空余环境容量')

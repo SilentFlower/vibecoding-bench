@@ -1015,6 +1015,10 @@ class SystemUpdater:
             if settled.get('stopped_gate_nodes', []) != operation['before'].get('stopped_gate_nodes', []):
                 raise ValueError('切换前历史环境的参与节点已变化')
             operation['before'] = settled
+            validate_settled = getattr(self.backend, 'validate_settled_switch', None)
+            if validate_settled is not None:
+                # 在排空静止后、进入节点准备/停控制面/数据库快照前复检目标能力，拦截排空窗口内新切的 1.6.1 账号。
+                validate_settled(operation, selected)
             if (inherited_kernel and not operation['rolling_accounts']
                     and self.backend.tui_kernel_rollout_blockers(inherited_kernel)):
                 # 全量切换无法续接旧角色的后台归属，先让原作业完成，避免丢失待激活选择。

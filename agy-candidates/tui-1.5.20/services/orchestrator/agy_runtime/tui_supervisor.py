@@ -543,8 +543,11 @@ def _resume_checkpoint(folder, source, saved, value, history):
             for part in destination.parent.relative_to(folder).parts:
                 directory = directory / part
                 private_directory(directory)
-        end = tui_native_history.resume_copy(source, destination, session, point['step'], tail,
-                                             point.get('planner_sha256'))
+        end = tui_native_history.resume_copy(
+            source, destination, session, point['step'], tail,
+            point.get('planner_sha256'),
+            reject_external_media=(source.name == 'upgrade.db' and interactive.SOURCE_VERSION != '1.5.20'),
+        )
     except (ValueError, TypeError, OSError, sqlite3.Error):
         if reuse:
             with suppress(OSError):
@@ -1615,8 +1618,13 @@ class TuiSupervisor:
                 saved['kernel'] == chosen[1] if same_revision
                 else (saved.get('kernel') == BUILTIN or bool(SESSION_KEY.fullmatch(str(saved.get('kernel', '')))))
             )
+            # 仅 1.5.20 历史修订可能省略 source_sha256；1.6.1 及后续版本要求来源摘要精确匹配，避免跨二进制误用旧库。
+            source_compatible = (
+                saved_source == interactive.SOURCE_SHA
+                or (saved_source is None and interactive.SOURCE_VERSION == '1.5.20')
+            )
             if (not _valid_restart(point, origin, expected_revision, generation)
-                    or saved_source not in (None, interactive.SOURCE_SHA)
+                    or not source_compatible
                     or not compatible_kernel or saved['model'] != value['model']
                     or saved.keys() & {'timed_out_input', 'stop_history_key', 'uncertain_attempt', 'client_history'}):
                 return None

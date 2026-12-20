@@ -32,6 +32,7 @@ class AgyPreparation(AgyLocation):
     environment: dict
     configuration: dict
     wake: StrictBool = True
+    kernel_source_version: Literal['1.5.20', '1.6.1'] | None = None
 
 
 class AgyCapacity(AgyLocation):

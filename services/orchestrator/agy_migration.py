@@ -62,13 +62,16 @@ class AgyMigrationCoordinator(MigrationCoordinator):
             source, target = (self.service.store.get(nodes[key]) for key in ('source_node_id', 'target_node_id'))
             self._ready(target, synchronize=False)
             configuration = self.placement.configuration(account_id)
-            self._preflight(target, row, request.revision + 1, configuration)
-            with self._guard(account_id) as (account, _):
-                execution = self._execution(account, request.version, source, target)
             observed = self.placement.exact(row, assignment, 'agy-fingerprint')
             if observed['fingerprint_json'] != row['fingerprint_json']:
                 raise ValueError('AGY 源环境配置正在同步，请重读后迁移')
+            kernel_version = observed.get('kernel_source_version')
+            self._preflight(target, row, request.revision + 1, configuration, kernel_source_version=kernel_version)
+            with self._guard(account_id) as (account, _):
+                execution = self._execution(account, request.version, source, target)
             execution['kernel'] = observed['kernel']
+            if kernel_version:
+                execution['kernel_source_version'] = kernel_version
             execution['configuration_identity'] = self._configuration_identity(configuration)
             return self.ledger.begin(request.operation_id, account_id, request.node_id, request.revision, execution=execution)
 
@@ -93,13 +96,16 @@ class AgyMigrationCoordinator(MigrationCoordinator):
         assignment = self.ledger.assignment(account['id'])
         self.placement.settle_capacity(row, assignment)
         target = self.service.store.get(migration['target_node_id'])
-        self._preflight(target, row, assignment['revision'] + 1, configuration)
+        self._preflight(target, row, assignment['revision'] + 1, configuration,
+                        kernel_source_version=execution.get('kernel_source_version'))
 
-    def _preflight(self, target, row, revision, configuration):
+    def _preflight(self, target, row, revision, configuration, *, kernel_source_version=None):
         scope = {'node_key': target['node_key'], 'assignment_revision': revision, 'environment_id': row['environment_id'],
             'generation': row['generation'], 'account_id': row['gateway_account_id']}
+        # 仅当源账号已选 1.6.1 时显式携带内核版本预检，1.5.20 保持省略以兼容旧版远端节点 Schema。
+        extra = {'kernel_source_version': kernel_source_version} if kernel_source_version == '1.6.1' else {}
         actual = self.io.command(target['id'], 'preflight', AgyPreparation(**scope, environment=row,
-            configuration=configuration).model_dump())
+            configuration=configuration, **extra).model_dump(exclude_none=True))
         self._receipt(actual, {'protocol': 1, **scope, 'phase': 'compatible',
             'release': configured_release(self.runtime)})
 
