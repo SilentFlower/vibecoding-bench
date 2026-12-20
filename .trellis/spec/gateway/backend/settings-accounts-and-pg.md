@@ -42,7 +42,7 @@ triggers: [减少子代理调用, PostgreSQL可空参数, 提交可见性, 官�
 - claude_subagent_prompt_is_an_independent_account_setting 核对创建、更新、非法值拒绝和详情列表读回。claude_subagent_prompt_migration_preserves_saved_placement 核对迁移前账号的默认值和重跑后的保存值。
 - 原生回环按系统段与用户消息的实收位置核对一次追加和报文封口。V2 的 ColdHistory 测试核对提示词参数、原提醒顺序与公开工具回执摘要。
 
-`gateway.agy-auto-compact.25` 登记 `accounts.agy_auto_compact_override TEXT NOT NULL DEFAULT ''`，空串表示沿用 AGY 原厂阈值。PostgreSQL 初始化幂等补列，重跑保留已保存的阈值；只经 AGY 账号更新的 `update_options` 写入，凭据刷新和普通资料编辑不覆盖。取值规则、私有信封与换进程合同见 [AGY 账号自动压缩阈值](service-agy-messages-and-websearch.md#scenario-agy-账号自动压缩阈值)。
+`gateway.agy-auto-compact.25` 登记 `accounts.agy_auto_compact_override TEXT NOT NULL DEFAULT ''`（空串表示沿用 AGY 原厂阈值）；`gateway.agy-auto-compact-default.31` 一次性将存量留空 AGY 账号升级为默认 `100%`（SQLite 事务内 `NOT EXISTS` 并发防重、PostgreSQL 台账幂等标记），重跑保留显式清空与自定义阈值；只经 AGY 账号更新的 `update_options` 写入，凭据刷新和普通资料编辑不覆盖。取值规则、私有信封与换进程合同见 [AGY 账号自动压缩阈值](service-agy-messages-and-websearch.md#scenario-agy-账号自动压缩阈值)。
 
 `gateway.agy-subagent-prompt.26` 为 SQLite 账号表登记 `agy_subagent_prompt`，PostgreSQL 启动时幂等补列。列类型为 `TEXT NOT NULL DEFAULT 'off'`，`CHECK` 约束 `off`、`system`、`user_reminder`。旧账号默认关闭。管理 API 仅对 `antigravity` 账号公开并允许设置该字段。局部更新各自保存子代理提示、进度提示和客户端系统词动作。SQLite 与 PostgreSQL 迁移测试覆盖旧账号默认值、非法值约束和重跑后读回。
 

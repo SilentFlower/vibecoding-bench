@@ -88,6 +88,12 @@ EXPERIMENTS_REFRESHED = b'Experiments refreshed after login'
 # 带客户端工具的新进程须等待登录后实验标志（含 enable-customization-kind-mcp）刷新完成再提交首轮，
 # 否则真实代理冷启动易发生首轮缺失 MCP 工具与次轮缓存击穿；单独设 8s 有界上限防止离线或故障上游死锁。
 EXPERIMENT_REFRESH_WAIT_SECONDS = 8.0
+# 远端启动公告弹窗（agy-cli-announcement-message）等可关闭浮层可能在新 HOME 启动时遮挡就绪提示；
+# 仅在未见就绪提示且非忙态/非错误/非资格拒绝时按秒补发 Esc，最多 5 次。
+STARTUP_DISMISS_INTERVAL_SECONDS = 1.0
+STARTUP_DISMISS_FALLBACK_SECONDS = 2.0
+STARTUP_DISMISS_MAX_ATTEMPTS = 5
+STARTUP_DISMISS_HINTS = ('esc to dismiss', 'enter/esc to dismiss', 'esc to close')
 TERMINAL_STOP_SECONDS = 2
 # 等待原厂从 PTY 从端消费完粘贴并完成重绘静默后再独立写入回车；有上限防止持续重绘或静默终端饿死提交。
 PASTE_ECHO_TIMEOUT_SECONDS = .5
@@ -123,7 +129,10 @@ CLI_EXTRA_ERRORS_MAX = 4
 ERROR_ID = re.compile(r'Error ID: [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-[0-9]+')
 EXECUTOR_CARD = '⚠ agent executor error: '
 GLOG_HEADER = re.compile(rb'[IWEF][0-9]{4} [0-9:.]+ +[0-9]+ [^ ]+:[0-9]+\] ')
-RETRY_LINE = re.compile(rb'I[0-9]{4} [0-9:.]+ +[0-9]+ run\.go:[0-9]+\] Run: attempt [0-9]+ failed (.+), retrying in .+')
+# 1.5.20 记作 run.go 的 Run，1.6.1 重构为 machine_generate.go，底层重试助手也可能记作 CallWithRetry。
+RETRY_LINE = re.compile(
+    rb'[IW][0-9]{4} [0-9:.]+ +[0-9]+ [A-Za-z0-9_]+\.go:[0-9]+\] (?:Run|CallWithRetry): attempt [0-9]+ failed (.+), retrying in .+'
+)
 EXECUTOR_LINE = re.compile(rb'E[0-9]{4} [0-9:.]+ +[0-9]+ errorreport\.go:[0-9]+\] '
                            rb'agent executor error: generating and executing: (.+)')
 SEND_USER_MESSAGE_LINE = re.compile(
@@ -239,6 +248,20 @@ def native_text(text):
     text = TEXT_ESCAPES.sub('', text.replace('\r\n', '\n').replace('\r', '\n')).replace('\t', '    ')
     return ''.join(char for char in text if char == '\n' or char != '\ufffd' and category(char) not in PASTE_DROPPED
                    and not unicode17.unassigned(ord(char))).strip()
+
+
+# 在可能触发内置或远端斜杠命令展开的 `/词` 的斜杠后插 U+2060（Word Joiner）。
+# 实测 1.5.20 与 1.6.1 在跳过斜杠解析后、写入 transcript_full.jsonl 与发往上游 <USER_REQUEST> 前均会自动剥离
+# U+2060，既彻底防斜杠展开篡改正文导致 _answer() 超时，又保持原文零残留且不占用 192KB 正文截断预算。
+SLASH_COMMAND_TOKEN = re.compile(r'(?<![A-Za-z0-9_./:-])/(?=[A-Za-z0-9_-])')
+
+
+def escape_slash_commands(text):
+    """在粘贴前隔离正文内可能触发原厂斜杠命令展开的 `/词`，避免篡改正文与失配超时。
+    @param text 经规范化后的待粘贴正文。
+    @return 仅用于 PTY 粘贴的防展开文本；原厂落盘及发往上游前会自动剥离插入的 U+2060。
+    """
+    return SLASH_COMMAND_TOKEN.sub('/⁠', text)
 
 
 def editor_prompt(prompt):
@@ -992,6 +1015,31 @@ def _experiments_refreshed(home, known_offsets):
     return False
 
 
+def _startup_overlay_dismissible(terminal, *, stalled=False):
+    """判定启动阶段屏幕是否显示了可按 Esc 关闭的远端公告或提示浮层。
+    @param terminal 当前原厂终端实例。
+    @param stalled 等待就绪是否已超过回退观察窗口。
+    @return 屏幕非空、非忙态且无错误/资格拒绝，并命中可关闭提示或浮层框时为真。
+    """
+    projection = getattr(terminal, 'projection', None)
+    visible_rows = getattr(projection, '_visible_rows', None)
+    if not callable(visible_rows):
+        return False
+    rows = [row.strip() for row in visible_rows() if row and row.strip()]
+    if not rows:
+        return False
+    raw = '\n'.join(rows)
+    lowered = raw.lower()
+    if (BUSY_CAPTION in lowered or EXECUTOR_CARD in raw
+            or any(ERROR_ID.fullmatch(row) for row in rows)
+            or 'account ineligible' in lowered or 'verify your account' in lowered):
+        return False
+    if any(hint in lowered for hint in STARTUP_DISMISS_HINTS):
+        return True
+    return stalled and (any(ch in raw for ch in ('┌', '╭', '╔'))
+                        or 'dismiss' in lowered or 'announcement' in lowered)
+
+
 def _wait_terminal_ready(home, caller, terminal, known_offsets, until, cancelled, *, diagnostic=None,
                          ready_stage='ready_ms', mcp_stage='mcp_listed_ms',
                          on_stage=None, stage_prefix='', wait_experiments=True):
@@ -1008,7 +1056,18 @@ def _wait_terminal_ready(home, caller, terminal, known_offsets, until, cancelled
             on_stage(stage_prefix + name)
 
     mark('wait_ready')
+    wait_started = time.monotonic()
+    dismissed = 0
+    next_dismiss_at = 0.
     while READY not in ANSI.sub(b'', terminal.recent):
+        now = time.monotonic()
+        if (dismissed < STARTUP_DISMISS_MAX_ATTEMPTS and now >= next_dismiss_at
+                and _startup_overlay_dismissible(terminal, stalled=now - wait_started >= STARTUP_DISMISS_FALLBACK_SECONDS)):
+            pending = getattr(terminal, 'pending', None)
+            if isinstance(pending, bytearray) and not pending:
+                pending.append(0x1b)
+                dismissed += 1
+                next_dismiss_at = now + STARTUP_DISMISS_INTERVAL_SECONDS
         terminal.advance(until, cancelled)
     if diagnostic is not None:
         diagnostic.observe(ready_stage)
@@ -1525,7 +1584,8 @@ class Terminal:
         """
         self.recent = b''
         self.before_prompt_write = before_write
-        self.pending.extend(b'\x1b[200~' + prompt.encode() + b'\x1b[201~')
+        # 仅在写入 PTY 粘贴帧前隔离正文斜杠词（覆盖普通提交与 steer 插队通道），不改上游核对原文。
+        self.pending.extend(b'\x1b[200~' + escape_slash_commands(prompt).encode() + b'\x1b[201~')
         # 全部粘贴字节写完才开始计时，短写或反压期间仍在粘贴阶段。
         self.prompt_submit_at = inf
         self.prompt_submit_cap = None

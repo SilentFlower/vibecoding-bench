@@ -1904,3 +1904,350 @@ class SteerAndFallbackTests(TestCase):
 
         for fail_mode in ('phase1_exit', 'redraw_oserror', 'paste_oserror', 'phase3_exit'):
             make_fail_case(fail_mode)
+
+    def test_terminal_send_escapes_slash_commands_without_mutating_paths_or_urls(self):
+        """验证 Terminal.send 对正文内斜杠命令插 U+2060 隔离，且保留相对路径/URL 并同时覆盖 steer 通道。@return 无。"""
+        self.assertEqual(
+            interactive.escape_slash_commands('请看 /goal 和 /learn 与 (/grill-me) 及 "/schedule"'),
+            '请看 /⁠goal 和 /⁠learn 与 (/⁠grill-me) 及 "/⁠schedule"',
+        )
+        self.assertEqual(
+            interactive.escape_slash_commands('首行\n/goal 中文/goal src/app.py ./a ../b https://a.b/goal'),
+            '首行\n/⁠goal 中文/⁠goal src/app.py ./a ../b https://a.b/goal',
+        )
+        term = object.__new__(interactive.Terminal)
+        term.recent = b'old'
+        term.pending = bytearray()
+        term.before_prompt_write = None
+        term.prompt_submit_at = None
+        term.prompt_submit_cap = None
+        term.awaiting_paste_echo = False
+        term.prompt_write_diagnostic = None
+        raw = '正文 /goal 和 src/app.py 结束'
+        term.send(raw)
+        self.assertEqual(
+            bytes(term.pending),
+            b'\x1b[200~' + '正文 /⁠goal 和 src/app.py 结束'.encode('utf-8') + b'\x1b[201~',
+        )
+        # 不应篡改调用方原始字符串对象，保证 _answer() 与 transcript 原文核对一致。
+        self.assertNotIn('⁠', raw)
+
+        # 同时核验 steer 插队通道经 Terminal.send 粘贴时也执行斜杠隔离，且 steered_prompts 保留未插 U+2060 原文。
+        pasted = []
+
+        class SteerTerm:
+            def __init__(self):
+                self.recent = b''
+                self.pending = bytearray()
+                self.before_prompt_write = None
+                self.prompt_submit_at = None
+                self.prompt_submit_cap = None
+                self.awaiting_paste_echo = False
+                self.prompt_write_diagnostic = None
+                self._queued = 0
+                self.projection = SimpleNamespace(
+                    busy=lambda: True,
+                    queued_count=lambda: self._queued,
+                )
+
+            def send(self, prompt, *, before_write=None, diagnostic=None):
+                interactive.Terminal.send(self, prompt, before_write=before_write, diagnostic=diagnostic)
+                pasted.append(bytes(self.pending))
+
+            def advance(self, until, cancelled):
+                if self.before_prompt_write is not None:
+                    cb, self.before_prompt_write = self.before_prompt_write, None
+                    cb()
+                if self.pending:
+                    self.pending.clear()
+                    self.prompt_submit_at = None
+                    self._queued += 1
+
+        actor = object.__new__(interactive.Conversation)
+        actor.home = self.root
+        actor.resume = str(uuid4())
+        actor.after_planner = 1
+        actor.caller = SimpleNamespace(native_turn_expired=lambda *a, **kw: False)
+        actor.terminal = SteerTerm()
+        chunk = '工具输出含 /goal 与 /schedule 与 src/app.py'
+        ok, reason = actor._steer_messages((chunk,), time.monotonic() + 5, Event(), allow_fallback=True)
+        self.assertTrue(ok)
+        self.assertIsNone(reason)
+        self.assertEqual(
+            pasted,
+            [b'\x1b[200~' + '工具输出含 /⁠goal 与 /⁠schedule 与 src/app.py'.encode('utf-8') + b'\x1b[201~'],
+        )
+
+    def test_retry_line_matches_161_machine_generate_and_call_with_retry(self):
+        """验证 RETRY_LINE 兼容 1.5.20 run.go、1.6.1 machine_generate.go 与 CallWithRetry 的 429 重试日志。@return 无。"""
+        samples = [
+            b'I1220 09:00:01.123456 1234 run.go:420] Run: attempt 1 failed (transport error (ResourceExhausted, HTTP 429): quota), retrying in 4s',
+            b'I1220 09:00:01.123456 1234 machine_generate.go:599] Run: attempt 1 failed (transport error (ResourceExhausted, HTTP 429): quota), retrying in 4s',
+            b'W1220 09:00:02.123456 1234 retry.go:88] CallWithRetry: attempt 2 failed (transport error (ResourceExhausted, HTTP 429): quota), retrying in 8s',
+        ]
+        for line in samples:
+            self.assertEqual(
+                interactive._executor_line(line),
+                ('retrying', {'error_code': 'provider_rate_limit', 'provider_http_status': 429}),
+                line,
+            )
+        non_429 = b'I1220 09:00:01.123456 1234 machine_generate.go:599] Run: attempt 1 failed (transport error (Unavailable, HTTP 503): busy), retrying in 4s'
+        self.assertEqual(interactive._executor_line(non_429), ('retrying', {}))
+
+        # 端到端通过 AttemptDiagnostics.failure() 读取真实 cli-*.log，核实 1.6.1 普通 429 产出上游 429 而不退化为 502。
+        log_dir = self.root / 'retry-161-home/.gemini/antigravity-cli/log'
+        log_dir.mkdir(parents=True)
+        log_path = log_dir / 'cli-20261220_090001.log'
+        log_path.write_bytes(samples[1] + b'\n')
+        info = log_path.stat()
+        diag = interactive.AttemptDiagnostics()
+        diag.failure(InputError('agy_tui_process_ended'), (log_path, info.st_dev, info.st_ino, 0, set()))
+        self.assertEqual(diag.facts.get('error_code'), 'provider_rate_limit')
+        self.assertEqual(diag.facts.get('provider_http_status'), 429)
+        self.assertEqual(diag.upstream_error(), {'code': 429, 'status': 'RESOURCE_EXHAUSTED'})
+
+    def test_wait_terminal_ready_dismisses_startup_announcement_overlay_with_bounded_esc(self):
+        """验证启动阶段出现远端公告浮层时按秒补发 Esc 且受次数上限约束，不误触空屏/忙态/报错/资格拒绝。@return 无。"""
+        home = self.root / 'ann-home'
+        home.mkdir()
+
+        # 1. 命中 Enter/Esc to dismiss 浮层时发送 Esc，收到两次后解除并进入就绪。
+        clock = [100.0]
+        rows = ['╭──────────────╮', '│ Announcement │', '│ Enter/Esc to dismiss │', '╰──────────────╯']
+        esc_sent = []
+        term = SimpleNamespace(
+            recent=b'Announcement',
+            pending=bytearray(),
+            projection=SimpleNamespace(_visible_rows=lambda: list(rows)),
+        )
+
+        def adv_dismiss(until, cancelled):
+            if term.pending == bytearray(b'\x1b'):
+                esc_sent.append(clock[0])
+                term.pending.clear()
+                if len(esc_sent) >= 2:
+                    term.recent = interactive.READY
+            clock[0] += 0.5
+
+        term.advance = adv_dismiss
+        with patch.object(interactive.time, 'monotonic', side_effect=lambda: clock[0]):
+            interactive._wait_terminal_ready(home, None, term, {}, 120.0, Event())
+        self.assertEqual(len(esc_sent), 2)
+        self.assertGreaterEqual(esc_sent[1] - esc_sent[0], interactive.STARTUP_DISMISS_INTERVAL_SECONDS)
+
+        # 2. 持续浮层最多补发 STARTUP_DISMISS_MAX_ATTEMPTS 次，不无限刷 Esc。
+        clock[0] = 200.0
+        esc_capped = []
+        term_cap = SimpleNamespace(
+            recent=b'Announcement',
+            pending=bytearray(),
+            projection=SimpleNamespace(_visible_rows=lambda: ['Press Enter/Esc to dismiss']),
+        )
+
+        def adv_cap(until, cancelled):
+            if term_cap.pending:
+                esc_capped.append(bytes(term_cap.pending))
+                term_cap.pending.clear()
+            clock[0] += 1.1
+            if clock[0] >= until:
+                raise InputError('request_deadline_exceeded')
+
+        term_cap.advance = adv_cap
+        with patch.object(interactive.time, 'monotonic', side_effect=lambda: clock[0]):
+            with self.assertRaises(InputError):
+                interactive._wait_terminal_ready(home, None, term_cap, {}, 212.0, Event())
+        self.assertEqual(esc_capped, [b'\x1b'] * interactive.STARTUP_DISMISS_MAX_ATTEMPTS)
+
+        # 3. 框线浮层无明确文案时，等待满 STARTUP_DISMISS_FALLBACK_SECONDS 后触发兜底 Esc。
+        clock[0] = 300.0
+        fallback_times = []
+        term_fb = SimpleNamespace(
+            recent=b'box',
+            pending=bytearray(),
+            projection=SimpleNamespace(_visible_rows=lambda: ['┌──────────┐', '│ New info │', '└──────────┘']),
+        )
+
+        def adv_fb(until, cancelled):
+            if term_fb.pending == bytearray(b'\x1b'):
+                fallback_times.append(clock[0])
+                term_fb.pending.clear()
+                term_fb.recent = interactive.READY
+            clock[0] += 0.5
+
+        term_fb.advance = adv_fb
+        with patch.object(interactive.time, 'monotonic', side_effect=lambda: clock[0]):
+            interactive._wait_terminal_ready(home, None, term_fb, {}, 320.0, Event())
+        self.assertEqual(len(fallback_times), 1)
+        self.assertGreaterEqual(fallback_times[0] - 300.0, interactive.STARTUP_DISMISS_FALLBACK_SECONDS)
+
+        # 4. 空屏、忙态、错误卡与资格拒绝均不得发送 Esc。
+        blocked_screens = [
+            [],
+            ['Thinking... esc to cancel', 'Enter/Esc to dismiss'],
+            ['⚠ agent executor error: failed', 'Enter/Esc to dismiss'],
+            ['Error ID: 12345678-1234-1234-1234-123456789abc-1', 'Enter/Esc to dismiss'],
+            ['Account ineligible for service', 'Enter/Esc to dismiss'],
+            ['Please verify your account to continue', 'Enter/Esc to dismiss'],
+        ]
+        for screen_rows in blocked_screens:
+            blocked_term = SimpleNamespace(
+                projection=SimpleNamespace(_visible_rows=lambda r=screen_rows: r),
+            )
+            self.assertFalse(interactive._startup_overlay_dismissible(blocked_term, stalled=True), screen_rows)
+
+    def test_structured_output_parkable_uses_30s_hot_wait_while_other_tools_keep_150s(self):
+        """验证纯 StructuredOutput 可停放轮使用 30s 短热等，其余工具与非停放轮保持 150s。@return 无。"""
+        self.assertEqual(tui_supervisor.MCP_HOT_WAIT_SECONDS, 150)
+        self.assertEqual(tui_supervisor.STRUCTURED_OUTPUT_HOT_WAIT_SECONDS, 30)
+
+        def run_case(calls, *, messages_history=True):
+            # 以真实 TuiSupervisor 停放循环测行为：将 30s 常量缩至 0.05s、150s 缩至 0.4s 区分两条分支。
+            scope_root = self.root / f'so-{uuid4().hex[:8]}'
+            scope_root.mkdir()
+            supervisor = tui_supervisor.TuiSupervisor.__new__(tui_supervisor.TuiSupervisor)
+            supervisor.config = {'account_id': 1, 'environment_id': 'e' * 32, 'environment_generation': 1,
+                                 'max_workers': 2, 'proxy_url': None}
+            supervisor.root = scope_root
+            supervisor.sessions = scope_root / 'sessions'
+            supervisor.sessions.mkdir()
+            supervisor.condition = tui_supervisor.threading.Condition()
+            supervisor.diagnostic_lock = tui_supervisor.threading.Lock()
+            supervisor.jobs = {}
+            supervisor.finished = tui_supervisor.deque(maxlen=16)
+            supervisor.receipts = tui_supervisor.OrderedDict()
+            supervisor.controls = {}
+            supervisor.attached = set()
+            supervisor.idle = tui_supervisor.OrderedDict()
+            supervisor.running = 0
+            supervisor.reaping = []
+            supervisor.closed = False
+            supervisor.revision = 'd' * 64
+            supervisor.relay = None
+            supervisor.refresh_snapshot = None
+            supervisor.credential_generation = 1
+            supervisor.credential_identity = b'y' * 32
+            supervisor.pool = SimpleNamespace(acquire=lambda: os.dup(0))
+            events = []
+            supervisor.emit = lambda kind, req_id=None, **fields: events.append({'type': kind, 'request_id': req_id, **fields})
+            tool_defs = [{'name': c['name'], 'description': '测试工具', 'inputSchema': {'type': 'object'}}
+                         for c in calls]
+            finished = Event()
+
+            created = []
+
+            class HoldActor(FixtureActor):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.closed = False
+                    created.append(self)
+
+                def close(self):
+                    self.closed = True
+                    super().close()
+
+                def ask(self, prompt, until, cancelled, *, before_write=None, diagnostic=None, **kwargs):
+                    if before_write:
+                        before_write()
+                    self.calls = calls
+                    return {'text': '', 'calls': list(calls), 'usage': {}, 'session': self.resume,
+                            'worker_id': 'worker-so', 'step': 2, 'user_step': 1}
+
+            def fake_module():
+                return SimpleNamespace(
+                    SOURCE_VERSION='1.5.20',
+                    TEXT_PROJECTION=False, TOOL_PROJECTION=False, TOOL_TEXT_FOLLOWUP=True,
+                    TOOL_SYSTEM_REMINDER=True, TRACKS_SUBMISSION=True, ATTEMPT_DIAGNOSTICS=True,
+                    SYSTEM_PROMPT_POLICY=True, CLIENT_HISTORY=True, NATIVE_HISTORY=True,
+                    CURRENT_IMAGES=True, ATTACHMENT_RECOVERY=True, AUTO_COMPACT=True,
+                    MANAGED_REFRESH=True,
+                    Conversation=HoldActor,
+                    AttemptDiagnostics=interactive.AttemptDiagnostics,
+                    editor_prompt=interactive.editor_prompt,
+                    plain_text=interactive.plain_text,
+                    combine_text=interactive.combine_text,
+                    native_text=interactive.native_text,
+                    text_turn=interactive.text_turn,
+                    tool_definitions=lambda body: tool_defs,
+                )
+
+            req_id = str(uuid4())
+            scope = hashlib.sha256(req_id.encode()).hexdigest()
+            contents = [{'role': 'user', 'parts': [{'text': '请输出结构化结果'}]}]
+            value = {
+                'request_id': req_id, 'api_token_id': 1, 'account_id': 1,
+                'environment_id': 'e' * 32, 'environment_generation': 1,
+                'credential_snapshot': {'account_id': 1, 'credential_generation': 1,
+                                        'access_token': 'at-1',
+                                        'expires_at': int((time.time() + 600) * 1000),
+                                        'email': 'u@example.invalid'},
+                'model': 'gemini-3-flash', 'native_model': 'MODEL_GEMINI_3_FLASH',
+                'body': {'contents': contents, 'tools': [{'functionDeclarations': [
+                    {'name': c['name'], 'description': '测试工具', 'parameters': {'type': 'object'}}
+                    for c in calls]}]},
+                'input_prefix': (1, tui_supervisor._history_key(contents)),
+                'generation_config': {}, 'tool_definitions': tool_defs, 'current_images': [],
+                'prior_history': [], 'history_reminder': '', 'tui_projection': False,
+                'messages_history': messages_history, 'capture_enabled': False, 'policy_report': None,
+                'agent_system': '', 'agent_system_sha256': None, 'applied_reminder': None,
+                'effective_progress_prompt': None, 'effective_subagent_prompt': None,
+                'allow_empty_suggestion': False, 'history_prompt_key': False,
+                'prompt_sha256': hashlib.sha256(b'so').hexdigest(), 'plain_input_key': None,
+                'requested_safety_settings': [], 'auto_compact_override': '',
+            }
+            cancelled = Event()
+            run_scope = scope if messages_history else None
+            job = tui_supervisor.TurnJob(1, cancelled, value, time.monotonic() + 10,
+                                         run_scope, supervisor.revision,
+                                         checkpoint_scope=run_scope)
+            if run_scope:
+                supervisor.attached.add(run_scope)
+            supervisor.jobs[req_id] = job
+            chosen = (None, 'builtin', supervisor.revision, fake_module(), None)
+            started = time.monotonic()
+            t = tui_supervisor.threading.Thread(
+                target=lambda: (supervisor._execute(value, '请输出结构化结果', time.monotonic() + 10,
+                                                    run_scope, cancelled, chosen), finished.set()),
+                daemon=True,
+            )
+            with patch.object(tui_supervisor, 'STRUCTURED_OUTPUT_HOT_WAIT_SECONDS', 0.05), \
+                    patch.object(tui_supervisor, 'MCP_HOT_WAIT_SECONDS', 0.4):
+                t.start()
+                parked_fast = finished.wait(0.22)
+                elapsed = time.monotonic() - started
+                if not parked_fast:
+                    cancelled.set()
+                    with supervisor.condition:
+                        supervisor.condition.notify_all()
+                    finished.wait(2)
+            finalized = [e for e in events if e['type'] == 'job_finalized']
+            state_file = supervisor.sessions / scope / 'session.json'
+            state = json.loads(state_file.read_text()) if state_file.is_file() else None
+            return parked_fast, elapsed, finalized, state, (created[0] if created else None), req_id
+
+        # 1. 纯 StructuredOutput + 可停放：在 0.05s 快速热等到期并真实落盘停放检查点、关闭活进程。
+        parked, elapsed, finalized, state, actor, req_id = run_case(
+            [{'id': 'so-1', 'name': 'StructuredOutput', 'args': {'ok': True}}],
+            messages_history=True,
+        )
+        self.assertTrue(parked, f'StructuredOutput 应在短热等窗口内自动停放, elapsed={elapsed:.3f}')
+        self.assertEqual(len(finalized), 1, finalized)
+        self.assertEqual(finalized[0].get('status'), 'completed', finalized[0])
+        self.assertEqual((finalized[0].get('history_closed') or {}).get('request_id'), req_id, finalized[0])
+        self.assertEqual((finalized[0].get('tui_diagnostic') or {}).get('tool_park_reason'), 'hot_wait', finalized[0])
+        self.assertIsNotNone(actor)
+        self.assertTrue(actor.closed)
+        self.assertIsNotNone(state)
+        self.assertEqual(state.get('phase'), 'empty')
+        self.assertIn('parked_tool', state)
+        self.assertEqual([c['name'] for c in state['parked_tool']['calls']], ['StructuredOutput'])
+
+        # 2. 非 StructuredOutput 工具、混合工具批次、不可停放轮均不得在短窗口内停放或退出。
+        for label, calls, mh in [
+            ('bash', [{'id': 'b-1', 'name': 'Bash', 'args': {'cmd': 'ls'}}], True),
+            ('mixed', [{'id': 'so-2', 'name': 'StructuredOutput', 'args': {}},
+                       {'id': 'b-2', 'name': 'Bash', 'args': {}}], True),
+            ('non_parkable', [{'id': 'so-3', 'name': 'StructuredOutput', 'args': {}}], False),
+        ]:
+            parked_other, elapsed_other, _, _, _, _ = run_case(calls, messages_history=mh)
+            self.assertFalse(parked_other, f'{label} 不应命中 30s 短热等窗口, elapsed={elapsed_other:.3f}')
+

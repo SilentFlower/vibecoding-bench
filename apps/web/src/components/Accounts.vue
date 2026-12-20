@@ -453,6 +453,7 @@ const form = ref({
   upstream_session_ttl_minutes: DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
   upstream_session_refresh_policy: DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
 });
+const DEFAULT_AGY_AUTO_COMPACT_OVERRIDE = '100%';
 const enabledAgyExtensions = computed(() => agyExtensionItems.filter(({ key }) => form.value[key]).length);
 /** 手动切换新建平台时清空原平台凭据。@param value 新平台。@return 无。 */
 function selectAccountPlatform(value:string): void {
@@ -466,7 +467,7 @@ function selectAccountPlatform(value:string): void {
   Object.assign(form.value, agyExtensionValues());
   form.value.agy_progress_prompt='off';
   form.value.agy_subagent_prompt='off';
-  form.value.agy_auto_compact_override='';
+  form.value.agy_auto_compact_override=value==='antigravity'?DEFAULT_AGY_AUTO_COMPACT_OVERRIDE:'';
   form.value.claude_subagent_prompt='off';
   form.value.client_system_prompt_policy=value==='antigravity'?'independent':'replace';
   form.value.agy_gif_frames_enabled=false;
@@ -1794,7 +1795,7 @@ function applyOAuthResult() {
     ...agyExtensionValues(),
     agy_progress_prompt: 'off',
     agy_subagent_prompt: 'off',
-    agy_auto_compact_override: '',
+    agy_auto_compact_override: oauthPlatform.value === 'antigravity' ? DEFAULT_AGY_AUTO_COMPACT_OVERRIDE : '',
     claude_subagent_prompt: 'off',
     client_system_prompt_policy: oauthPlatform.value === 'antigravity' ? 'independent' : 'replace',
     agy_gif_frames_enabled: false,
@@ -2218,8 +2219,8 @@ async function copyText(text: string, event?: MouseEvent) {
                 :options="accountPromptPositions" @update:model-value="selectAgySubagentPromptPosition" />
               <p class="form-help">在支持此设置的内核上，新会话使用保存后的位置。使用原生默认系统词时，选择「追加到用户提醒」应用子代理提示。旧运行时升级后生效。</p>
             </template>
-            <label class="approved-field"><span>自动压缩阈值</span><Input v-model="form.agy_auto_compact_override" data-agy-auto-compact autocomplete="off" spellcheck="false" placeholder="留空 = AGY 默认（新模型约 512K）" /></label>
-            <p class="form-help">仅对 V2 交互终端生效。可填 token 数（700000）、K/M 简写（800K、0.5M）或百分比（90%），最高为模型上下文上限，无法完全关闭。保存后同账号会话的下一轮请求按新值运行。</p>
+            <label class="approved-field"><span>自动压缩阈值</span><Input v-model="form.agy_auto_compact_override" data-agy-auto-compact autocomplete="off" spellcheck="false" placeholder="默认 100%（清空保存 = AGY 默认，约 512K）" /></label>
+            <p class="form-help">仅对 V2 交互终端生效，新建 AGY 账号默认 100%。可填 token 数（700000）、K/M 简写（800K、0.5M）或百分比（90%），清空并保存可恢复 AGY 原厂默认（约 512K）。保存后同账号会话的下一轮请求按新值运行。</p>
             <Checkbox v-model="form.agy_gif_frames_enabled" class="account-check"><strong>GIF 抽帧兼容</strong><small>开启后每张 GIF 最多抽取 8 帧 PNG。</small></Checkbox>
             <Checkbox v-model="form.agy_disable_safety_filtering" class="account-check"><strong>使用 AGY 原生安全开关</strong><small>启用 disableSafetyFiltering，由 AGY 生成安全字段。客户端逐类阈值在关闭时应用。</small></Checkbox>
             <div v-if="editing" class="account-form-actions">

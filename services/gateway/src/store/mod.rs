@@ -2,6 +2,7 @@ pub mod account_platform_schema;
 pub mod account_store;
 pub mod account_system_prompt_schema;
 pub mod account_work_schema;
+mod agy_auto_compact_default_migration;
 pub mod agy_auto_compact_schema;
 mod agy_builtin_skills_schema;
 mod agy_client_extensions_schema;

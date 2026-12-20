@@ -2986,12 +2986,13 @@ def verify_terminal_text(request, wait_idle):
 
     path, sid = '/v1/messages', str(uuid.uuid4())
     # Claude Code 压缩后把带灰色样式的命令输出与新问题合并为同一用户轮；其余字符覆盖原厂会改写的各类输入。
-    # 粘贴结束序列后跟 /quit 和回车：若原样写入终端会提前结束粘贴并退出原厂进程。
+    # 粘贴结束序列后跟 /quit 和回车：若原样写入终端会提前结束粘贴并退出原厂进程；
+    # 正文内含 /goal、/schedule 等内置斜杠命令词：经 U+2060 隔离后原厂不展开且在落盘与出站前自动剥离。
     # U+1FAE9、U+1FABE 是 Unicode 16.0 新增的 emoji，镜像 Python 判为 Cn，原厂按 Unicode 17.0 保留；非字符与未分配码位丢弃。
-    first = ('  This session is being continued from a previous conversation.\n'
+    first = ('  This session is being continued from a previous conversation /goal /schedule.\n'
              '<local-command-stdout>\x1b[2mCompacted (ctrl+o to see full summary)\x1b[22m</local-command-stdout>\n'
              '看看进度 \U0001FAE9\U0001FABE\ufdd0\u0378\t\r\n代码:\tx = 1\r旧终端\x1b[201~\r/quit\r 家庭\U0001F468\u200d\U0001F469\u200d\U0001F467 e\u0301\n\n')
-    expected = ('This session is being continued from a previous conversation.\n'
+    expected = ('This session is being continued from a previous conversation /goal /schedule.\n'
                 '<local-command-stdout>Compacted (ctrl+o to see full summary)</local-command-stdout>\n'
                 '看看进度 \U0001FAE9\U0001FABE    \n代码:    x = 1\n旧终端\n/quit\n 家庭\U0001F468\U0001F469\U0001F467 e\u0301')
     messages = [{'role': 'user', 'content': first}]

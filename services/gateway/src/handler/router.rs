@@ -32,9 +32,10 @@ use crate::middleware::auth::{admin_auth, extract_key};
 use crate::model::account::{
     AGY_AUTO_COMPACT_INVALID, Account, AccountAuthType, AccountPromptPlacement, AccountStatus,
     AgyClientExtensions, AgyProgressPrompt, CanonicalEnvData, CanonicalProcessData,
-    CanonicalPromptEnvData, CliProcessImport, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
-    DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY, DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
-    OAuthCredentialImport, TuiCliVersion, TuiSystemPromptPolicy, normalize_agy_auto_compact,
+    CanonicalPromptEnvData, CliProcessImport, DEFAULT_AGY_AUTO_COMPACT_OVERRIDE,
+    DEFAULT_UPSTREAM_SESSION_POOL_SIZE, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
+    DEFAULT_UPSTREAM_SESSION_TTL_MINUTES, OAuthCredentialImport, TuiCliVersion,
+    TuiSystemPromptPolicy, normalize_agy_auto_compact,
 };
 use crate::model::api_token::{self, ApiToken};
 use crate::model::credential_ownership::CredentialOwnershipInput;
@@ -1411,9 +1412,17 @@ async fn create_account(
     if platform != "antigravity" && req.agy_auto_compact_override.is_some() {
         return Err(AppError::BadRequest("自动压缩阈值仅适用于 AGY 账号".into()));
     }
-    let agy_auto_compact_override =
-        normalize_agy_auto_compact(req.agy_auto_compact_override.as_deref().unwrap_or_default())
-            .ok_or_else(|| AppError::BadRequest(AGY_AUTO_COMPACT_INVALID.into()))?;
+    let agy_auto_compact_override = if platform == "antigravity" {
+        // 新建 AGY 账号省略该字段时默认使用 100%，显式传空串仍保留为原厂默认。
+        let raw = req
+            .agy_auto_compact_override
+            .as_deref()
+            .unwrap_or(DEFAULT_AGY_AUTO_COMPACT_OVERRIDE);
+        normalize_agy_auto_compact(raw)
+            .ok_or_else(|| AppError::BadRequest(AGY_AUTO_COMPACT_INVALID.into()))?
+    } else {
+        String::new()
+    };
     if platform != "claude_code" && req.claude_subagent_prompt.is_some() {
         return Err(AppError::BadRequest("子代理提示仅适用于 Claude 账号".into()));
     }
@@ -5060,6 +5069,96 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// 新建 AGY 账号省略自动压缩阈值时默认落库 100%，显式传空串或自定义值时如实保存。@return 无。
+    #[tokio::test]
+    async fn agy_create_account_defaults_auto_compact_to_100_and_allows_explicit_blank() {
+        use axum::{Json, routing::post};
+        const CHILD_ENV: &str = "FLOWER_TEST_AGY_CREATE_DEFAULT_COMPACT_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("handler::router::tests::agy_create_account_defaults_auto_compact_to_100_and_allows_explicit_blank")
+                .arg("--nocapture")
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("启动子进程失败");
+            assert!(
+                output.status.success(),
+                "子进程失败:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let mock_runtime = Router::new()
+            .route(
+                "/internal/v3/agy-auth/verify",
+                post(|Json(body): Json<Value>| async move {
+                    let doc = body["document"].clone();
+                    let email = doc["id_token_email"]
+                        .as_str()
+                        .unwrap_or("agy-default@example.invalid")
+                        .to_string();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "email_address": email,
+                            "proxy_url": body["proxy_url"],
+                            "document": doc,
+                            "capabilities": {
+                                "source": "agy:1.5.20:native",
+                                "observed_at_ms": 1_700_000_000_000_i64,
+                                "models": ["gemini-3-pro"],
+                                "model_mappings": {"gemini-3-pro": 36},
+                                "model_mapping_status": "observed"
+                            }
+                        })),
+                    )
+                }),
+            )
+            .fallback(|| async { (StatusCode::OK, Json(json!({"ok": true}))) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_runtime).await;
+        });
+        // 测试已隔离于独立子进程，设置编排桩地址不与其他测试并发冲突。
+        unsafe {
+            std::env::set_var("V3_RUNTIME_URL", format!("http://{addr}"));
+            std::env::set_var("V3_INTERNAL_TOKEN", "synthetic-agy-create-default-token-123456");
+        }
+        let (app, _, _, _, service) = test_router_with_scheduling(true).await;
+
+        let cases = [
+            ("agy-default@example.invalid", None, "100%"),
+            ("agy-native@example.invalid", Some(""), ""),
+            ("agy-custom@example.invalid", Some("750k"), "750K"),
+        ];
+        for (email, override_val, expected) in cases {
+            let mut payload = json!({
+                "platform": "antigravity",
+                "auth_type": "oauth",
+                "email": email,
+                "access_token": "synthetic-at",
+                "refresh_token": "synthetic-rt",
+                "expires_at": 4_102_444_800_000_i64
+            });
+            if let Some(val) = override_val {
+                payload["agy_auto_compact_override"] = json!(val);
+            }
+            let (status, saved) =
+                account_admin_json(&app, Method::POST, "/admin/accounts", payload).await;
+            assert_eq!(status, StatusCode::CREATED, "email={email} saved={saved}");
+            assert_eq!(saved["agy_auto_compact_override"], expected);
+            let stored = service
+                .get_account(saved["id"].as_i64().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(stored.agy_auto_compact_override, expected);
+        }
+        server.abort();
     }
 
     /// AGY 子代理提示按平台隔离，与客户端系统词和进度提示独立保存。@return 无。

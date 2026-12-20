@@ -45,6 +45,8 @@ ASTRBOT_STEER_SHA = '5a2e96069a7776ecb8a6a438082d04d7d661a5f94c0ff63742a9c904e8f
 TOOL_RECEIPT_LIMIT = 256
 # 原厂单笔 MCP 调用存在 180 秒超时上限；热等满 150 秒预留 30 秒安全裕量主动停放或收口，防止静默丢工具结果。
 MCP_HOT_WAIT_SECONDS = 150
+# Claude Code 子代理常以 StructuredOutput 结束且不再续轮；可停放时缩短热等，提前落盘释放活进程与内存。
+STRUCTURED_OUTPUT_HOT_WAIT_SECONDS = 30
 TURN_HISTORY_BUFFER = 64 * 1024
 # 搜索收到取消后约 0.2 秒内退出并强制结束进程组，原轮最多在自身截止后再等这段收尾时间。
 SEARCH_STOP_SECONDS = 5
@@ -2874,8 +2876,12 @@ class TuiSupervisor:
                 now_mono = time.monotonic()
                 original.wait_cap = now_mono + TOOL_WAIT_SECONDS
                 original.until = now_mono + max(0, (expires - now_ms) / 1000)
-                # 热等待上界独立受 MCP_HOT_WAIT_SECONDS 约束；original.until/wait_cap 与停放 TTL 保持原 1 小时口径。
-                hot_until = now_mono + MCP_HOT_WAIT_SECONDS
+                # 热等待上界独立受 MCP_HOT_WAIT_SECONDS 约束；纯 StructuredOutput 且可停放时缩为 30s 提前释放子代理进程。
+                # original.until/wait_cap 与停放 TTL 保持原 1 小时口径，超 30s 后仍可按停放检查点冷恢复。
+                hot_wait = (min(MCP_HOT_WAIT_SECONDS, STRUCTURED_OUTPUT_HOT_WAIT_SECONDS)
+                            if original.parkable and names == {'StructuredOutput'}
+                            else MCP_HOT_WAIT_SECONDS)
+                hot_until = now_mono + hot_wait
                 self._response(value, revision, session, worker, answer['text'], answer['usage'],
                                output_tokens=answer.get('output_tokens'), calls=calls)
                 self.emit('native_event', request_id, adapter_revision=revision, credential_generation=generation,

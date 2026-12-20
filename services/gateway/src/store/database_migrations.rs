@@ -13,8 +13,8 @@ use crate::store::database_schema::migrate_legacy;
 use crate::store::db::{connect_sqlite, sqlite_connection_options};
 use crate::store::{
     account_platform_schema, account_system_prompt_schema, account_work_schema,
-    agy_auto_compact_schema, agy_builtin_skills_schema, agy_client_extensions_schema,
-    agy_media_schema,
+    agy_auto_compact_default_migration, agy_auto_compact_schema, agy_builtin_skills_schema,
+    agy_client_extensions_schema, agy_media_schema,
     agy_progress_prompt_schema, agy_recovery_schema, agy_safety_schema, agy_subagent_prompt_schema,
     agy_system_reminder_schema, agy_tool_input_schema, agy_tool_receipts_schema,
     claude_legacy_retirement, claude_subagent_prompt_schema, native_system_reminder_schema,
@@ -48,6 +48,13 @@ fn registry() -> Result<Value, sqlx::Error> {
         return Err(sqlx::Error::Protocol("迁移定义与登记不符".into()));
     }
     for (index, step) in steps.iter().enumerate() {
+        if step["id"] == "gateway.agy-auto-compact-default.31"
+            && step["checksum"] != agy_auto_compact_default_migration::checksum()
+        {
+            return Err(sqlx::Error::Protocol(
+                "AGY 自动压缩默认 100% 迁移摘要无效".into(),
+            ));
+        }
         if step["id"] == "gateway.agy-builtin-skills.30"
             && step["checksum"] != agy_builtin_skills_schema::checksum()
         {
@@ -536,6 +543,7 @@ pub async fn migrate(pool: &AnyPool, driver: &str) -> Result<(), sqlx::Error> {
         agy_tool_input_schema::apply(&mut transaction).await?;
         agy_client_extensions_schema::apply(&mut transaction, driver).await?;
         agy_builtin_skills_schema::apply(&mut transaction, driver).await?;
+        agy_auto_compact_default_migration::apply(&mut transaction, driver).await?;
         transaction.commit().await?;
         return Ok(());
     }
@@ -623,7 +631,8 @@ async fn apply_database(
                 | "gateway.request-diagnostics-admin-outcome.27"
                 | "gateway.agy-tool-input.28"
                 | "gateway.agy-client-extensions.29"
-                | "gateway.agy-builtin-skills.30",
+                | "gateway.agy-builtin-skills.30"
+                | "gateway.agy-auto-compact-default.31",
             ) => {}
             _ => return Err(sqlx::Error::Protocol("迁移实现尚未登记".into())),
         }
@@ -713,6 +722,9 @@ async fn apply_database(
         }
         if step["id"] == "gateway.agy-builtin-skills.30" {
             agy_builtin_skills_schema::apply(&mut transaction, "sqlite").await?;
+        }
+        if step["id"] == "gateway.agy-auto-compact-default.31" {
+            agy_auto_compact_default_migration::apply(&mut transaction, "sqlite").await?;
         }
         if step["id"] == "gateway.tui-pool-telemetry.22" {
             tui_pool_telemetry_schema::apply(&mut transaction, "sqlite").await?;
@@ -826,7 +838,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 30);
+        assert_eq!(result["current_version"], 31);
         assert_eq!(
             plan(&database, Some(27)).await.unwrap()["state"],
             "compatible_newer"
@@ -907,7 +919,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 30);
+        assert_eq!(result["current_version"], 31);
         let enabled: i64 =
             sqlx::query_scalar("SELECT upstream_session_pool_enabled FROM accounts WHERE id=51")
                 .fetch_one(&database)
@@ -964,7 +976,7 @@ mod tests {
             .execute(&database).await.unwrap();
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            30
+            31
         );
         let store = AccountStore::new(database.clone(), "sqlite".into());
         let account = store.get_by_id(41).await.unwrap();
@@ -989,7 +1001,7 @@ mod tests {
             apply(&database, &Uuid::new_v4().to_string(), None)
                 .await
                 .unwrap()["current_version"],
-            30
+            31
         );
         assert_eq!(
             plan(&database, Some(13)).await.unwrap()["state"],
@@ -1043,29 +1055,165 @@ mod tests {
         apply(&database, &operation, Some(24)).await.unwrap();
         sqlx::query("INSERT INTO accounts (id,email,token,device_id,platform) VALUES (43,'compact@example.test','synthetic','fixture','antigravity')")
             .execute(&database).await.unwrap();
+        sqlx::query("INSERT INTO accounts (id,email,token,device_id,platform) VALUES (44,'compact-custom@example.test','synthetic','fixture','antigravity')")
+            .execute(&database).await.unwrap();
+        sqlx::query("INSERT INTO accounts (id,email,token,device_id,platform) VALUES (45,'compact-cc@example.test','synthetic','fixture','claude_code')")
+            .execute(&database).await.unwrap();
+        // 先升至 v25 验证补列缺省为空，并写入一个自定义阈值。
         assert_eq!(
-            apply(&database, &operation, None).await.unwrap()["current_version"],
-            30
+            apply(&database, &operation, Some(25)).await.unwrap()["current_version"],
+            25
         );
-        let sql = "SELECT agy_auto_compact_override FROM accounts WHERE id=43";
+        let sql = "SELECT agy_auto_compact_override FROM accounts WHERE id=$1";
         assert_eq!(
             sqlx::query_scalar::<_, String>(sql)
+                .bind(43_i64)
                 .fetch_one(&database)
                 .await
                 .unwrap(),
             ""
         );
-        sqlx::query("UPDATE accounts SET agy_auto_compact_override='800K' WHERE id=43")
+        sqlx::query("UPDATE accounts SET agy_auto_compact_override='800K' WHERE id=44")
             .execute(&database)
             .await
             .unwrap();
-        apply(&database, &operation, None).await.unwrap();
+        // 升至 v31：留空存量 AGY 账号一次性升级为 100%，自定义阈值与 Claude 账号保持不变。
+        assert_eq!(
+            apply(&database, &operation, None).await.unwrap()["current_version"],
+            31
+        );
         assert_eq!(
             sqlx::query_scalar::<_, String>(sql)
+                .bind(43_i64)
+                .fetch_one(&database)
+                .await
+                .unwrap(),
+            "100%"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(sql)
+                .bind(44_i64)
                 .fetch_one(&database)
                 .await
                 .unwrap(),
             "800K"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(sql)
+                .bind(45_i64)
+                .fetch_one(&database)
+                .await
+                .unwrap(),
+            ""
+        );
+        // 升级后管理员显式清空（恢复原厂默认）或修改自定义值，重复迁移/重启均须保留。
+        sqlx::query("UPDATE accounts SET agy_auto_compact_override='' WHERE id=43")
+            .execute(&database)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE accounts SET agy_auto_compact_override='90%' WHERE id=44")
+            .execute(&database)
+            .await
+            .unwrap();
+        migrate(&database, "sqlite").await.unwrap();
+        // 模拟并发启动中第二个进程持旧计划在事务内再次调用 apply("sqlite")：
+        // 台账 NOT EXISTS 保护须确保期间显式清空的账号 43 不被重新刷回 100%。
+        {
+            let mut stale_tx = database.begin().await.unwrap();
+            super::agy_auto_compact_default_migration::apply(&mut stale_tx, "sqlite")
+                .await
+                .unwrap();
+            stale_tx.commit().await.unwrap();
+        }
+        // 同理验证非 sqlite（PostgreSQL）幂等单次标记分支：已有台账记录时直接跳过不覆盖。
+        {
+            let mut pg_like_tx = database.begin().await.unwrap();
+            super::agy_auto_compact_default_migration::apply(&mut pg_like_tx, "postgres")
+                .await
+                .unwrap();
+            pg_like_tx.commit().await.unwrap();
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(sql)
+                .bind(43_i64)
+                .fetch_one(&database)
+                .await
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(sql)
+                .bind(44_i64)
+                .fetch_one(&database)
+                .await
+                .unwrap(),
+            "90%"
+        );
+        assert_eq!(
+            plan(&database, Some(30)).await.unwrap()["state"],
+            "compatible_newer"
+        );
+    }
+
+    /// 独立 PostgreSQL 核对第 31 版自动压缩默认 100% 迁移仅执行一次，显式清空后重启不回刷。@return 无。
+    #[tokio::test]
+    #[ignore = "需要 CC2API_AGY_AUTO_COMPACT_TEST_POSTGRES_DSN 指向独立临时数据库"]
+    async fn agy_auto_compact_default_migration_postgres() {
+        sqlx::any::install_default_drivers();
+        let dsn = std::env::var("CC2API_AGY_AUTO_COMPACT_TEST_POSTGRES_DSN")
+            .expect("缺少 PostgreSQL 测试连接串");
+        let database = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect(&dsn)
+            .await
+            .unwrap();
+        migrate_legacy(&database, "postgres").await.unwrap();
+        let mut setup = database.begin().await.unwrap();
+        super::account_platform_schema::apply(&mut setup, "postgres")
+            .await
+            .unwrap();
+        super::agy_auto_compact_schema::apply(&mut setup, "postgres")
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO accounts (id,email,token,device_id,platform) VALUES (901,'pg-blank@example.test','synthetic','fixture','antigravity')")
+            .execute(&mut *setup)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO accounts (id,email,token,device_id,platform,agy_auto_compact_override) VALUES (902,'pg-custom@example.test','synthetic','fixture','antigravity','800K')")
+            .execute(&mut *setup)
+            .await
+            .unwrap();
+        setup.commit().await.unwrap();
+        migrate(&database, "postgres").await.unwrap();
+        let sql = "SELECT agy_auto_compact_override FROM accounts WHERE id=$1";
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(sql)
+                .bind(901_i64)
+                .fetch_one(&database)
+                .await
+                .unwrap(),
+            "100%"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(sql)
+                .bind(902_i64)
+                .fetch_one(&database)
+                .await
+                .unwrap(),
+            "800K"
+        );
+        sqlx::query("UPDATE accounts SET agy_auto_compact_override='' WHERE id=901")
+            .execute(&database)
+            .await
+            .unwrap();
+        migrate(&database, "postgres").await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(sql)
+                .bind(901_i64)
+                .fetch_one(&database)
+                .await
+                .unwrap(),
+            ""
         );
     }
 
@@ -1364,7 +1512,7 @@ mod tests {
         let upgrade = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(upgrade["current_version"], 30);
+        assert_eq!(upgrade["current_version"], 31);
         let value: (i64, String, i32) = sqlx::query_as(
             "SELECT id,platform,agy_system_prompt_as_user_reminder FROM accounts WHERE id=17",
         )
@@ -1431,7 +1579,7 @@ mod tests {
 
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            30
+            31
         );
         let accounts = AccountStore::new(database.clone(), "sqlite".into());
         for (id, active, target, binding, revision) in [
@@ -1691,7 +1839,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 30);
+        assert_eq!(result["current_version"], 31);
         let preserved: Vec<(String, String, String, String)> = sqlx::query_as(
             "SELECT migration_id,CAST(version AS TEXT),checksum,operation_id FROM system_schema_migrations WHERE version<=6 ORDER BY version",
         )
@@ -1722,7 +1870,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 30);
+        assert_eq!(result["current_version"], 31);
         let duration: String = sqlx::query_scalar(
             "SELECT value FROM settings WHERE key='session_policy_block_duration_minutes'",
         )
@@ -1760,7 +1908,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 30);
+        assert_eq!(result["current_version"], 31);
         let original: String =
             sqlx::query_scalar("SELECT operation_id FROM system_schema_migrations")
                 .fetch_one(&database)
@@ -1942,7 +2090,7 @@ mod tests {
             apply(&database, &Uuid::new_v4().to_string(), None)
                 .await
                 .unwrap()["current_version"],
-            30
+            31
         );
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT request_id, admin_outcome FROM request_diagnostics ORDER BY request_id",
@@ -2035,7 +2183,7 @@ mod tests {
             apply(&database, &Uuid::new_v4().to_string(), None)
                 .await
                 .unwrap()["current_version"],
-            30
+            31
         );
         let empty: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM request_diagnostics WHERE admin_outcome=''",

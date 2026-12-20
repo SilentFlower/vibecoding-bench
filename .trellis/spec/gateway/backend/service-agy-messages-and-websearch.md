@@ -80,9 +80,9 @@ triggers: [反重力Messages, AGY WebSearch, 自动压缩阈值]
 
 ### 2. Signatures
 
-- `POST /admin/accounts`、`PUT /admin/accounts/{id}`、账号详情和列表使用 `agy_auto_compact_override: string`。空串表示沿用 AGY 原厂阈值（新模型约 512K）。Claude 账号的管理响应不含该字段。
+- `POST /admin/accounts`、`PUT /admin/accounts/{id}`、账号详情和列表使用 `agy_auto_compact_override: string`。新建 AGY 账号省略该字段时默认 `100%`（`DEFAULT_AGY_AUTO_COMPACT_OVERRIDE`），显式提交或清空为空串表示沿用 AGY 原厂阈值（新模型约 512K）。Claude 账号的管理响应不含该字段。
 - `model::account::normalize_agy_auto_compact(value: &str) -> Option<String>`：去除首尾空白，`k`/`m` 统一大写；空串返回 `Some("")`，非法写法返回 `None`。错误文案常量为 `AGY_AUTO_COMPACT_INVALID`。
-- SQLite 迁移 `gateway.agy-auto-compact.25` 与 PostgreSQL 初始化增加 `agy_auto_compact_override TEXT NOT NULL DEFAULT ''`，见 [迁移登记](settings-database.md)。
+- SQLite 迁移 `gateway.agy-auto-compact.25` 与 PostgreSQL 初始化增加 `agy_auto_compact_override TEXT NOT NULL DEFAULT ''`；兼容数据迁移 `gateway.agy-auto-compact-default.31` 一次性将既有留空 AGY 账号升为 `100%`（SQLite 事务内 `NOT EXISTS`、PostgreSQL 幂等台账标记，保留显式清空后的重启动幂等性），见 [迁移登记](settings-database.md)。
 - 私有绑定中的 `agy_auto_compact_protocol=1` 表示账号发送器可透传、已选 V2 内核可注入阈值。`AgySubmission.auto_compact_override: Option<String>` 使用 `skip_serializing_if = "Option::is_none"`；发送器把它写为监督器提交的 `auto_compact_override`。
 - 1.5.20 V2 内核：`auto_compact.normalize(value) -> str`、`interactive.AUTO_COMPACT = True`、`Terminal(..., resume, compact='')`、`Conversation(..., compact='')` 与 `run_turn(..., compact='')`。诊断字段 `tui_diagnostic.auto_compact_override`（实际应答进程的阈值，空串为原厂默认）与 `tui_diagnostic.compact_restart`（因阈值变化换进程时为 `true`）。
 

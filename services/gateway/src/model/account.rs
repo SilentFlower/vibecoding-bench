@@ -221,6 +221,10 @@ pub type AgyProgressPrompt = AccountPromptPlacement;
 pub(crate) const AGY_AUTO_COMPACT_INVALID: &str =
     "自动压缩阈值须为正整数 token 数、K/M 简写（如 800K、0.5M）或 1%～100%";
 
+/// AGY 账号默认自动压缩阈值；默认压到 100% 避免原厂在 256K/512K 提前压缩击穿客户端 1M 前缀缓存。
+/// 空串仍表示显式沿用 AGY 原厂默认阈值。
+pub(crate) const DEFAULT_AGY_AUTO_COMPACT_OVERRIDE: &str = "100%";
+
 /// 规范化 AGY CLI 自动压缩阈值，规则与账号内 V2 监督器一致。
 /// 原厂 1.5.20 接受 token 数、`K`/`M` 简写和 `1%～100%`；空串表示沿用原厂默认阈值。
 /// @param value 管理端提交的阈值。@return 去除首尾空白、简写单位大写后的值；格式无效时为空。
