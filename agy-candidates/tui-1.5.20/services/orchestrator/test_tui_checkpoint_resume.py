@@ -1090,9 +1090,14 @@ class CheckpointTests(TestCase):
         large_extension = '\n\n<system-reminder>\n' + ('LONG-RULE-BLOCK-' * 1600) + '\n</system-reminder>'
         self.assertGreater(len(large_extension.encode('utf-8')), 25_000)
 
-        for steered_success in (False, True):
-            with self.subTest(steered_success=steered_success):
-                self.session = ('b' if steered_success else 'a') * 64
+        cases = (
+            ('fallback_all', 'a', False, None, False),
+            ('partial_without_reminder', 'c', True, False, False),
+            ('steered_with_reminder', 'b', True, True, True),
+        )
+        for case_name, sess_char, steered_success, reminder_steered, expect_advanced in cases:
+            with self.subTest(case=case_name):
+                self.session = sess_char * 64
                 call_2 = {'id': 'call-2', 'name': 'Read', 'args': {'path': 'b.py'}}
                 reply_2 = {'role': 'user', 'parts': [{'functionResponse': {'id': 'call-2', 'name': 'Read',
                                                                           'response': {'content': 'done'}}}]}
@@ -1111,6 +1116,8 @@ class CheckpointTests(TestCase):
                 def script_resume(actor, results, until, cancelled, *, on_delivered, **options):
                     delivered_batches.append(deepcopy(results))
                     actor.last_delivery_steered = steered_success
+                    if reminder_steered is not None:
+                        actor.last_delivery_reminder_steered = reminder_steered
                     if len(delivered_batches) == 1:
                         on_delivered()
                         # 同一工具循环再发第 2 笔工具调用，验证轮内去重不会重复刷屏。
@@ -1186,11 +1193,11 @@ class CheckpointTests(TestCase):
                             break
 
                 self.assertGreaterEqual(len(asked_prompts), 2)
-                if steered_success:
-                    # steer 已完整送达，下一轮不再重复补注。
+                if expect_advanced:
+                    # steer 已完整送达长规则，下一轮不再重复补注。
                     self.assertNotIn('LONG-RULE-BLOCK-', asked_prompts[-1])
                 else:
-                    # 降级被 MCP 截断，下一轮 192KB <USER_REQUEST> 自动无损补回一次。
+                    # 全部降级或部分 steer 下长规则仍留 MCP 被截断，下一轮 192KB <USER_REQUEST> 自动无损补回一次。
                     self.assertIn('LONG-RULE-BLOCK-', asked_prompts[-1])
 
     def test_legacy_pinned_module_keeps_user_followup_before_large_reminder(self):
@@ -1692,6 +1699,379 @@ class SteerAndFallbackTests(TestCase):
         # 被替换的原始工具输出非空白但经 native_text 后变空（纯控制序列），必须拒绝 steer。
         self.assertIsNone(interactive.prepare_steer_chunks('[From the result of Read:]\n\x1b[31m\x1b[0m',
                                                            replaced_texts=('\x1b[31m\x1b[0m',)))
+
+    def test_plan_steer_per_item_isolation_priority_packing_and_order(self):
+        """核对单笔隔离（超限/纯控制字符不连坐）、PDF 与提醒必保、小体积优先装填保序及换行二分收口。@return 无。"""
+        from agy_runtime import tui_caller_tools, tui_history
+
+        ok_a = 'ALPHA_' + ('A' * 50_000)
+        ok_b = 'BRAVO_' + ('B' * 50_000)
+        giant_2mb = 'G' * 2_000_000
+        ansi_only = '\x1b[31m\x1b[0m' * 1500
+        steer_img = {'type': 'image', 'mimeType': 'image/png', 'data': 'iVBORw0KGgo='}
+
+        # 1. 混批（50KB + 2MB 巨型日志 + 50KB）：仅 2MB 隔离留在 MCP，两笔 50KB 照常按原始顺序进 steer。
+        mixed_giant = [
+            {'id': 'c0', 'name': 'Read', 'response': {'content': ok_a}},
+            {'id': 'c1', 'name': 'Bash', 'response': {'content': giant_2mb}},
+            {'id': 'c2', 'name': 'Read', 'response': {'content': ok_b}},
+        ]
+        plan = tui_caller_tools.plan_steer(mixed_giant)
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.steered_indices, frozenset({0, 2}))
+        self.assertEqual(plan.fallback_reason, 'budget_exceeded')
+        self.assertTrue(plan.chunks)
+        self.assertEqual(plan.mcp_results[0]['response'], {'content': tui_caller_tools.OUTPUT_FOLLOWS})
+        self.assertEqual(plan.mcp_results[1], mixed_giant[1])
+        self.assertEqual(plan.mcp_results[2]['response'], {'content': tui_caller_tools.OUTPUT_FOLLOWS})
+        self.assertLess(plan.steer_text.index('ALPHA_'), plan.steer_text.index('BRAVO_'))
+        self.assertNotIn('GGGGGG', plan.steer_text)
+
+        # 2. 混批（纯 ANSI 控制字符 >10KB + 正常 50KB）：仅控制字符隔离留 MCP，正常大回包照常 steer。
+        mixed_ansi = [
+            {'id': 'c-ansi', 'name': 'Bash', 'response': {'content': ansi_only}},
+            {'id': 'c-ok', 'name': 'Read', 'response': {'content': ok_a}},
+        ]
+        ansi_plan = tui_caller_tools.plan_steer(mixed_ansi)
+        self.assertIsNotNone(ansi_plan)
+        self.assertEqual(ansi_plan.steered_indices, frozenset({1}))
+        self.assertEqual(ansi_plan.fallback_reason, 'unnormalizable')
+        self.assertTrue(ansi_plan.chunks)
+        self.assertEqual(ansi_plan.mcp_results[0], mixed_ansi[0])
+        self.assertEqual(ansi_plan.mcp_results[1]['response'], {'content': tui_caller_tools.OUTPUT_FOLLOWS})
+
+        # 3. PDF 附件 + 50KB 文件 + 2MB 巨型日志：PDF 强制层与 50KB 正常送达，2MB 留 MCP 不炸进程。
+        pdf_mixed = [
+            {
+                'id': 'c-pdf', 'name': 'Read',
+                'response': {'result': [{'type': 'document', 'source': {'type': 'attachment', 'images': [1, 2]}}]},
+                '_steer_images': [steer_img, steer_img],
+                '_steer_notes': ['[提示：PDF 2 页]'],
+            },
+            {'id': 'c-giant', 'name': 'Bash', 'response': {'content': giant_2mb}},
+            {'id': 'c-ok', 'name': 'Read', 'response': {'content': ok_a}},
+        ]
+        pdf_plan = tui_caller_tools.plan_steer(pdf_mixed)
+        self.assertIsNotNone(pdf_plan)
+        self.assertEqual(len(pdf_plan.steer_images), 2)
+        self.assertEqual(pdf_plan.steered_indices, frozenset({0, 2}))
+        self.assertEqual(pdf_plan.fallback_reason, 'budget_exceeded')
+        self.assertTrue(pdf_plan.chunks)
+        self.assertEqual(pdf_plan.mcp_results[1], pdf_mixed[1])
+        self.assertIn('第 1-2 张图片附件', pdf_plan.steer_text)
+        self.assertIn('ALPHA_', pdf_plan.steer_text)
+
+        # 4. 单笔 results[-1] 同时携带 2MB 日志 + 28KB tool_reminder + system_reminder + user_followup：
+        #    必保元数据无损进入 steer（reminder_steered=True），仅 2MB 响应正文留回 MCP 且剥离已抽走元数据。
+        giant_with_meta = [{
+            'id': 'c-last', 'name': 'Bash',
+            'response': {'content': giant_2mb},
+            'system_reminder': '<system-reminder>\nCWD_HINT\n</system-reminder>',
+            'tool_reminder': '<system-reminder>\n' + ('LONG_RULE_' * 3000) + '\n</system-reminder>',
+            'user_followup': '请聚焦关键报错',
+        }]
+        meta_plan = tui_caller_tools.plan_steer(giant_with_meta)
+        self.assertIsNotNone(meta_plan)
+        self.assertTrue(meta_plan.chunks)
+        self.assertTrue(meta_plan.reminder_steered)
+        self.assertEqual(meta_plan.steered_indices, frozenset({0}))
+        self.assertEqual(meta_plan.fallback_reason, 'budget_exceeded')
+        self.assertEqual(meta_plan.mcp_results[0]['response'], {'content': giant_2mb})
+        self.assertNotIn('system_reminder', meta_plan.mcp_results[0])
+        self.assertNotIn('tool_reminder', meta_plan.mcp_results[0])
+        self.assertNotIn('user_followup', meta_plan.mcp_results[0])
+        self.assertIn('CWD_HINT', meta_plan.steer_text)
+        self.assertIn('LONG_RULE_', meta_plan.steer_text)
+        self.assertIn('请聚焦关键报错', meta_plan.steer_text)
+        self.assertNotIn('GGGGGG', meta_plan.steer_text)
+
+        # 5. 并发多笔单笔均合法但合计超 8 片（大小混排）：优先保小体积以最大化数量，同时正文严格保持原始调用顺序。
+        overflow_batch = [
+            {'id': 'c0', 'name': 'Read', 'response': {'content': 'M0_' + ('0' * 300_000)}},
+            {'id': 'c1', 'name': 'Read', 'response': {'content': 'SMALL1_' + ('1' * 15_000)}},
+            {'id': 'c2', 'name': 'Read', 'response': {'content': 'M2_' + ('2' * 300_000)}},
+            {'id': 'c3', 'name': 'Read', 'response': {'content': 'SMALL3_' + ('3' * 20_000)}},
+            {'id': 'c4', 'name': 'Read', 'response': {'content': 'M4_' + ('4' * 300_000)}},
+            {'id': 'c5', 'name': 'Read', 'response': {'content': 'M5_' + ('5' * 300_000)}},
+            {'id': 'c6', 'name': 'Read', 'response': {'content': 'M6_' + ('6' * 300_000)}},
+            {'id': 'c7', 'name': 'Read', 'response': {'content': 'M7_' + ('7' * 300_000)}},
+        ]
+        overflow_plan = tui_caller_tools.plan_steer(overflow_batch)
+        self.assertIsNotNone(overflow_plan)
+        self.assertEqual(overflow_plan.fallback_reason, 'budget_exceeded')
+        self.assertLessEqual(len(overflow_plan.chunks), interactive.STEER_MAX_CHUNKS)
+        # 两笔小文件必须优先入选，且同体积 300KB 按原始下标前 4 笔入选（共 6 笔），最后 2 笔 300KB 溢流留 MCP。
+        self.assertEqual(overflow_plan.steered_indices, frozenset({0, 1, 2, 3, 4, 5}))
+        self.assertEqual(overflow_plan.mcp_results[6], overflow_batch[6])
+        self.assertEqual(overflow_plan.mcp_results[7], overflow_batch[7])
+        # 验证输出严格保持原始调用顺序 c0 < c1 < c2 < c3 < c4 < c5。
+        positions = [overflow_plan.steer_text.index(tag) for tag in ('M0_', 'SMALL1_', 'M2_', 'SMALL3_', 'M4_', 'M5_')]
+        self.assertEqual(positions, sorted(positions))
+        for piece in overflow_plan.chunks:
+            self.assertLessEqual(len(f'<USER_REQUEST>\n{piece}\n</USER_REQUEST>\n'.encode('utf-8')),
+                                 tui_history.NATIVE_USER_BYTES)
+
+        # 6. 换行边界回退二分收口：12 笔每笔 115KB 长行，总字节 1.38MB < 1.44MB 但因单行过长每片仅能落 1 行，
+        #    必须通过二分回退找到真实可切分进 8 片的最大前缀，而非整批拒收。
+        long_line_batch = [
+            {'id': f'll-{i}', 'name': 'Read', 'response': {'content': f'LL{i:02d}_' + ('L' * 115_000)}}
+            for i in range(12)
+        ]
+        ll_plan = tui_caller_tools.plan_steer(long_line_batch)
+        self.assertIsNotNone(ll_plan)
+        self.assertEqual(ll_plan.fallback_reason, 'budget_exceeded')
+        self.assertTrue(ll_plan.chunks)
+        self.assertLessEqual(len(ll_plan.chunks), interactive.STEER_MAX_CHUNKS)
+        self.assertGreaterEqual(len(ll_plan.steered_indices), 7)
+        self.assertLess(len(ll_plan.steered_indices), 12)
+        for piece in ll_plan.chunks:
+            self.assertLessEqual(len(f'<USER_REQUEST>\n{piece}\n</USER_REQUEST>\n'.encode('utf-8')),
+                                 tui_history.NATIVE_USER_BYTES)
+
+        # 6b. 混合长行非连续补位（P1 回归）：A(4行×100KB=4片)、B(5行×100KB=5片)、C(单行520KB=3片)，
+        #     A+B 因换行回退需 9 片装不下，必须跳过 B 继续补位 C，最终入选 {0, 2} 且仅需 ≤8 片。
+        non_contig_batch = [
+            {'id': 'nc-a', 'name': 'Read', 'response': {'content': '\n'.join(f'A{i}_' + ('a' * 100_000) for i in range(4))}},
+            {'id': 'nc-b', 'name': 'Read', 'response': {'content': '\n'.join(f'B{i}_' + ('b' * 100_000) for i in range(5))}},
+            {'id': 'nc-c', 'name': 'Read', 'response': {'content': 'C_SINGLE_' + ('c' * 520_000)}},
+        ]
+        nc_plan = tui_caller_tools.plan_steer(non_contig_batch)
+        self.assertIsNotNone(nc_plan)
+        self.assertEqual(nc_plan.steered_indices, frozenset({0, 2}))
+        self.assertEqual(nc_plan.fallback_reason, 'budget_exceeded')
+        self.assertLessEqual(len(nc_plan.chunks), interactive.STEER_MAX_CHUNKS)
+        self.assertEqual(nc_plan.mcp_results[1], non_contig_batch[1])
+        self.assertLess(nc_plan.steer_text.index('A0_'), nc_plan.steer_text.index('C_SINGLE_'))
+        self.assertNotIn('B0_', nc_plan.steer_text)
+
+        # 7. 全批均超限 / 全批均不可规范化：chunks 为空、steered_indices 为空、MCP 保留原结果并给精确原因。
+        all_giant = [{'id': 'g0', 'name': 'Bash', 'response': {'content': giant_2mb}}]
+        all_giant_plan = tui_caller_tools.plan_steer(all_giant)
+        self.assertIsNotNone(all_giant_plan)
+        self.assertEqual(all_giant_plan.chunks, ())
+        self.assertEqual(all_giant_plan.steered_indices, frozenset())
+        self.assertEqual(all_giant_plan.mcp_results, all_giant)
+        self.assertEqual(all_giant_plan.fallback_reason, 'budget_exceeded')
+
+        all_ansi = [{'id': 'a0', 'name': 'Bash', 'response': {'content': ansi_only}}]
+        all_ansi_plan = tui_caller_tools.plan_steer(all_ansi)
+        self.assertIsNotNone(all_ansi_plan)
+        self.assertEqual(all_ansi_plan.chunks, ())
+        self.assertEqual(all_ansi_plan.steered_indices, frozenset())
+        self.assertEqual(all_ansi_plan.mcp_results, all_ansi)
+        self.assertEqual(all_ansi_plan.fallback_reason, 'unnormalizable')
+
+        # 8. 极端 tool_reminder 自身超 1.44MB 留回 MCP、同批另一笔 50KB 走 steer 时，reminder_steered 必须为 False。
+        giant_rem_batch = [
+            {'id': 'c0', 'name': 'Read', 'response': {'content': ok_a}},
+            {'id': 'c1', 'name': 'Read', 'response': {'content': 'SHORT'}, 'tool_reminder': 'R' * 1_600_000},
+        ]
+        giant_rem_plan = tui_caller_tools.plan_steer(giant_rem_batch)
+        self.assertIsNotNone(giant_rem_plan)
+        self.assertTrue(giant_rem_plan.chunks)
+        self.assertEqual(giant_rem_plan.steered_indices, frozenset({0}))
+        self.assertFalse(giant_rem_plan.reminder_steered)
+        self.assertEqual(giant_rem_plan.mcp_results[1], giant_rem_batch[1])
+
+    def test_deliver_isolated_fallback_diagnostics_and_serial_prewrite_recovery(self):
+        """端到端核对 _deliver 的部分隔离诊断、PDF+巨型日志保活、全超限直走 MCP 及串行被隔离前置项的写前恢复。@return 无。"""
+        from agy_runtime import tui_caller_tools, tui_history
+
+        ok_text = 'OK_PAYLOAD_' + ('X' * 20_000)
+        giant_2mb = 'G' * 2_000_000
+        steer_img = {'type': 'image', 'mimeType': 'image/png', 'data': 'iVBORw0KGgo='}
+        normalized_tools = interactive.tool_definitions({'tools': [{'functionDeclarations': [TOOL]}]})
+
+        class FakeTerm:
+            def __init__(self, *, busy=True, on_advance=None):
+                self.pending = bytearray()
+                self.prompt_submit_at = None
+                self.prompt_submit_cap = None
+                self.awaiting_paste_echo = False
+                self.before_prompt_write = None
+                self.has_error_card = False
+                self._queued = 0
+                self._on_advance = on_advance
+                self.sent_pieces = []
+                self.projection = SimpleNamespace(busy=lambda: busy, queued_count=lambda: self._queued)
+
+            def redraw(self):
+                pass
+
+            def send(self, piece, *, before_write=None, diagnostic=None):
+                self.sent_pieces.append(piece)
+                self.before_prompt_write = before_write
+                self.pending.extend(piece.encode('utf-8'))
+                self.prompt_submit_at = time.monotonic()
+
+            def advance(self, until, cancelled):
+                if self._on_advance:
+                    self._on_advance(self)
+                if self.before_prompt_write is not None:
+                    cb, self.before_prompt_write = self.before_prompt_write, None
+                    cb()
+                    self.pending.clear()
+                    self.prompt_submit_at = None
+                    self._queued += 1
+                    return False
+                return False
+
+        def touch_sent_for(caller):
+            def _hook(_term):
+                for rf in sorted(caller.folder.glob('reply-*')):
+                    sf = caller.folder / ('sent-' + rf.name[6:])
+                    if not sf.exists():
+                        sf.write_text('', encoding='utf-8')
+            return _hook
+
+        def make_actor(calls, *, busy=True, initial_bound=(), extra_advance=None):
+            caller = tui_caller_tools.CallerTools(self.root, normalized_tools)
+            self.addCleanup(caller.close)
+            bound = {}
+            for idx in initial_bound:
+                cf = caller.folder / f'call-{idx:03d}.json'
+                cf.write_text('{}', encoding='utf-8')
+                bound[idx] = cf
+            caller.batch = {'calls': calls, 'bound': bound, 'results': None}
+            caller.native_turn_expired = lambda *a, **kw: False
+
+            def combined_advance(term):
+                if extra_advance:
+                    extra_advance(term, caller)
+                touch_sent_for(caller)(term)
+
+            term = FakeTerm(busy=busy, on_advance=combined_advance)
+            actor = object.__new__(interactive.Conversation)
+            actor.home = self.root
+            actor.work = self.root
+            actor.resume = str(uuid4())
+            actor.after_planner = 1
+            actor.page_reader = None
+            actor.planned_calls = None
+            actor.caller = caller
+            actor.terminal = term
+            actor.steered_prompts = []
+            actor.steered_image_counts = []
+            actor.attachment_bar_dirty = False
+            actor.last_delivery_steered = False
+            actor.last_delivery_reminder_steered = False
+            return actor, caller, term
+
+        calls_2 = [{'id': 'c0', 'name': 'Read', 'args': {}}, {'id': 'c1', 'name': 'Read', 'args': {}}]
+
+        # A. 混批（20KB + 2MB）：20KB 经 steer 送达占位，2MB 原始文本走 MCP，诊断同时记录 steered 与 budget_exceeded。
+        actor_a, caller_a, term_a = make_actor(calls_2, initial_bound=(0, 1))
+        diag_a = SimpleNamespace(facts={})
+        actor_a._deliver(
+            [{'id': 'c0', 'name': 'Read', 'response': {'content': ok_text}},
+             {'id': 'c1', 'name': 'Read', 'response': {'content': giant_2mb}}],
+            time.monotonic() + 5, Event(), lambda: None, diagnostic=diag_a,
+        )
+        self.assertTrue(actor_a.last_delivery_steered)
+        self.assertEqual(diag_a.facts, {
+            'tool_output_steered': True,
+            'tool_steer_chunks': 1,
+            'tool_steer_fallback': 'budget_exceeded',
+        })
+        self.assertEqual(json.loads((caller_a.folder / 'reply-000.json').read_bytes())['content'][0]['text'],
+                         tui_caller_tools.OUTPUT_FOLLOWS)
+        self.assertEqual(json.loads((caller_a.folder / 'reply-001.json').read_bytes())['content'][0]['text'],
+                         giant_2mb)
+        self.assertEqual(len(term_a.sent_pieces), 1)
+
+        # B. PDF 附件 + 2MB 混批：照常忙态挂图送达，绝不抛 native_tool_steer_failed。
+        actor_b, caller_b, _ = make_actor(calls_2, initial_bound=(0, 1))
+        diag_b = SimpleNamespace(facts={})
+        attached = []
+        with patch.object(tui_history, 'attach_images',
+                          side_effect=lambda imgs, *a, **kw: attached.append(len(imgs))):
+            actor_b._deliver(
+                [{'id': 'c0', 'name': 'Read',
+                  'response': {'result': [{'type': 'document', 'source': {'type': 'attachment', 'images': [1]}}]},
+                  '_steer_images': [steer_img]},
+                 {'id': 'c1', 'name': 'Read', 'response': {'content': giant_2mb}}],
+                time.monotonic() + 5, Event(), lambda: None, diagnostic=diag_b,
+            )
+        self.assertEqual(attached, [1])
+        self.assertTrue(actor_b.last_delivery_steered)
+        self.assertEqual(diag_b.facts.get('tool_steer_images'), 1)
+        self.assertEqual(diag_b.facts.get('tool_steer_fallback'), 'budget_exceeded')
+        self.assertEqual(json.loads((caller_b.folder / 'reply-001.json').read_bytes())['content'][0]['text'],
+                         giant_2mb)
+
+        # C. 全批 2MB：不走 PTY steer，直接发往 MCP 并记 budget_exceeded。
+        actor_c, caller_c, term_c = make_actor([calls_2[0]], initial_bound=(0,))
+        diag_c = SimpleNamespace(facts={})
+        actor_c._deliver(
+            [{'id': 'c0', 'name': 'Read', 'response': {'content': giant_2mb}}],
+            time.monotonic() + 5, Event(), lambda: None, diagnostic=diag_c,
+        )
+        self.assertFalse(actor_c.last_delivery_steered)
+        self.assertEqual(term_c.sent_pieces, [])
+        self.assertEqual(diag_c.facts, {'tool_steer_fallback': 'budget_exceeded'})
+        self.assertEqual(json.loads((caller_c.folder / 'reply-000.json').read_bytes())['content'][0]['text'],
+                         giant_2mb)
+
+        # D. 串行 2-call 批次：Call 0 为被隔离的 2MB（未修改，不在 steered_indices），Call 1 为 20KB；
+        #    阶段一放行 Call 0 解锁 Call 1 后，阶段二遇 ready_timeout 仍可安全写前降级恢复 Call 1，绝不误杀进程。
+        def unlock_second(_term, caller):
+            if (caller.folder / 'reply-000.json').is_file() and 1 not in caller.batch['bound']:
+                cf = caller.folder / 'call-001.json'
+                cf.write_text('{}', encoding='utf-8')
+                caller.batch['bound'][1] = cf
+
+        actor_d, caller_d, _ = make_actor(calls_2, busy=False, initial_bound=(0,), extra_advance=unlock_second)
+        caller_d._bind = lambda: None
+        diag_d = SimpleNamespace(facts={})
+        delivered_d = []
+        with patch.object(interactive, 'STEER_READY_SECONDS', 0.01), \
+                patch.object(interactive, 'STEER_READY_REDRAW_SECONDS', 0.005):
+            actor_d._deliver(
+                [{'id': 'c0', 'name': 'Read', 'response': {'content': giant_2mb}},
+                 {'id': 'c1', 'name': 'Read', 'response': {'content': ok_text}}],
+                time.monotonic() + 5, Event(), lambda: delivered_d.append(True), diagnostic=diag_d,
+            )
+        self.assertEqual(delivered_d, [True])
+        self.assertFalse(actor_d.last_delivery_steered)
+        self.assertEqual(diag_d.facts, {'tool_steer_fallback': 'ready_timeout'})
+        self.assertEqual(json.loads((caller_d.folder / 'reply-000.json').read_bytes())['content'][0]['text'],
+                         giant_2mb)
+        self.assertEqual(json.loads((caller_d.folder / 'reply-001.json').read_bytes())['content'][0]['text'],
+                         ok_text)
+
+        # E. 真实 _deliver 链路核对 on_delivered 回调读取的 last_delivery_reminder_steered：
+        #    1) 长规则入选 steer -> True；2) 极端 2MB 长规则隔离留 MCP 而另笔进 steer -> False；3) 写前降级 -> False。
+        long_rem = '<system-reminder>\n' + ('REM_BODY_' * 3000) + '\n</system-reminder>'
+        observed_e1 = []
+        actor_e1, _, _ = make_actor(calls_2, initial_bound=(0, 1))
+        actor_e1._deliver(
+            [{'id': 'c0', 'name': 'Read', 'response': {'content': ok_text}},
+             {'id': 'c1', 'name': 'Read', 'response': {'content': giant_2mb}, 'tool_reminder': long_rem}],
+            time.monotonic() + 5, Event(),
+            lambda: observed_e1.append((actor_e1.last_delivery_steered, actor_e1.last_delivery_reminder_steered)),
+        )
+        self.assertEqual(observed_e1, [(True, True)])
+
+        observed_e2 = []
+        actor_e2, _, _ = make_actor(calls_2, initial_bound=(0, 1))
+        actor_e2._deliver(
+            [{'id': 'c0', 'name': 'Read', 'response': {'content': ok_text}},
+             {'id': 'c1', 'name': 'Read', 'response': {'content': 'SHORT'}, 'tool_reminder': 'R' * 1_600_000}],
+            time.monotonic() + 5, Event(),
+            lambda: observed_e2.append((actor_e2.last_delivery_steered, actor_e2.last_delivery_reminder_steered)),
+        )
+        self.assertEqual(observed_e2, [(True, False)])
+
+        observed_e3 = []
+        actor_e3, _, _ = make_actor([calls_2[0]], busy=False, initial_bound=(0,))
+        with patch.object(interactive, 'STEER_READY_SECONDS', 0.01), \
+                patch.object(interactive, 'STEER_READY_REDRAW_SECONDS', 0.005):
+            actor_e3._deliver(
+                [{'id': 'c0', 'name': 'Read', 'response': {'content': 'SHORT'}, 'tool_reminder': long_rem}],
+                time.monotonic() + 5, Event(),
+                lambda: observed_e3.append((actor_e3.last_delivery_steered, actor_e3.last_delivery_reminder_steered)),
+            )
+        self.assertEqual(observed_e3, [(False, False)])
 
     def test_queued_count_parsing_and_echo_isolation(self):
         """核对 queued_count 仅统计输入框双横线上方紧邻 Sending to agent... 的排队行，忽略回显伪匹配。@return 无。"""

@@ -452,7 +452,14 @@ impl AgyAttemptTrace {
             tool_steer_fallback: report["tool_steer_fallback"]
                 .as_str()
                 .filter(|reason| {
-                    matches!(*reason, "chunks_rejected" | "ready_timeout" | "paste_timeout")
+                    matches!(
+                        *reason,
+                        "chunks_rejected"
+                            | "budget_exceeded"
+                            | "unnormalizable"
+                            | "ready_timeout"
+                            | "paste_timeout"
+                    )
                 })
                 .map(str::to_owned),
         };
@@ -2357,6 +2364,41 @@ mod tests {
         assert_eq!(steer_diag.tool_output_steered, Some(true));
         assert_eq!(steer_diag.tool_steer_chunks, Some(2));
         assert!(steer_diag.tool_steer_fallback.is_none());
+
+        // 单笔隔离场景允许 tool_output_steered=true 与细分回退原因并存，兼容历史 chunks_rejected。
+        for reason in ["budget_exceeded", "unnormalizable", "chunks_rejected"] {
+            let (mut part_obs, _, _) = fixture_protocol(Some("anthropic_messages")).await;
+            let part_event = json!({
+                "type": "job_finalized",
+                "request_id": part_obs.record.attempt_id,
+                "account_id": 7,
+                "environment_id": "synthetic-agy",
+                "environment_generation": 3,
+                "backend": "agy_tui",
+                "protocol_version": 2,
+                "source_sha256": AGY_CANDIDATE_SHA256,
+                "adapter_revision": "a".repeat(64),
+                "credential_generation": 1,
+                "tui_diagnostic": {
+                    "tool_output_steered": true,
+                    "tool_steer_chunks": 1,
+                    "tool_steer_fallback": reason
+                }
+            });
+            part_obs.source(&part_event);
+            assert!(part_obs.tui_diagnostic(&part_event));
+            let part_diag = part_obs
+                .record
+                .context
+                .as_ref()
+                .unwrap()
+                .agy_tui_diagnostic
+                .as_ref()
+                .unwrap();
+            assert_eq!(part_diag.tool_output_steered, Some(true));
+            assert_eq!(part_diag.tool_steer_chunks, Some(1));
+            assert_eq!(part_diag.tool_steer_fallback.as_deref(), Some(reason));
+        }
 
         for code in [
             "native_tool_steer_timeout",

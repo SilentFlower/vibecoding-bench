@@ -535,7 +535,7 @@ pub struct AgyTuiDiagnostic {
     /// 本轮经 TUI `send-immediately` 插队送出的分片条数。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_steer_chunks: Option<u64>,
-    /// 写前放弃 steer 并回退普通 MCP 通道的受控原因（`chunks_rejected`、`ready_timeout` 或 `paste_timeout`）。
+    /// 写前全部或部分回退普通 MCP 通道的受控原因（`budget_exceeded`、`unnormalizable`、`chunks_rejected`、`ready_timeout` 或 `paste_timeout`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_steer_fallback: Option<String>,
 }

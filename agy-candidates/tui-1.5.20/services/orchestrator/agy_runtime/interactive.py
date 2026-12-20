@@ -1918,6 +1918,7 @@ class Conversation:
     steered_image_counts = ()
     attachment_bar_dirty = False
     last_delivery_steered = False
+    last_delivery_reminder_steered = False
 
     def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, system='', history=None,
                  native_history=None, compact='', relay=None):
@@ -1951,6 +1952,7 @@ class Conversation:
         self.steered_prompts = []
         self.steered_image_counts = []
         self.last_delivery_steered = False
+        self.last_delivery_reminder_steered = False
         self.model = model
         # 阈值只在原厂进程启动时读取，复用前由监督器与账号当前值比较。
         self.compact = compact
@@ -2107,6 +2109,7 @@ class Conversation:
             self.steered_prompts = []
             self.steered_image_counts = []
             self.last_delivery_steered = False
+            self.last_delivery_reminder_steered = False
             # 工具卡片和批准提示有独立的终端重绘。使用原生步骤的精确正文。
             projection = terminal.projection if project and not self.caller else None
             if projection:
@@ -2235,6 +2238,7 @@ class Conversation:
         self.steered_prompts = []
         self.steered_image_counts = []
         self.last_delivery_steered = False
+        self.last_delivery_reminder_steered = False
 
     def _wait(self, until, cancelled, projection, project, project_tool=None, *, allow_empty_suggestion=False,
               diagnostic=None, watch=None):
@@ -2308,6 +2312,7 @@ class Conversation:
                         self.steered_prompts = []
                         self.steered_image_counts = []
                         self.last_delivery_steered = False
+                        self.last_delivery_reminder_steered = False
                     if diagnostic is not None and (answer['text'].strip() or answer.get('calls')):
                         diagnostic.observe('native_output_ms')
                     return {**answer, 'text': answer['text'][len(sent):], 'worker_id': self.worker_id}
@@ -2368,6 +2373,7 @@ class Conversation:
             raise InputError('gemini_pending_results_mismatch')
         self.terminal.has_error_card = False
         self.last_delivery_steered = False
+        self.last_delivery_reminder_steered = False
         watch = _ExecutorWatch(self.home, self.terminal, _log_cursor(self.home, self.terminal.projection), self.relay)
         try:
             self._deliver(results, until, cancelled, on_delivered, diagnostic=diagnostic)
@@ -2516,13 +2522,13 @@ class Conversation:
         plan = plan_steer(results)
         chunks = None
         if plan is not None:
-            chunks = prepare_steer_chunks(plan.steer_text, plan.replaced_texts)
+            chunks = plan.chunks or None
             if chunks is None:
                 if plan.steer_images:
                     # 含抽取图片的工具结果禁止降级回普通 MCP（防原厂大文件卸载与失配引用），交由网关经历史分叉恢复。
                     raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_failed')
                 if diagnostic is not None:
-                    diagnostic.facts['tool_steer_fallback'] = 'chunks_rejected'
+                    diagnostic.facts['tool_steer_fallback'] = plan.fallback_reason or 'chunks_rejected'
         if chunks is not None:
             self.caller.accept(plan.mcp_results)
         else:
@@ -2558,15 +2564,20 @@ class Conversation:
                 chunk_images = (len(plan.steer_images),) + (0,) * (len(chunks) - 1)
                 self.steered_image_counts = [*self.steered_image_counts, *chunk_images]
                 self.last_delivery_steered = True
+                self.last_delivery_reminder_steered = plan.reminder_steered
                 if diagnostic is not None:
                     diagnostic.facts['tool_output_steered'] = True
                     diagnostic.facts['tool_steer_chunks'] = len(chunks)
                     if plan.steer_images:
                         diagnostic.facts['tool_steer_images'] = len(plan.steer_images)
+                    if plan.fallback_reason:
+                        # 部分超预算或不可规范化条目已隔离保留在普通 MCP，记录细分原因供诊断追踪。
+                        diagnostic.facts['tool_steer_fallback'] = plan.fallback_reason
             else:
                 # 写前降级：所有被计划 steer 的调用均未发布 reply-*，安全恢复原始完整结果直走 MCP。
                 self.caller.reset_results(results)
                 self.last_delivery_steered = False
+                self.last_delivery_reminder_steered = False
                 if diagnostic is not None:
                     diagnostic.facts['tool_steer_fallback'] = fallback_reason
         # 阶段三（及非 steer 直通路径）：推进终端、核对未超时后放行全部回包并等待 stdio 刷出全部 sent-*。

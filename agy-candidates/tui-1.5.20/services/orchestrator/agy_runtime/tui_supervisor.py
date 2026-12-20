@@ -2569,9 +2569,14 @@ class TuiSupervisor:
                     nonlocal reminder_step, loop_reminder_checkpoint, lazy_hint_step, cwd_hint_step, cwd_hint_cwd
                     delivered()
                     if reinject_reminder and reminder_delivery_target is not None:
-                        # 仅当经 steer 无损送达或普通 MCP 回包内长规则未被 10KB 截断时才推进持久化 reminder_step；
-                        # 降级被截时仅更新轮内去重位点，避免同循环刷屏并在下轮 192KB <USER_REQUEST> 完整补回。
-                        if (getattr(actor, 'last_delivery_steered', False)
+                        # 仅当长规则本身经 steer 无损送达或普通 MCP 回包内未被 10KB 截断时才推进持久化 reminder_step；
+                        # 部分 steer 场景下若长规则被隔离留在 MCP 且遭截断，仍仅更新轮内去重位点，下轮 192KB 补回。
+                        reminder_steered = (
+                            actor.last_delivery_reminder_steered
+                            if hasattr(actor, 'last_delivery_reminder_steered')
+                            else getattr(actor, 'last_delivery_steered', False)
+                        )
+                        if (reminder_steered
                                 or tui_caller_tools.reminder_fits_mcp_without_truncation(reminder_delivery_target)):
                             reminder_step = max(call_step, latest_checkpoint_step)
                             loop_reminder_checkpoint = None

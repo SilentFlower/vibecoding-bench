@@ -56,6 +56,9 @@ class SteerPlan:
     replaced_texts: tuple[str, ...]
     steered_indices: frozenset[int]
     steer_images: tuple[dict, ...] = ()
+    chunks: tuple[str, ...] = ()
+    fallback_reason: str | None = None
+    reminder_steered: bool = False
 
 
 def format_response_text(response):
@@ -102,67 +105,304 @@ def reminder_fits_mcp_without_truncation(result):
 
 
 def plan_steer(results):
-    """对整批工具回填做超 10KB 与媒体附件检测，拆分出 MCP 占位回包与 TUI steer 正文/图片。
-    @param results 有序工具回填列表。@return 全部在安全预算内且无附件时返回 None，否则返回 SteerPlan。
+    """对整批工具回填做超 10KB 与媒体附件检测，按单笔隔离与分级预算拆分出 MCP 回包与 TUI steer 切片计划。
+    @param results 有序工具回填列表。
+    @return 全部在安全预算内且无附件时返回 None；否则返回含已验证切片与隔离回退原因的 SteerPlan。
     """
     if not results or all(mcp_reply_bytes(item) <= MCP_OUTPUT_BUDGET and not item.get('_steer_images') for item in results):
         return None
-    mcp_results = []
-    reminders = []
-    outputs = []
-    followups = []
-    replaced_texts = []
-    steer_images = []
-    steered_indices = set()
+    # interactive 在模块顶层导入本模块，此处按调用期延迟导入以避免循环依赖。
+    from . import interactive
+    native_text = interactive.native_text
+    prepare_chunks = interactive.prepare_steer_chunks
+    # prepare_steer_chunks 单片正文预算固定为 STEER_CHUNK_BUDGET - 256，总片数上限为 STEER_MAX_CHUNKS。
+    max_total_bytes = interactive.STEER_MAX_CHUNKS * (interactive.STEER_CHUNK_BUDGET - 256)
+    # 极端多字节与换行边界回退下，低于总预算 1/4 的单笔不可能独立撑爆 8 片；高于该阈值才单独预检。
+    single_chunk_check_threshold = max_total_bytes // 4
+
+    all_steer_images = []
+    image_entries = {}
+    t1_candidates = []
+    t2_candidates = []
+    t2_raw = {}
+    t2_sections = {}
+    rejected_reasons = set()
+
     for index, item in enumerate(results):
         item_images = item.get('_steer_images') or ()
         item_notes = item.get('_steer_notes') or ()
         if mcp_reply_bytes(item) <= MCP_OUTPUT_BUDGET and not item_images:
-            mcp_results.append(item)
             continue
-        steered_indices.add(index)
-        text, is_error = format_response_text(item['response'])
-        oversized_response = len(text.encode('utf-8')) > MCP_OUTPUT_BUDGET
-        if oversized_response:
-            placeholder = {'content': OUTPUT_FOLLOWS}
-            if is_error:
-                placeholder['is_error'] = True
-            mcp_results.append({
-                'id': item['id'],
-                'name': item['name'],
-                'response': placeholder,
-                '_steered_placeholder': True,
-            })
-            replaced_texts.append(text)
-            outputs.append(f"[From the result of {item['name']} (tool call {item['id']}):]\n{text}")
-        else:
-            # 工具本身输出在预算内，仅因附带长规则、插话或媒体附件触发 steer 时，保留干净工具响应直走 MCP。
-            mcp_results.append({k: v for k, v in item.items()
-                                if k not in ('system_reminder', 'tool_reminder', 'user_followup',
-                                             '_steer_images', '_steer_notes')})
         if item_images:
-            start = len(steer_images) + 1
-            steer_images.extend(item_images)
-            end = len(steer_images)
+            start = len(all_steer_images) + 1
+            all_steer_images.extend(item_images)
+            end = len(all_steer_images)
             span = str(start) if start == end else f'{start}-{end}'
             attachment_lines = [
                 f"[工具调用 {item['name']} (tool call {item['id']}) 返回的文档/图片已作为本条消息的第 {span} 张图片附件按顺序附上，请结合附件编号查看。]"
             ]
             attachment_lines.extend(item_notes)
-            outputs.append('\n'.join(attachment_lines))
-        if item.get('system_reminder'):
-            reminders.append(item['system_reminder'])
-        if item.get('tool_reminder'):
-            reminders.append(item['tool_reminder'])
-        if item.get('user_followup'):
-            followups.append('[工具结果之后的用户消息]\n' + item['user_followup'])
-    sections = [*reminders, *outputs, *followups]
+            image_entries[index] = '\n'.join(attachment_lines)
+        for priority, field in ((0, 'system_reminder'), (1, 'tool_reminder'), (2, 'user_followup')):
+            raw = item.get(field)
+            if not raw:
+                continue
+            if raw.strip() and not native_text(raw):
+                # 元数据非空白但经 PTY 粘贴过滤后全空，保留在原 MCP 回包避免静默丢失。
+                rejected_reasons.add('unnormalizable')
+                continue
+            section = ('[工具结果之后的用户消息]\n' + raw) if field == 'user_followup' else raw
+            norm = native_text(section)
+            if not norm:
+                continue
+            norm_bytes = len(norm.encode('utf-8'))
+            if norm_bytes > max_total_bytes or (norm_bytes > single_chunk_check_threshold and prepare_chunks(section) is None):
+                rejected_reasons.add('budget_exceeded')
+                continue
+            t1_candidates.append((priority, index, field, section, norm_bytes))
+        text, is_error = format_response_text(item['response'])
+        if len(text.encode('utf-8')) > MCP_OUTPUT_BUDGET:
+            if text.strip() and not native_text(text):
+                # 仅隔离该笔纯控制序列响应回普通 MCP，绝不连坐同批其他正常大回包或附件。
+                rejected_reasons.add('unnormalizable')
+                continue
+            section = f"[From the result of {item['name']} (tool call {item['id']}):]\n{text}"
+            norm = native_text(section)
+            if not norm:
+                rejected_reasons.add('unnormalizable')
+                continue
+            norm_bytes = len(norm.encode('utf-8'))
+            if norm_bytes > max_total_bytes or (norm_bytes > single_chunk_check_threshold and prepare_chunks(section) is None):
+                rejected_reasons.add('budget_exceeded')
+                continue
+            t2_raw[index] = (text, is_error)
+            t2_sections[index] = section
+            t2_candidates.append((norm_bytes, index, section))
+
+    def build_steer_text(selected_t1, selected_t2):
+        # 无论装填筛选顺序如何，最终正文仍严格按原始调用顺序与 reminders → outputs → followups 布局拼接。
+        reminders = []
+        outputs = []
+        followups = []
+        for idx, item in enumerate(results):
+            if (idx, 'system_reminder') in selected_t1:
+                reminders.append(item['system_reminder'])
+            if (idx, 'tool_reminder') in selected_t1:
+                reminders.append(item['tool_reminder'])
+            if idx in selected_t2:
+                outputs.append(t2_sections[idx])
+            if idx in image_entries:
+                outputs.append(image_entries[idx])
+            if (idx, 'user_followup') in selected_t1:
+                followups.append('[工具结果之后的用户消息]\n' + item['user_followup'])
+        return '\n\n'.join([*reminders, *outputs, *followups])
+
+    def pick_fallback_reason():
+        if 'budget_exceeded' in rejected_reasons:
+            return 'budget_exceeded'
+        if 'unnormalizable' in rejected_reasons:
+            return 'unnormalizable'
+        return None
+
+    if not image_entries and not t1_candidates and not t2_candidates:
+        return SteerPlan(
+            mcp_results=list(results),
+            steer_text='',
+            replaced_texts=(),
+            steered_indices=frozenset(),
+            steer_images=(),
+            chunks=(),
+            fallback_reason=pick_fallback_reason() or 'chunks_rejected',
+            reminder_steered=False,
+        )
+
+    t0_bytes = sum(len(native_text(text).encode('utf-8')) for text in image_entries.values())
+    all_t1_keys = {(idx, field) for _, idx, field, _, _ in t1_candidates}
+    all_t2_keys = {idx for _, idx, _ in t2_candidates}
+    all_count = len(image_entries) + len(t1_candidates) + len(t2_candidates)
+    all_lower_bytes = (
+        t0_bytes
+        + sum(entry[4] for entry in t1_candidates)
+        + sum(entry[0] for entry in t2_candidates)
+        + max(0, all_count - 1) * 2
+    )
+
+    selected_t1 = set()
+    selected_t2 = set()
+    final_text = ''
+    final_chunks = ()
+    fast_accepted = False
+    if all_lower_bytes <= max_total_bytes:
+        # 快路径：常规批次全部候选一次性经真实切片器校验通过，零额外开销。
+        full_text = build_steer_text(all_t1_keys, all_t2_keys)
+        full_chunks = prepare_chunks(full_text)
+        if full_chunks is not None:
+            selected_t1 = all_t1_keys
+            selected_t2 = all_t2_keys
+            final_text = full_text
+            final_chunks = full_chunks
+            fast_accepted = True
+
+    if not fast_accepted:
+        # 分级装填路径：先保 Tier 0（媒体附件），再装 Tier 1（提醒/插话），最后按小体积优先装 Tier 2（大正文）。
+        if image_entries:
+            t0_text = build_steer_text(selected_t1, selected_t2)
+            t0_chunks = prepare_chunks(t0_text)
+            if t0_chunks is None:
+                # 含已抽离图片附件却连附件说明本身也无法切片时，保留 steer_images 交 _deliver 走 fail-closed。
+                rejected_reasons.add('budget_exceeded')
+                return SteerPlan(
+                    mcp_results=list(results),
+                    steer_text=t0_text,
+                    replaced_texts=(),
+                    steered_indices=frozenset(image_entries),
+                    steer_images=tuple(all_steer_images),
+                    chunks=(),
+                    fallback_reason=pick_fallback_reason() or 'budget_exceeded',
+                    reminder_steered=False,
+                )
+            final_text = t0_text
+            final_chunks = t0_chunks
+        used_bytes = t0_bytes
+        used_count = len(image_entries)
+
+        for _, idx, field, _, norm_bytes in sorted(t1_candidates, key=lambda entry: (entry[0], entry[4], entry[1])):
+            sep = 2 if used_count > 0 else 0
+            if used_bytes + sep + norm_bytes > max_total_bytes:
+                rejected_reasons.add('budget_exceeded')
+                continue
+            trial_t1 = selected_t1 | {(idx, field)}
+            trial_text = build_steer_text(trial_t1, selected_t2)
+            trial_chunks = prepare_chunks(trial_text)
+            if trial_chunks is not None:
+                selected_t1 = trial_t1
+                final_text = trial_text
+                final_chunks = trial_chunks
+                used_bytes += sep + norm_bytes
+                used_count += 1
+            else:
+                rejected_reasons.add('budget_exceeded')
+
+        ordered_t2 = sorted(t2_candidates, key=lambda entry: (entry[0], entry[1]))
+        cap = 0
+        acc_bytes = used_bytes
+        acc_count = used_count
+        for norm_bytes, _, _ in ordered_t2:
+            sep = 2 if acc_count > 0 else 0
+            if acc_bytes + sep + norm_bytes > max_total_bytes:
+                break
+            acc_bytes += sep + norm_bytes
+            acc_count += 1
+            cap += 1
+        if cap < len(ordered_t2):
+            rejected_reasons.add('budget_exceeded')
+        if cap > 0:
+            cap_keys = {entry[1] for entry in ordered_t2[:cap]}
+            cap_text = build_steer_text(selected_t1, cap_keys)
+            cap_chunks = prepare_chunks(cap_text)
+            if cap_chunks is not None:
+                selected_t2 = cap_keys
+                final_text = cap_text
+                final_chunks = cap_chunks
+            else:
+                rejected_reasons.add('budget_exceeded')
+                # 换行边界回退导致理论最大前缀略超 8 片，先二分定位最大可行连续前缀。
+                lo, hi = 0, cap - 1
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    mid_keys = {entry[1] for entry in ordered_t2[:mid]}
+                    mid_text = build_steer_text(selected_t1, mid_keys)
+                    mid_chunks = prepare_chunks(mid_text)
+                    if mid_chunks is not None:
+                        lo = mid
+                        selected_t2 = mid_keys
+                        final_text = mid_text
+                        final_chunks = mid_chunks
+                    else:
+                        hi = mid - 1
+                # 统计连续前缀已用字节下界，跳过刚确认装不下的第 lo 项，继续对剩余预算内换行更密的候选补位。
+                for norm_bytes, _, _ in ordered_t2[:lo]:
+                    sep = 2 if used_count > 0 else 0
+                    used_bytes += sep + norm_bytes
+                    used_count += 1
+                for norm_bytes, idx, _ in ordered_t2[lo + 1:]:
+                    sep = 2 if used_count > 0 else 0
+                    if used_bytes + sep + norm_bytes > max_total_bytes:
+                        break
+                    trial_t2 = selected_t2 | {idx}
+                    trial_text = build_steer_text(selected_t1, trial_t2)
+                    trial_chunks = prepare_chunks(trial_text)
+                    if trial_chunks is not None:
+                        selected_t2 = trial_t2
+                        final_text = trial_text
+                        final_chunks = trial_chunks
+                        used_bytes += sep + norm_bytes
+                        used_count += 1
+
+    if not final_chunks:
+        return SteerPlan(
+            mcp_results=list(results),
+            steer_text='',
+            replaced_texts=(),
+            steered_indices=frozenset(),
+            steer_images=tuple(all_steer_images),
+            chunks=(),
+            fallback_reason=pick_fallback_reason() or 'chunks_rejected',
+            reminder_steered=False,
+        )
+
+    mcp_results = []
+    replaced_texts = []
+    steered_indices = set()
+    for idx, item in enumerate(results):
+        t2_selected = idx in selected_t2
+        has_img = idx in image_entries
+        stripped_fields = {
+            field for field in ('system_reminder', 'tool_reminder', 'user_followup')
+            if (idx, field) in selected_t1
+        }
+        if has_img:
+            stripped_fields.update(('_steer_images', '_steer_notes'))
+        if not t2_selected and not stripped_fields:
+            mcp_results.append(item)
+            continue
+        # 只要该笔相对原始结果被占位替换或剥离了元数据/图片字段，就纳入 steered_indices 以精确守护不可逆边界。
+        steered_indices.add(idx)
+        if t2_selected:
+            text, is_error = t2_raw[idx]
+            placeholder = {'content': OUTPUT_FOLLOWS}
+            if is_error:
+                placeholder['is_error'] = True
+            # 若该笔同时携带了未能入 steer 的元数据字段，原样保留在 MCP 回包内防止静默丢失。
+            kept = {
+                k: v for k, v in item.items()
+                if k not in ('id', 'name', 'response', '_steered_placeholder', *stripped_fields)
+            }
+            mcp_results.append({
+                'id': item['id'],
+                'name': item['name'],
+                'response': placeholder,
+                '_steered_placeholder': True,
+                **kept,
+            })
+            replaced_texts.append(text)
+        else:
+            # 工具本身响应保留直走 MCP（可能是短输出或被隔离的超限输出），仅剥离已抽入 steer 的字段。
+            mcp_results.append({k: v for k, v in item.items() if k not in stripped_fields})
+
+    tool_reminder_indices = {idx for idx, item in enumerate(results) if item.get('tool_reminder')}
+    reminder_steered = bool(tool_reminder_indices) and all(
+        (idx, 'tool_reminder') in selected_t1 for idx in tool_reminder_indices
+    )
     return SteerPlan(
         mcp_results=mcp_results,
-        steer_text='\n\n'.join(sections),
+        steer_text=final_text,
         replaced_texts=tuple(replaced_texts),
         steered_indices=frozenset(steered_indices),
-        steer_images=tuple(steer_images),
+        steer_images=tuple(all_steer_images),
+        chunks=final_chunks,
+        fallback_reason=pick_fallback_reason(),
+        reminder_steered=reminder_steered,
     )
 
 

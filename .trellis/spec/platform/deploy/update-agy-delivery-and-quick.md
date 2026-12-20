@@ -20,7 +20,7 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 ```
 
 - `prepare-candidate --version all` 流式下载并双层校验官方 `1.5.20`（281662176 字节，SHA-256 `f4fd2a6b...`）与 `1.6.1`（369959912 字节，SHA-256 `93a2c733...`）归档与唯一成员 `antigravity`，原子发布为 `agy-1.5.20` 与 `agy-1.6.1` 并经 `GITHUB_ENV` 写入 `V3_AGY_NATIVE_CANDIDATE_ASSET` 与 `V3_AGY_NATIVE_161_ASSET`。
-- `verify_agy_runtime.native_probe(image, *, crash=False, image_package=False, preset='1.5.20-v2')` 正式验收以 `image_package=True` 分别验证镜像内双 V2 登记包（512269 字节，SHA-256 `699e40c0...`）的 `1.5.20-v2` 与 `1.6.1-v2`（正常与 `SIGKILL`），只挂合成状态。
+- `verify_agy_runtime.native_probe(image, *, crash=False, image_package=False, preset='1.5.20-v2')` 正式验收以 `image_package=True` 分别验证镜像内双 V2 登记包（518483 字节，SHA-256 `1a75c820...`）的 `1.5.20-v2` 与 `1.6.1-v2`（正常与 `SIGKILL`），只挂合成状态。
 - 探针失败在 stderr 输出脱敏 `event=agy-probe-failure`（含 `phase`、`credential_generation`、`capture_failed` 及白名单 `state/event_counts/error_codes/runtime`）；清理异常另输出 `event=agy-probe-cleanup-failure,steps=[connection|container|state|client]`。
 
 ### 3. Contracts
@@ -45,7 +45,7 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 
 ### 5. Scenarios and Examples
 
-- 正常：CI 准备并双层校验官方 `1.5.20` 执行体 → `manage.py build` 单次暂存并打包单 V2 登记包 → `verify_agy_images.py` 验收镜像内依赖与 V2 断网探针 → 手动构建保存清单，正式发布继续原兼容、签名流程。
+- 正常：CI 准备并双层校验官方 `1.5.20` 与 `1.6.1` 双执行体 → `manage.py build` 单次暂存并打包双 V2 登记包 → `verify_agy_images.py` 验收镜像内依赖与 `1.5.20-v2`/`1.6.1-v2` 双预设断网探针 → 手动构建保存清单，正式发布继续原兼容、签名流程。
 - 边界：在线 GHCR 正常拉取直接升级；已有 `v2` 宿主如需离线包或保留 GHCR 失败自动降级 bundle 能力，须先按同协议源码刷新流程同步宿主更新器源码副本；整批回退历史 `1.5.9` 发行仍可被新版校验器加载。
 - 错误用法：删除 `agy-runtime-build` 时一并移除 `/opt/v3/python/agy_runtime/resources/system-prompt-homoglyph-v1.json` 或放任 `Pillow` 静默退回源码编译。正确处理：原位只读保留规则文件、强制 `--only-binary=:all:` 安装并在 `verify_agy_images.py` 实跑 GIF→PNG 解码与摘要核验。
 - 故障定位：正式CI准备失败时先保留受控阶段与资源摘要，再删除临时根。错误用法是把完整HOME或原生日志直接打印；正确处理是先做白名单投影，再依据正式CI证据定位根因。
