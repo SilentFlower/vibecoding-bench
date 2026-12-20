@@ -123,6 +123,7 @@ pub struct GenerateAuthUrlRequest {
     pub proxy_revision: Option<String>,
     #[serde(default)]
     pub replace_proxy: bool,
+    pub kernel_preset: Option<String>,
 }
 
 /// 生成授权 URL 的响应。
@@ -145,6 +146,9 @@ pub struct ExchangeCodeResponse {
     /// 同次AGY原生身份核验的有来源能力，CC响应沿原字段集合。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Value>,
+    /// AGY 1.6.1 Unified OAuth 凭据标记，CC响应省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_unified: Option<bool>,
     pub access_token: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub refresh_token: String,
@@ -240,8 +244,22 @@ impl OAuthFlowService {
         reservation: Option<(&str, i64)>,
     ) -> Result<GenerateAuthUrlResponse, AppError> {
         match req.platform.as_deref().unwrap_or("claude_code") {
-            "claude_code" => Ok(self.generate_auth_url(req)),
+            "claude_code" => {
+                if req.kernel_preset.is_some() {
+                    return Err(AppError::BadRequest(
+                        "初始请求内核预设仅支持新建 AGY 账号的 1.5.20-v2 或 1.6.1-v2".into(),
+                    ));
+                }
+                Ok(self.generate_auth_url(req))
+            }
             "antigravity" => {
+                if let Some(preset) = req.kernel_preset.as_deref()
+                    && (req.account_id.is_some() || !matches!(preset, "1.5.20-v2" | "1.6.1-v2"))
+                {
+                    return Err(AppError::BadRequest(
+                        "初始请求内核预设仅支持新建 AGY 账号的 1.5.20-v2 或 1.6.1-v2".into(),
+                    ));
+                }
                 let mut input = json!({"proxy_url":req.proxy_url.as_deref().unwrap_or(""),
                     "account_id":req.account_id,"generation":reservation.map(|(_, generation)| generation)});
                 if let Some((operation, _)) = reservation {
@@ -250,6 +268,9 @@ impl OAuthFlowService {
                 if req.replace_proxy {
                     // 新选线需要原生端保存可供重启对账的线路回执。
                     input["replace_proxy"] = json!(true);
+                }
+                if req.account_id.is_none() && req.kernel_preset.as_deref() == Some("1.6.1-v2") {
+                    input["source_version"] = json!("1.6.1");
                 }
                 let result = agy_request("start", &input).await?;
                 let auth_url = result["auth_url"]
@@ -437,8 +458,10 @@ impl OAuthFlowService {
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| AppError::ServiceUnavailable("AGY 原生账号身份缺失".into()))?
                 .to_owned();
+            let oauth_unified = result["document"].get("unified").and_then(Value::as_bool);
             return Ok(ExchangeCodeResponse {
                 capabilities: result.get("capabilities").cloned(),
+                oauth_unified,
                 access_token,
                 refresh_token,
                 expires_in: expires_at - chrono::Utc::now().timestamp(),
@@ -520,6 +543,7 @@ impl OAuthFlowService {
 
         Ok(ExchangeCodeResponse {
             capabilities: None,
+            oauth_unified: None,
             access_token: token_resp.access_token,
             refresh_token: token_resp.refresh_token,
             expires_in,
@@ -574,6 +598,7 @@ mod directory_tests {
             proxy_id: None,
             proxy_revision: None,
             replace_proxy: false,
+            kernel_preset: None,
         };
         let response = service.generate_auth_url(&request);
         let references = service.proxy_references();

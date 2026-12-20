@@ -187,13 +187,45 @@ def register(runtime, gateway_id: int) -> dict:
         return lookup(runtime, gateway_id)
 
 
+def _apply_initial_preset(runtime, row: dict, config: dict) -> None:
+    """在账号首次启动前按网关声明的初始内核预设准备并原子落盘 agy-kernel-startup.json。
+    调用方必须持有 runtime.environment_lock(row['environment_id'])。
+    @param runtime 账号运行时。
+    @param row 当前账号环境记录。
+    @param config 网关账号运行配置。
+    @return 无。
+    """
+    if (config.get('initial_kernel_preset') != '1.6.1-v2'
+            or row.get('generation') != 0
+            or row.get('sender_container_id')):
+        return
+    if selection(runtime, row) is not None:
+        return
+    from agy_kernel import module_root, prepare_preset
+    from agy_kernel_release import PRESET_KERNELS
+
+    prepare_preset(runtime, row, '1.6.1-v2')
+    atomic_json(runtime._root(row) / 'runtime/agy-kernel-startup.json', {
+        'account_id': row['gateway_account_id'],
+        'generation': row['generation'],
+        'release': configured_release(runtime),
+        'module_root': module_root(PRESET_KERNELS['1.6.1-v2']),
+    })
+
+
 def register_ready(runtime, gateway_id: int) -> dict:
     """默认登记已保存且凭据就绪的 AGY 账号。@param runtime 现有编排器。@param gateway_id 网关账号。@return 唯一环境。"""
     config = runtime.gateway._request('GET', f'/admin/runtime/accounts/{gateway_id}/config')
     if (config.get('account_id') != gateway_id or config.get('platform') != 'antigravity' or config.get('auth_type') != 'oauth'
             or config.get('credential_state', {}).get('phase') != 'ready'):
         raise ValueError('AGY 账号凭据尚未就绪')
-    return register(runtime, gateway_id)
+    row = register(runtime, gateway_id)
+    with runtime.environment_lock(row['environment_id']):
+        current = lookup(runtime, gateway_id)
+        if current is not None and current['environment_id'] == row['environment_id']:
+            _apply_initial_preset(runtime, current, config)
+            return current
+    return row
 
 
 def background_wake(row: dict, config: dict) -> bool:
@@ -287,6 +319,8 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
             raise ValueError('AGY环境角色登记需要对账')
         if row['state']=='reconcile':
             raise ValueError('AGY环境需要先对账')
+        if selected_kernel is None:
+            _apply_initial_preset(runtime, row, configuration)
         saved_kernel = selection(runtime, row)
         current_kernel, metadata = request_kernel(runtime, row, image, selected_kernel or saved_kernel,
                                                    verify=selected_kernel is not None)

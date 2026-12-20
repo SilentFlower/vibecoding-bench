@@ -75,6 +75,7 @@ def _preserved_inactive_cc(before: dict, current: dict) -> bool:
 
 
 AGY_NODE_SYNC_LABEL = 'vibebench.agy-node-sync'
+AGY_UNIFIED_OAUTH_LABEL = 'vibebench.agy-unified-oauth'
 
 
 class ControlHealthTimeout(TimeoutError):
@@ -1406,14 +1407,67 @@ class HostDeployment:
         except sqlite3.Error:
             return set()
 
-    def _agy_161_blocked_accounts(self, environments: list[dict] | None = None) -> list[str]:
-        """只读扫描所有本地与远程 AGY 环境（含运行中、已停机、首启配置与待切/错误记录）中仍指向 1.6.1 的账号。
+    def _agy_gateway_usage_flags(self) -> tuple[set[int], set[int], set[int]]:
+        """只读读取网关库中持有 Unified OAuth 凭据、声明 1.6.1-v2 初始预设或存在未收口凭据操作的 AGY 账号集合。
+        @return (oauth_unified 账号 ID 集合, initial_kernel_preset='1.6.1-v2' 账号 ID 集合, 未收口凭据操作账号 ID 集合)。
+        """
+        database = self.data / 'gateway/gateway.sqlite'
+        if not database.exists() and not database.is_symlink():
+            return set(), set(), set()
+        if database.is_symlink() or not database.is_file():
+            raise ValueError('网关 AGY 账号凭据状态读取失败，无法确认回滚兼容性')
+        unified_ids: set[int] = set()
+        initial_161_ids: set[int] = set()
+        pending_cred_ids: set[int] = set()
+        try:
+            with closing(sqlite3.connect('file:' + quote(str(database), safe='/') + '?mode=ro', uri=True)) as connection:
+                if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").fetchone() is None:
+                    return set(), set(), set()
+                # 历史 v1-v4 网关库尚未经第 5 步迁移追加 platform 列，不会存在 AGY 账号，须放行迁移前升级检查。
+                columns = {row[1] for row in connection.execute('PRAGMA table_info(accounts)')}
+                if 'platform' not in columns or 'usage_data' not in columns:
+                    return set(), set(), set()
+                for account_id, raw_usage in connection.execute(
+                        "SELECT id, usage_data FROM accounts WHERE platform='antigravity'"):
+                    if not isinstance(account_id, int):
+                        raise ValueError('网关 AGY 账号凭据状态读取失败，无法确认回滚兼容性')
+                    if raw_usage is None or (isinstance(raw_usage, str) and not raw_usage.strip()):
+                        continue
+                    if not isinstance(raw_usage, str):
+                        raise ValueError('网关 AGY 账号凭据状态读取失败，无法确认回滚兼容性')
+                    try:
+                        usage = json.loads(raw_usage)
+                    except ValueError:
+                        raise ValueError('网关 AGY 账号凭据状态读取失败，无法确认回滚兼容性') from None
+                    if not isinstance(usage, dict):
+                        raise ValueError('网关 AGY 账号凭据状态读取失败，无法确认回滚兼容性')
+                    if usage.get('oauth_unified') is True:
+                        unified_ids.add(account_id)
+                    if usage.get('initial_kernel_preset') == '1.6.1-v2':
+                        initial_161_ids.add(account_id)
+                if connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_credential_states'").fetchone():
+                    for (account_id,) in connection.execute(
+                            "SELECT s.account_id FROM account_credential_states s "
+                            "JOIN accounts a ON a.id=s.account_id "
+                            "WHERE a.platform='antigravity' AND s.phase IN ('reauth','reconcile','refresh_pending')"):
+                        if isinstance(account_id, int):
+                            pending_cred_ids.add(account_id)
+        except sqlite3.Error:
+            raise ValueError('网关 AGY 账号凭据状态读取失败，无法确认回滚兼容性') from None
+        return unified_ids, initial_161_ids, pending_cred_ids
+
+    def _agy_161_blocked_accounts(self, environments: list[dict] | None = None, *,
+                                  initial_161_ids: set[int] | None = None) -> list[str]:
+        """只读扫描所有本地与远程 AGY 环境（含运行中、已停机、首启配置、待切/错误记录及未落盘的 1.6.1 初始预设）中仍指向 1.6.1 的账号。
         @param environments 排空或采集快照中的环境列表（含远程 SSH 节点的 agy_effective_kernel）。
+        @param initial_161_ids 可选预读的网关 initial_kernel_preset='1.6.1-v2' 账号 ID 集合，避免重复打开网关库。
         @return 命中账号或环境描述列表（已去重排序）。
         """
         bench = self.data / 'bench'
         kernel_161 = PRESET_KERNELS['1.6.1-v2']
         blocked: set[str] = set()
+        observed_kernel_accounts: set[int] = set()
         remote_agy_ids = self._remote_agy_account_ids()
 
         def is_161_kernel_id(env_dir: Path, module_root: object) -> bool:
@@ -1483,6 +1537,10 @@ class HostDeployment:
                         account_id = (cfg.get('binding') or {}).get('account_id')
                         if isinstance(account_id, int) and account_id in remote_agy_ids:
                             continue
+                        if isinstance(account_id, int):
+                            observed_kernel_accounts.add(account_id)
+                        elif isinstance(mapped_account, int):
+                            observed_kernel_accounts.add(mapped_account)
                         agy = cfg['agy']
                         if (agy.get('source_sha256') == CANDIDATE_161_SHA256
                                 or agy.get('binary_path') == CANDIDATE_161_BINARY
@@ -1503,6 +1561,10 @@ class HostDeployment:
                     current_gen = env_generations.get(env_dir.name)
                     if current_gen is not None and saved.get('generation') != current_gen:
                         continue
+                    if isinstance(account_id, int):
+                        observed_kernel_accounts.add(account_id)
+                    elif isinstance(mapped_account, int):
+                        observed_kernel_accounts.add(mapped_account)
                     if is_161_kernel_id(env_dir, saved.get('module_root')):
                         blocked.add(f'#{account_id}' if isinstance(account_id, int) else env_dir.name)
 
@@ -1513,25 +1575,38 @@ class HostDeployment:
             effective = item.get('agy_effective_kernel')
             if not isinstance(effective, dict):
                 continue
+            account_id = item.get('gateway_account_id')
+            if isinstance(account_id, int):
+                observed_kernel_accounts.add(account_id)
             if (effective.get('source_version') == CANDIDATE_161_VERSION
                     or effective.get('preset') == '1.6.1-v2'
                     or effective.get('kernel') == kernel_161):
-                account_id = item.get('gateway_account_id')
                 blocked.add(f'#{account_id}' if isinstance(account_id, int) else str(item.get('environment_id') or 'remote'))
+
+        # 4. 尚未写入有效 sender.json / agy-kernel-startup.json 且无远端观测的新建 1.6.1-v2 账号，
+        #    在首次唤醒前仍会按 initial_kernel_preset='1.6.1-v2' 启动，须在回滚不含 1.6.1 执行体的镜像前拦截。
+        if initial_161_ids is None:
+            _, initial_161_ids, _ = self._agy_gateway_usage_flags()
+        for account_id in initial_161_ids:
+            if account_id not in observed_kernel_accounts:
+                blocked.add(f'#{account_id}')
         return sorted(blocked)
 
     def _require_agy_161_target_support(self, selected: dict, *, inspect_local: bool = False,
                                         environments: list[dict] | None = None,
-                                        original: dict | None = None) -> None:
-        """回退或切换到不含 AGY 1.6.1 执行体的旧版账号镜像前，拦截所有仍绑定或待切 1.6.1 的账号（含已停机及远程节点账号）。
+                                        original: dict | None = None,
+                                        control_image: dict | None = None) -> list[dict] | None:
+        """回退或切换至旧版账号/控制镜像前，拦截所有仍绑定 1.6.1 内核、持有 Unified OAuth 凭据或存在未收口重授操作的账号。
 
         :param selected: 目标安装组合。
-        :param inspect_local: 切换阶段是否直接读取已拉取的本机账号镜像。
+        :param inspect_local: 切换阶段是否直接读取已拉取的本机镜像。
         :param environments: 可选维护快照环境列表（含远程节点生效内核）。
         :param original: 原版本信息；当快速回滚跳过远程环境且目标不含 1.6.1 时用于补拉全量快照核验远端账号。
-        :return: None。
+        :param control_image: 可选已核验的控制镜像对象，复用避免重复 inspect。
+        :return: 若触发了远端全量快照补拉则返回该环境列表供最终切换复用，否则返回 None。
         """
-        blocked = self._agy_161_blocked_accounts(environments=environments)
+        unified_ids, initial_161_ids, pending_cred_ids = self._agy_gateway_usage_flags()
+        blocked = self._agy_161_blocked_accounts(environments=environments, initial_161_ids=initial_161_ids)
         remote_ids = self._remote_agy_account_ids()
         seen_remote = {
             item.get('gateway_account_id') for item in (environments or ())
@@ -1539,26 +1614,60 @@ class HostDeployment:
             and isinstance(item.get('agy_effective_kernel'), dict)
         }
         missing_remote = bool(remote_ids - seen_remote) and original is not None
-        if not blocked and not missing_remote:
-            return
+        if not blocked and not unified_ids and not pending_cred_ids and not missing_remote:
+            return None
+        need_control = bool(unified_ids or pending_cred_ids)
         if inspect_local:
-            account_entry = (selected.get('selection') or {}).get('account')
-            target = (json.loads(docker('image', 'inspect', account_entry['reference']))[0]
-                      if isinstance(account_entry, dict) and account_entry.get('reference') else None)
+            selection_map = selected.get('selection') or {}
+            account_entry = selection_map.get('account')
+            account_target = (json.loads(docker('image', 'inspect', account_entry['reference']))[0]
+                              if isinstance(account_entry, dict) and account_entry.get('reference') else None)
+            if control_image is not None:
+                control_target = control_image
+            else:
+                control_entry = selection_map.get('control')
+                control_target = (json.loads(docker('image', 'inspect', control_entry['reference']))[0]
+                                  if need_control and isinstance(control_entry, dict) and control_entry.get('reference') else None)
         else:
-            target = (self.verify_images(selected['selection']) or {}).get('account')
-        labels = ((target.get('Config') or {}).get('Labels') or {}) if isinstance(target, dict) else {}
-        if TUI_BACKEND in (labels.get(CANDIDATE_161_LABEL) or '').split(','):
-            return
+            verified = self.verify_images(selected['selection']) or {}
+            account_target = verified.get('account')
+            control_target = control_image if control_image is not None else verified.get('control')
+        account_labels = ((account_target.get('Config') or {}).get('Labels') or {}) if isinstance(account_target, dict) else {}
+        control_labels = ((control_target.get('Config') or {}).get('Labels') or {}) if isinstance(control_target, dict) else {}
+        account_has_161 = TUI_BACKEND in (account_labels.get(CANDIDATE_161_LABEL) or '').split(',')
+        control_has_unified = control_labels.get(AGY_UNIFIED_OAUTH_LABEL) == '1'
+        if unified_ids and (not account_has_161 or not control_has_unified):
+            listed = '、'.join(f'#{acc_id}' for acc_id in sorted(unified_ids)[:10]) + (
+                f' 等 {len(unified_ids)} 个' if len(unified_ids) > 10 else ''
+            )
+            missing_parts = []
+            if not account_has_161:
+                missing_parts.append('目标账号镜像不含 AGY 1.6.1 执行体')
+            if not control_has_unified:
+                missing_parts.append('目标控制镜像不支持 AGY 1.6.1 Unified OAuth 凭据管理')
+            raise ValueError(
+                f'AGY 账号 {listed} 当前持有 1.6.1 Unified OAuth 凭据，{"且".join(missing_parts)}，'
+                '请先切回 1.5.20 V2 并在 1.5.20 下重新授权清标后再执行整批回滚')
+        if pending_cred_ids and not control_has_unified:
+            listed = '、'.join(f'#{acc_id}' for acc_id in sorted(pending_cred_ids)[:10]) + (
+                f' 等 {len(pending_cred_ids)} 个' if len(pending_cred_ids) > 10 else ''
+            )
+            raise ValueError(
+                f'AGY 账号 {listed} 存在未收口的重授或凭据操作，目标控制镜像不支持 AGY 1.6.1 Unified OAuth 对账，'
+                '请先完成对账或取消后再执行整批回滚')
+        if account_has_161:
+            return None
         # 目标镜像不含 1.6.1 且当前快照未覆盖全部远程 AGY 节点（如 fast/central_only 回滚），补拉含远端的完整快照核验。
+        verified_envs: list[dict] | None = None
         if missing_remote and original is not None:
-            full_envs = (self.capture(original, False) or {}).get('environments') or []
-            blocked = self._agy_161_blocked_accounts(environments=full_envs)
+            verified_envs = (self.capture(original, False) or {}).get('environments') or []
+            blocked = self._agy_161_blocked_accounts(environments=verified_envs, initial_161_ids=initial_161_ids)
         if blocked:
             listed = '、'.join(blocked[:10]) + (f' 等 {len(blocked)} 个' if len(blocked) > 10 else '')
             raise ValueError(
                 f'AGY 账号 {listed} 当前已选或存在 1.6.1 V2 切换记录，目标账号镜像不含 AGY 1.6.1 执行体，'
                 '请先在账号管理页将其切回 1.5.20 V2 并收口待切记录后再执行整批回滚')
+        return verified_envs
 
     def prepare_switch(self, operation: dict, selected: dict) -> None:
         """在准备阶段写好候选配置，安装在原版接单时复用。
@@ -1569,11 +1678,13 @@ class HostDeployment:
         """
         if operation.get('action') != 'prepare':
             self._require_remote_agy_target_support(selected)
-            self._require_agy_161_target_support(
+            verified_envs = self._require_agy_161_target_support(
                 selected,
                 environments=(operation.get('before') or {}).get('environments'),
                 original=operation.get('original'),
             )
+            if verified_envs is not None:
+                operation['agy_161_verified_environments'] = verified_envs
         self._stage_selection(operation, selected, freeze=False)
 
     def validate_settled_switch(self, operation: dict, selected: dict) -> None:
@@ -1584,11 +1695,13 @@ class HostDeployment:
         :return: None。
         """
         self._require_remote_agy_target_support(selected)
-        self._require_agy_161_target_support(
+        verified_envs = self._require_agy_161_target_support(
             selected,
             environments=(operation.get('before') or {}).get('environments'),
             original=operation.get('original'),
         )
+        if verified_envs is not None:
+            operation['agy_161_verified_environments'] = verified_envs
 
     def _stage_selection(self, operation: dict, selected: dict, image: dict | None = None, *, freeze: bool = True) -> str:
         """生成或复用候选配置，实际开始切换时固化原配置。
@@ -1676,8 +1789,11 @@ class HostDeployment:
         image = json.loads(docker('image', 'inspect', selected['selection']['control']['reference']))[0]
         assert_gateway_platform_support(self.data, image['Config'].get('Labels') or {})
         self._require_remote_agy_target_support(selected, image=image)
+        verified_envs = operation.get('agy_161_verified_environments')
+        if verified_envs is None:
+            verified_envs = (operation.get('before') or {}).get('environments')
         self._require_agy_161_target_support(
-            selected, inspect_local=True, environments=(operation.get('before') or {}).get('environments'))
+            selected, inspect_local=True, environments=verified_envs, control_image=image)
         candidate = self._stage_selection(operation, selected, image)
         # 原门禁和排空证明仍被持有；通用 stop 会影响账号容器，所以仅指定控制服务。
         self._stop_controls()

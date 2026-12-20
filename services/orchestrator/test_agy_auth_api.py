@@ -263,6 +263,37 @@ class AgyAuthApiTests(unittest.TestCase):
                 self.assertIs(created.hostname_lookup, main._agy_account_hostname)
                 self.assertIs(created.source_version_lookup, main._agy_account_source_version)
 
+    def test_v3_agy_auth_exchange_maps_whitelisted_client_errors_to_400(self):
+        """exchange 动作命中 3 条固定业务拒收文案时返回 HTTP 400 与原固定中文 detail，其余错误仍返回 503 通用文案。@return 无。"""
+        from agy_auth import EXCHANGE_CLIENT_ERRORS
+        secret = 'synthetic-agy-exchange-token-' * 2
+        headers = {'Authorization': 'Bearer ' + secret}
+        fake_runtime = SimpleNamespace(client=Mock(), image='img', network='net')
+
+        async def run():
+            transport = httpx.ASGITransport(app=main.app)
+            async with httpx.AsyncClient(transport=transport, base_url='http://synthetic.test') as client:
+                for message in sorted(EXCHANGE_CLIENT_ERRORS):
+                    driver.handle.side_effect = ValueError(message)
+                    resp = await client.post('/internal/v3/agy-auth/exchange', headers=headers,
+                                             json={'session_id': 'a' * 32, 'code': 'synthetic-code'})
+                    self.assertEqual(400, resp.status_code)
+                    self.assertEqual(message, resp.json()['detail'])
+
+                # 非白名单错误（含敏感正文）绝不透出 400，仍收口为 503 固定文案。
+                driver.handle.side_effect = ValueError('raw secret http://user:pass@proxy')
+                resp = await client.post('/internal/v3/agy-auth/exchange', headers=headers,
+                                         json={'session_id': 'a' * 32, 'code': 'synthetic-code'})
+                self.assertEqual(503, resp.status_code)
+                self.assertNotIn('pass', resp.text)
+                self.assertEqual('AGY 原生操作未完成，请核对原会话或凭据操作', resp.json()['detail'])
+
+        driver = Mock()
+        with (patch.dict(os.environ, {'V3_INTERNAL_TOKEN': secret}),
+              patch.multiple(main, V3_ENABLED=True, account_runtime=fake_runtime, _agy_auth_manager=driver)):
+            asyncio.run(run())
+
+
 
 if __name__=='__main__':
     unittest.main()

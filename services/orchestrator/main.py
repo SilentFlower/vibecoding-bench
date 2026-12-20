@@ -14409,7 +14409,7 @@ def _log_agy_auth_warning(action: str, account_id: int | None, error_type: str, 
 @app.post("/internal/v3/agy-auth/{action}")
 async def v3_agy_auth(action: str, request: Request):
     """在受信管理通道执行 AGY 原生账号操作。@param action 操作。@param request 私有输入。@return 有界原生结果。"""
-    from agy_auth import AgyEligibilityError
+    from agy_auth import EXCHANGE_CLIENT_ERRORS, AgyEligibilityError
 
     if not V3_ENABLED or not account_runtime:
         _log_agy_auth_warning(action, None, "HTTPException", "AGY 管理能力尚未就绪")
@@ -14457,6 +14457,8 @@ async def v3_agy_auth(action: str, request: Request):
             type(error).__name__,
             summary,
         )
+        if action == "exchange" and summary in EXCHANGE_CLIENT_ERRORS:
+            raise HTTPException(400, summary) from None
         if action == "verify" and summary in ("AGY 平台额度读取失败", "AGY 访问凭据有效期不足"):
             raise HTTPException(503, summary) from None
         raise HTTPException(503, "AGY 原生操作未完成，请核对原会话或凭据操作") from None

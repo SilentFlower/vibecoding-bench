@@ -458,6 +458,85 @@ mod tests {
             Some("new-operation")
         );
     }
+
+    /// 仅变更 oauth_unified（无论是否已有 capabilities）须持久化 usage_data 且不得误推进 usage_fetched_at。@return 无。
+    #[tokio::test]
+    async fn complete_agy_commit_writes_oauth_unified_without_touching_usage_fetched_at() {
+        let (store, mut account) = fixture().await;
+        sqlx::query("UPDATE accounts SET usage_fetched_at=NULL WHERE id=$1")
+            .bind(account.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        account = store.get_by_id(account.id).await.unwrap();
+        assert!(account.usage_fetched_at.is_none());
+
+        // 1. 尚无 capabilities 时置 oauth_unified=true：usage_data 写入且 usage_fetched_at 保持 None。
+        let gen1 = store
+            .begin_agy_credentials(&account, "op-u1", "reauth")
+            .await
+            .unwrap();
+        let mut obs1 = account.clone();
+        obs1.access_token = "at-u1".into();
+        obs1.refresh_token = "rt-u1".into();
+        obs1.expires_at = Some(Utc::now() + chrono::Duration::hours(1));
+        obs1.usage_data = json!({"platform": "antigravity", "oauth_unified": true});
+        store
+            .complete_agy_observation(&account, "op-u1", gen1, &obs1)
+            .await
+            .unwrap();
+        account = store.get_by_id(account.id).await.unwrap();
+        assert_eq!(account.usage_data["oauth_unified"], json!(true));
+        assert!(account.usage_fetched_at.is_none());
+
+        // 2. 写入带 capabilities 的观测：usage_fetched_at 正常推进。
+        let gen2 = store
+            .begin_agy_credentials(&account, "op-u2", "reauth")
+            .await
+            .unwrap();
+        let mut obs2 = account.clone();
+        obs2.access_token = "at-u2".into();
+        obs2.refresh_token = "rt-u2".into();
+        obs2.expires_at = Some(Utc::now() + chrono::Duration::hours(1));
+        obs2.usage_data = json!({
+            "platform": "antigravity",
+            "oauth_unified": true,
+            "capabilities": {"source": "agy:1.6.1:native", "models": ["gemini-3-pro"]}
+        });
+        store
+            .complete_agy_observation(&account, "op-u2", gen2, &obs2)
+            .await
+            .unwrap();
+        account = store.get_by_id(account.id).await.unwrap();
+        assert!(account.usage_fetched_at.is_some());
+        // 将 usage_fetched_at 钉死在历史固定时刻，验证第 3 步仅清标 oauth_unified 时绝不覆写。
+        sqlx::query("UPDATE accounts SET usage_fetched_at='2020-01-01T00:00:00Z' WHERE id=$1")
+            .bind(account.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        account = store.get_by_id(account.id).await.unwrap();
+        let fetched_before = account.usage_fetched_at;
+        assert!(fetched_before.is_some());
+
+        // 3. 降级重授清标 oauth_unified（capabilities 未变）：usage_data 清除标记且 usage_fetched_at 保持历史原值。
+        let gen3 = store
+            .begin_agy_credentials(&account, "op-u3", "reauth")
+            .await
+            .unwrap();
+        let mut obs3 = account.clone();
+        obs3.access_token = "at-u3".into();
+        obs3.refresh_token = "rt-u3".into();
+        obs3.expires_at = Some(Utc::now() + chrono::Duration::hours(1));
+        obs3.usage_data.as_object_mut().unwrap().remove("oauth_unified");
+        store
+            .complete_agy_observation(&account, "op-u3", gen3, &obs3)
+            .await
+            .unwrap();
+        account = store.get_by_id(account.id).await.unwrap();
+        assert!(account.usage_data.get("oauth_unified").is_none());
+        assert_eq!(account.usage_fetched_at, fetched_before);
+    }
 }
 
 impl AccountStore {
@@ -694,9 +773,28 @@ impl AccountStore {
             transaction.commit().await?;
             return Ok(());
         }
+        let has_capabilities = observation.is_some_and(|value| {
+            value
+                .usage_data
+                .get("capabilities")
+                .is_some_and(|capabilities| !capabilities.is_null())
+        });
+        let oauth_unified_changed = observation.is_some_and(|value| {
+            value.usage_data.get("oauth_unified") != expected.usage_data.get("oauth_unified")
+        });
+        let write_usage_data = observation.is_some_and(|value| {
+            value.usage_data != expected.usage_data && (has_capabilities || oauth_unified_changed)
+        });
+        let touch_usage_fetched_at = observation.is_some_and(|value| {
+            has_capabilities
+                && (value.usage_data.get("capabilities") != expected.usage_data.get("capabilities")
+                    || value.usage_data.get("platform_quota")
+                        != expected.usage_data.get("platform_quota"))
+        });
         // usage_fetched_at在历史PG结构中也是TEXT，与OAuth时间列分别使用自身类型。
+        // 拆分 $13（是否落盘 usage_data）与 $15（是否推进 usage_fetched_at），确保仅变更 oauth_unified 时不误刷采集时刻。
         let query = format!("UPDATE accounts SET access_token=$1,refresh_token=$2,oauth_expires_at={},oauth_refreshed_at={},auth_error='',updated_at={},proxy_url=CASE WHEN $11=1 THEN $12 ELSE proxy_url END,
-            usage_data=CASE WHEN $13=1 THEN $14 ELSE usage_data END,usage_fetched_at=CASE WHEN $13=1 THEN $4 ELSE usage_fetched_at END
+            usage_data=CASE WHEN $13=1 THEN $14 ELSE usage_data END,usage_fetched_at=CASE WHEN $15=1 THEN $4 ELSE usage_fetched_at END
             WHERE id=$5 AND platform='antigravity' AND email=$6 AND access_token=$7 AND refresh_token=$8
               AND EXISTS(SELECT 1 FROM account_credential_states WHERE account_id=$5 AND generation=$9 AND operation_id=$10 AND phase IN ('refresh_pending','reauth','reconcile'))", self.ts(3), self.ts(4), self.now_expr());
         let changed = sqlx::query(&query)
@@ -716,19 +814,13 @@ impl AccountStore {
                     .map(|value| value.proxy_url.as_str())
                     .unwrap_or(""),
             )
-            .bind(i32::from(observation.is_some_and(|value| {
-                // 仅凭据核验沿用旧观测，保持用量与原采集时间对应。
-                value.usage_data != expected.usage_data
-                    && value
-                        .usage_data
-                        .get("capabilities")
-                        .is_some_and(|capabilities| !capabilities.is_null())
-            })))
+            .bind(i32::from(write_usage_data))
             .bind(
                 observation
                     .map(|value| value.usage_data.to_string())
                     .unwrap_or_else(|| "null".into()),
             )
+            .bind(i32::from(touch_usage_fetched_at))
             .execute(&mut *transaction)
             .await?
             .rows_affected();

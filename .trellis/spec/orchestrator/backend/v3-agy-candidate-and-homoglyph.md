@@ -11,7 +11,7 @@ triggers: [AGY 1.5.20候选登记, 改选, 系统文本同形体策略]
 
 ### 1. Scope / Trigger
 
-- 修改账号「请求内核」、平台换批与角色重建、候选配套构建、镜像恢复、发送器执行配置或 V2 回执时适用。现役请求内核为共享单份 Python V2 源码的 `1.5.20-v2`（默认）与 `1.6.1-v2`（灰度，`backend=agy_tui`）；官方 `/usr/local/bin/agy-1.5.20` 承担 OAuth 授权、额度查询与 `1.5.20-v2` 请求执行，`/usr/local/bin/agy-1.6.1` 承担 `1.6.1-v2` 请求执行；`1.5.9` 二进制、`agy-runtime-build` C 编译层、`agy-criu` 及 `1.5.20 V1` 请求内核均已物理清理。
+- 修改账号「请求内核」、平台换批与角色重建、候选配套构建、镜像恢复、发送器执行配置或 V2 回执时适用。现役请求内核为共享单份 Python V2 源码的 `1.5.20-v2`（默认）与 `1.6.1-v2`（灰度，`backend=agy_tui`）；`/usr/local/bin/agy-1.5.20` 与 `/usr/local/bin/agy-1.6.1` 各自承担对应内核的请求执行与管理探测/OAuth 授权（`1.6.1` Unified RT 续期固定走 `agy-1.6.1`）；`1.5.9` 二进制、`agy-runtime-build` C 编译层、`agy-criu` 及 `1.5.20 V1` 请求内核均已物理清理。
 
 ### 2. Signatures
 
@@ -33,7 +33,7 @@ triggers: [AGY 1.5.20候选登记, 改选, 系统文本同形体策略]
 - V2 监督事件沿 `protocol=agy-account-supervisor`、`schema_version=1` 核对原账号、环境、代次、来源、后端、协议和适配修订。就绪核对环境登记摘要。配置受信账号目录后，只有带具体作业 UUID 的 `native_event`、`job_finalized` 或 `rejected` 可报告该作业的其他有效修订。诊断只按合法修订建立执行身份。缺少该证据的尝试保持未知。
 - 待切记录由后台对账强制收口。`force_switch_lease` 先取网关排他许可，新请求在网关排队，原请求最多等待 `FORCE_DRAIN_SECONDS=30`。仍有活动时向所属节点发 `kernel-interrupt`（节点重启原发送器容器），再等 `FORCE_SETTLE_SECONDS=60` 后认领并写入。网关已无活动且发送器仍持有工具等待（`kernel-apply` 回 `busy`）时，在同一排他许可内中断，取最新租约后重新提交一次。两处中断都在开始前续租，阻塞期间每 10 秒续租。`kernel-interrupt` 在节点上重启后最多等 30 秒，直到新发送器能回报活动才返回。超时或旧节点不认识该操作时按 `KernelBusy` 保留待切。管理 POST 只试一次空闲切换；按精确摘要切换（`AgyKernelSelection`）经 `select_kernel` 统一由中央持有网关排他许可并派发 `kernel-apply` 到所属节点，远端节点不直连网关，忙时释放许可返 409，节点回执失联保留许可至到期并返 503。
 - 工具回填的原监督器缺失、已关闭或报告 `previous_tool_turn_missing` 时，发送器返回 `AgyToolTurnMissing`。网关据此标记原工具轮已收口，并按持久历史恢复。
-- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`，含 `1.5.20-v2` 与 `1.6.1-v2` 两个现役 V2 模块目录及各自 `kernel.json`。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定（469259 字节，SHA-256 `d31dd0cb02403889745602997a8456ccbc4279be7e05c67c25b40d774c107993`）。镜像离线验收（`verify_agy_runtime.py`）须在断网容器分别对 `1.5.20-v2` 与 `1.6.1-v2` 提取完整 `<id>/`（含 `kernel.json`），核验全部 V2 能力（含 `tui_credential_relay=true`）、写前拒绝、真实 `/memfd:agy-native-runtime` 原生子进程拉起与 `shutdown`/`SIGKILL` 物理回收，并拦截 `model_start`/`gemini_response`/`prompt_write` 零提交门禁。恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
+- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`，含 `1.5.20-v2` 与 `1.6.1-v2` 两个现役 V2 模块目录及各自 `kernel.json`。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定（469501 字节，SHA-256 `c7d9b2c5d4d9d35bc6798f796c9f18817f151cbb053a2bff0a83928309efdca8`）。镜像离线验收（`verify_agy_runtime.py`）须在断网容器分别对 `1.5.20-v2` 与 `1.6.1-v2` 提取完整 `<id>/`（含 `kernel.json`），核验全部 V2 能力（含 `tui_credential_relay=true`）、写前拒绝、真实 `/memfd:agy-native-runtime` 原生子进程拉起与 `shutdown`/`SIGKILL` 物理回收，并拦截 `model_start`/`gemini_response`/`prompt_write` 零提交门禁。恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
 
 ### 4. Validation & Error Matrix
 

@@ -255,3 +255,135 @@ class AgyImageTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '#55'):
                     host.validate_settled_switch({'original': {'release': 'orig'}, 'before': {'environments': []}}, selected)
                 cap.assert_called_once_with({'release': 'orig'}, False)
+
+    def test_rollback_precheck_guards_unified_oauth_control_label_and_unmaterialized_161_preset(self):
+        """持有 Unified OAuth 凭据的账号回滚须同时校验账号镜像 1.6.1 与控制镜像 vibebench.agy-unified-oauth 标签；未落盘 1.6.1 初始预设亦受拦截。@return 无。"""
+        import sqlite3
+        from system_update_host import AGY_UNIFIED_OAUTH_LABEL
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'bench').mkdir(parents=True)
+            (root / 'gateway').mkdir(parents=True)
+            gw_db = root / 'gateway/gateway.sqlite'
+            with sqlite3.connect(gw_db) as con:
+                con.execute('CREATE TABLE accounts (id INTEGER PRIMARY KEY, platform TEXT, usage_data TEXT)')
+                con.execute(
+                    "INSERT INTO accounts (id, platform, usage_data) VALUES (?, 'antigravity', ?)",
+                    (61, json.dumps({'platform': 'antigravity', 'oauth_unified': True})),
+                )
+                con.execute(
+                    "INSERT INTO accounts (id, platform, usage_data) VALUES (?, 'antigravity', ?)",
+                    (62, json.dumps({'platform': 'antigravity', 'initial_kernel_preset': '1.6.1-v2'})),
+                )
+                con.commit()
+
+            host = object.__new__(host_mod.HostDeployment)
+            host.data = root
+            selected = {'selection': {'account': {'reference': 'acc:old'}, 'control': {'reference': 'ctl:old'}}}
+            acc_old = {'Config': {'Labels': {CANDIDATE_LABEL: 'agy_tui'}}}
+            acc_161 = {'Config': {'Labels': {CANDIDATE_LABEL: 'agy_tui', CANDIDATE_161_LABEL: 'agy_tui'}}}
+            ctl_old = {'Config': {'Labels': {'vibebench.agy-node-sync': '1'}}}
+            ctl_unified = {'Config': {'Labels': {'vibebench.agy-node-sync': '1', AGY_UNIFIED_OAUTH_LABEL: '1'}}}
+
+            # 1. 目标账号镜像有 1.6.1，但目标控制镜像缺少 vibebench.agy-unified-oauth="1" → 必须拦截 #61！
+            with patch.object(host, 'verify_images', return_value={'account': acc_161, 'control': ctl_old}):
+                with self.assertRaisesRegex(ValueError, '#61.*Unified OAuth'):
+                    host._require_agy_161_target_support(selected)
+
+            # 2. 目标账号与控制镜像同时具备能力 → 放行。
+            with patch.object(host, 'verify_images', return_value={'account': acc_161, 'control': ctl_unified}):
+                host._require_agy_161_target_support(selected)
+
+            # 3. 清除 #61 的 oauth_unified（模拟 1.5.20 重授清标）后，#62 尚未落盘任何环境目录仍按 initial_kernel_preset='1.6.1-v2' 拦住无 1.6.1 镜像。
+            with sqlite3.connect(gw_db) as con:
+                con.execute(
+                    "UPDATE accounts SET usage_data=? WHERE id=61",
+                    (json.dumps({'platform': 'antigravity'}),),
+                )
+                con.commit()
+            self.assertEqual(['#62'], host._agy_161_blocked_accounts())
+            with patch.object(host, 'verify_images', return_value={'account': acc_old, 'control': ctl_old}):
+                with self.assertRaisesRegex(ValueError, '#62'):
+                    host._require_agy_161_target_support(selected)
+
+            # 4. #62 已在本地切回 1.5.20（写入有效 agy-kernel-startup.json）后，不再受历史 initial_kernel_preset 误拦，回滚放行。
+            env62 = root / 'bench/environments' / ('6' * 32)
+            (env62 / 'runtime').mkdir(parents=True)
+            (env62 / 'runtime/agy-kernel-startup.json').write_text(json.dumps({
+                'account_id': 62, 'generation': 0, 'release': 'r1',
+                'module_root': f"/run/v3/agy-kernels/{PRESET_KERNELS['1.5.20-v2']}",
+            }))
+            self.assertEqual([], host._agy_161_blocked_accounts())
+            with patch.object(host, 'verify_images', side_effect=AssertionError('should allow rollback')):
+                host._require_agy_161_target_support(selected)
+
+            # 5. P0-1：尚无 oauth_unified 落库但存在未收口重授/对账操作时，回滚至缺 Unified 标签的旧控制面必须拦截。
+            with sqlite3.connect(gw_db) as con:
+                con.execute('CREATE TABLE account_credential_states (account_id INTEGER PRIMARY KEY, phase TEXT)')
+                con.execute("INSERT INTO account_credential_states (account_id, phase) VALUES (61, 'reauth')")
+                con.commit()
+            with patch.object(host, 'verify_images', return_value={'account': acc_161, 'control': ctl_old}):
+                with self.assertRaisesRegex(ValueError, '#61.*未收口'):
+                    host._require_agy_161_target_support(selected)
+            with patch.object(host, 'verify_images', return_value={'account': acc_161, 'control': ctl_unified}):
+                host._require_agy_161_target_support(selected)
+            with sqlite3.connect(gw_db) as con:
+                con.execute("UPDATE account_credential_states SET phase='ready' WHERE account_id=61")
+                con.commit()
+
+            # 6. P1-3：远程 SSH 账号创建时带 initial_kernel_preset='1.6.1-v2'，现已在远端切回 1.5.20；
+            #    fast 回滚时 validate_settled_switch 补拉远端快照并存入 operation，随后 switch() 复用该证据不误拦。
+            with sqlite3.connect(root / 'bench/db.sqlite') as con:
+                con.execute('CREATE TABLE cluster_nodes (id INTEGER PRIMARY KEY, kind TEXT)')
+                con.execute('CREATE TABLE agy_node_assignments (account_id INTEGER, node_id INTEGER, phase TEXT)')
+                con.execute("INSERT INTO cluster_nodes (id, kind) VALUES (3, 'ssh')")
+                con.execute("INSERT INTO agy_node_assignments (account_id, node_id, phase) VALUES (63, 3, 'ready')")
+                con.commit()
+            with sqlite3.connect(gw_db) as con:
+                con.execute(
+                    "INSERT INTO accounts (id, platform, usage_data) VALUES (?, 'antigravity', ?)",
+                    (63, json.dumps({'platform': 'antigravity', 'initial_kernel_preset': '1.6.1-v2'})),
+                )
+                con.commit()
+            remote_63_1520 = [{
+                'node_kind': 'ssh', 'environment_id': '7' * 32, 'gateway_account_id': 63,
+                'agy_effective_kernel': {'kernel': PRESET_KERNELS['1.5.20-v2'], 'preset': '1.5.20-v2',
+                                         'source_version': '1.5.20', 'backend': 'agy_tui'},
+            }]
+            operation = {'original': {'release': 'orig'}, 'before': {'environments': []}}
+            with patch.object(host, '_require_remote_agy_target_support'), \
+                    patch.object(host, 'verify_images', return_value={'account': acc_old, 'control': ctl_old}), \
+                    patch.object(host, 'capture', return_value={'environments': remote_63_1520}) as cap:
+                host.validate_settled_switch(operation, selected)
+                cap.assert_called_once_with({'release': 'orig'}, False)
+            self.assertEqual(remote_63_1520, operation.get('agy_161_verified_environments'))
+            # 紧接着进入 switch()：复核 inspect_local=True 分支复用已核实远端快照，不误拦 #63。
+            with patch.object(host_mod, 'docker', side_effect=[json.dumps([ctl_old]), json.dumps([acc_old])]), \
+                    patch.object(host_mod, 'assert_gateway_platform_support'), \
+                    patch.object(host, '_require_remote_agy_target_support'), \
+                    patch.object(host, '_stage_selection', side_effect=RuntimeError('reached-stage')):
+                with self.assertRaisesRegex(RuntimeError, 'reached-stage'):
+                    host.switch(operation, selected)
+
+            # 7. P1-2：网关库中 AGY 账号 usage_data 为非法 JSON 时必须 fail-closed 报错，不得静默放行。
+            with sqlite3.connect(gw_db) as con:
+                con.execute("UPDATE accounts SET usage_data='{bad-json' WHERE id=61")
+                con.commit()
+            with self.assertRaisesRegex(ValueError, '凭据状态读取失败'):
+                host._require_agy_161_target_support(selected)
+
+            # 8. P1-5：历史 v1-v4 网关库尚无 platform 列时，迁移前升级预检须识别为旧结构放行，不误报缺列失败。
+            legacy_root = Path(tmp) / 'legacy'
+            (legacy_root / 'bench').mkdir(parents=True)
+            (legacy_root / 'gateway').mkdir(parents=True)
+            with sqlite3.connect(legacy_root / 'gateway/gateway.sqlite') as con:
+                con.execute('CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT, usage_data TEXT)')
+                con.execute("INSERT INTO accounts (id, email, usage_data) VALUES (1, 'old@example.test', '{}')")
+                con.commit()
+            legacy_host = object.__new__(host_mod.HostDeployment)
+            legacy_host.data = legacy_root
+            self.assertEqual((set(), set(), set()), legacy_host._agy_gateway_usage_flags())
+            with patch.object(legacy_host, 'verify_images', side_effect=AssertionError('should allow legacy upgrade')):
+                legacy_host._require_agy_161_target_support(selected)
+

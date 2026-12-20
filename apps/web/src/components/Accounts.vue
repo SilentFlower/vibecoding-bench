@@ -471,6 +471,7 @@ function selectAccountPlatform(value:string): void {
   form.value.client_system_prompt_policy=value==='antigravity'?'independent':'replace';
   form.value.agy_gif_frames_enabled=false;
   form.value.agy_disable_safety_filtering=false;
+  resetAgyCreateOAuthState();
 }
 /** 详情始终读取当前列表快照，列表刷新后不保留过期对象。 */
 const detailAccountId = ref<number | null>(null);
@@ -486,7 +487,10 @@ const workspaceOpen = computed({
   get: () => showForm.value || showAccountDetails.value || showScheduling.value,
   set: (open: boolean) => { if (!open) { showForm.value = false; showAccountDetails.value = false; showScheduling.value = false; } },
 });
-watch(workspaceOpen, (open, previous) => { if (!open && previous && props.workspaceAccountId) emit('close'); });
+watch(workspaceOpen, (open, previous) => {
+  if (!open) resetAgyCreateOAuthState();
+  if (!open && previous && props.workspaceAccountId) emit('close');
+});
 const diagnosticEnvironment = ref<RuntimeEnvironmentSummary | null>(null);
 const diagnosticEnvironmentStates: Record<string,string> = {ready:'就绪',stopped:'已停止',starting:'启动中'};
 const diagnosticError = ref('');
@@ -721,6 +725,7 @@ function openCreate() {
   editorGeneration++;
   backendSaveIssue.value = null;
   proxyChoice.value = undefined;
+  resetAgyCreateOAuthState();
   editing.value = null;
   form.value = {
     platform: 'claude_code',
@@ -775,6 +780,7 @@ function openEdit(a: Account) {
   agyEditor.value = undefined;
   agyKernelDraft.value = undefined;
   agyKernelReadError.value = '';
+  resetAgyCreateOAuthState();
   if (a.platform === 'antigravity') void loadAgyKernelEditor(a);
   backendSaveIssue.value = null;
   proxyChoice.value = undefined;
@@ -994,6 +1000,7 @@ function usageLimitInput(value: unknown, label: string): number {
 }
 
 const agyFormKeys = ['platform','agy_system_prompt_homoglyph_enabled','agy_progress_prompt','agy_subagent_prompt','agy_auto_compact_override','client_system_prompt_policy','agy_gif_frames_enabled','agy_disable_safety_filtering','name','email','auth_type','access_token','refresh_token','expires_at','proxy_url','proxy_id','proxy_revision','concurrency','priority','rpm_limit',...agyExtensionItems.map(({ key }) => key)];
+const agyCreateKeys = [...agyFormKeys, 'agy_oauth_unified', 'agy_kernel_preset'];
 const agyUpdateKeys = [...agyFormKeys, 'five_hour_usage_limit_percent', 'seven_day_usage_limit_percent'];
 
 /** 保存账号（新建或更新）。@return 保存完成后的空结果。 */
@@ -1140,11 +1147,18 @@ async function save() {
         payload.agy_progress_prompt = form.value.agy_progress_prompt;
         payload.agy_subagent_prompt = form.value.agy_subagent_prompt;
         payload.agy_auto_compact_override = form.value.agy_auto_compact_override;
+        // 仅当最终提交的 refresh_token 仍与本次 1.6.1 OAuth 回填的原凭据一致时才保留 Unified 标记，防止手工替换标准 RT 误标。
+        if (agyCreateOAuthUnified.value && agyCreateOAuthRefreshToken.value !== ''
+          && form.value.refresh_token === agyCreateOAuthRefreshToken.value) {
+          payload.agy_oauth_unified = true;
+        }
+        if (agyCreateKernelPreset.value) payload.agy_kernel_preset = agyCreateKernelPreset.value;
       } else payload.claude_subagent_prompt = form.value.claude_subagent_prompt;
       if (expiresAt) payload.expires_at = Number(expiresAt);
       applyProxyChoice(payload);
-      if (isAgyForm.value) for (const key of Object.keys(payload)) if (!agyFormKeys.includes(key)) delete payload[key];
+      if (isAgyForm.value) for (const key of Object.keys(payload)) if (!agyCreateKeys.includes(key)) delete payload[key];
       await api.createAccount(payload);
+      resetAgyCreateOAuthState();
     }
     if (generation !== editorGeneration) return;
     if (props.workspaceAccountId) {
@@ -1618,6 +1632,17 @@ const showOAuthFlow = ref(false);
 const oauthPlatform = ref('claude_code');
 const oauthTarget = ref<Account | null>(null);
 const oauthMode = ref<'oauth' | 'setup_token'>('oauth');
+const oauthKernelPreset = ref<AgyKernelPreset>('1.5.20-v2');
+const oauthSessionKernelPreset = ref<AgyKernelPreset>('1.5.20-v2');
+const agyCreateOAuthUnified = ref(false);
+const agyCreateOAuthRefreshToken = ref('');
+const agyCreateKernelPreset = ref<AgyKernelPreset | undefined>(undefined);
+/** 清空新建 AGY 表单暂存的 OAuth Unified 标记与初始内核预设。@return 无。 */
+function resetAgyCreateOAuthState(): void {
+  agyCreateOAuthUnified.value = false;
+  agyCreateOAuthRefreshToken.value = '';
+  agyCreateKernelPreset.value = undefined;
+}
 const oauthProxy = ref<ProxyRoute | null | undefined>();
 const oauthSessionProxy = ref<ProxyRoute | null>(null);
 const oauthSessionId = ref('');
@@ -1664,6 +1689,8 @@ function openOAuthFlow(target?: Account) {
     : null;
   oauthPlatform.value = oauthTarget.value ? 'antigravity' : 'claude_code';
   oauthMode.value = 'oauth';
+  oauthKernelPreset.value = '1.5.20-v2';
+  oauthSessionKernelPreset.value = '1.5.20-v2';
   oauthProxy.value = oauthTarget.value ? undefined : null; oauthSessionProxy.value = null;
   oauthSessionId.value = '';
   oauthAuthUrl.value = '';
@@ -1686,10 +1713,12 @@ async function generateOAuthUrl(): Promise<void> {
       : oauthTarget.value && selection === null ? {proxy_url:''} : {};
     const replaceProxy = !!oauthTarget.value && selection !== undefined;
     const platform = oauthPlatform.value;
+    const kernelPreset = platform === 'antigravity' && !oauthTarget.value ? oauthKernelPreset.value : undefined;
     const result = oauthMode.value === 'oauth' ? await api.generateAuthUrl({...proxy, platform, account_id:oauthTarget.value?.id,
-      ...(replaceProxy ? {replace_proxy:true} : {})}, signal) : await api.generateSetupTokenUrl(proxy, signal);
+      ...(replaceProxy ? {replace_proxy:true} : {}), ...(kernelPreset ? {kernel_preset:kernelPreset} : {})}, signal) : await api.generateSetupTokenUrl(proxy, signal);
     if (current !== oauthGeneration || !showOAuthFlow.value) { if (platform === 'antigravity') void api.cancelOAuth(result.session_id, platform).catch(() => {}); return; }
     oauthSessionProxy.value = selection ?? null;
+    oauthSessionKernelPreset.value = kernelPreset ?? '1.5.20-v2';
     oauthSessionId.value = result.session_id; oauthAuthUrl.value = result.auth_url; oauthCode.value = ''; oauthStep.value = 'exchange';
   } catch (cause) { if (current === oauthGeneration && !signal.aborted) oauthError.value = (cause as Error).message || '生成授权链接失败'; }
   finally { if (current === oauthGeneration) oauthLoading.value = false; }
@@ -1755,6 +1784,9 @@ function applyOAuthResult() {
   if (!r) return;
   showOAuthFlow.value = false;
   editing.value = null;
+  agyCreateOAuthUnified.value = oauthPlatform.value === 'antigravity' && r.oauth_unified === true;
+  agyCreateOAuthRefreshToken.value = agyCreateOAuthUnified.value ? (r.refresh_token || '') : '';
+  agyCreateKernelPreset.value = oauthPlatform.value === 'antigravity' ? oauthSessionKernelPreset.value : undefined;
   const isSetupToken = oauthMode.value === 'setup_token';
   form.value = {
     platform: oauthPlatform.value,
@@ -2288,10 +2320,10 @@ async function copyText(text: string, event?: MouseEvent) {
     <!-- 授权登录：三步表单，真实会话与凭据交接保持原接口；底栏按钮经 form 属性提交当前步骤。 -->
     <ModalDialog v-model:open="showOAuthFlow" class="account-oauth-dialog approved-oauth-dialog" title="授权登录" :description="oauthStep === 'generate' ? '将账号接入工作空间' : oauthStep === 'exchange' ? '完成浏览器授权后，填写返回的授权码' : '授权成功'" :width="440">
       <form v-if="oauthStep === 'generate'" id="account-oauth-step" class="approved-oauth-body" @submit.prevent="generateOAuthUrl">
-        <ChoiceSelect v-model="oauthPlatform" label="授权平台" :options="platformOptions" :disabled="oauthLoading || !!oauthTarget" @update:model-value="oauthMode = 'oauth'" /><ChoiceSelect v-if="oauthPlatform === 'claude_code'" :model-value="oauthMode" @update:model-value="value => { if (value === 'oauth' || value === 'setup_token') oauthMode = value; }" label="授权方式" :disabled="oauthLoading" :options="authOptions" />
+        <ChoiceSelect v-model="oauthPlatform" label="授权平台" :options="platformOptions" :disabled="oauthLoading || !!oauthTarget" @update:model-value="oauthMode = 'oauth'" /><ChoiceSelect v-if="oauthPlatform === 'claude_code'" :model-value="oauthMode" @update:model-value="value => { if (value === 'oauth' || value === 'setup_token') oauthMode = value; }" label="授权方式" :disabled="oauthLoading" :options="authOptions" /><ChoiceSelect v-else-if="oauthPlatform === 'antigravity' && !oauthTarget" :model-value="oauthKernelPreset" @update:model-value="value => { if (value === '1.5.20-v2' || value === '1.6.1-v2') oauthKernelPreset = value; }" label="初始请求内核" :disabled="oauthLoading" :options="agyKernelOptions" />
         <ProxyPicker v-model="oauthProxy" :current-label="oauthTarget?.proxy_name || publicProxy(oauthTarget?.proxy_url ?? '')"
           :disabled="oauthLoading" :help="oauthTarget ? '默认使用账号当前线路。重新选线后，授权成功时应用到该账号。' : '选择本次授权使用的代理，后续账号配置沿用此线路。'" />
-        <p class="oauth-help">{{ oauthMode === 'oauth' ? '授权后支持账号信息与用量查询。' : 'Setup Token 仅用于推理，有效期 1 年。' }}</p>
+        <p class="oauth-help">{{ oauthPlatform === 'antigravity' && !oauthTarget && oauthKernelPreset === '1.6.1-v2' ? '1.6.1 统一授权自动选择单套餐账号；无套餐或多套餐账号将明确拦截。' : oauthMode === 'oauth' ? '授权后支持账号信息与用量查询。' : 'Setup Token 仅用于推理，有效期 1 年。' }}</p>
         <NoticeStrip v-if="oauthError" tone="danger" class="oauth-error account-strip-text" role="alert">{{ oauthError }}</NoticeStrip>
       </form>
       <form v-else-if="oauthStep === 'exchange'" id="account-oauth-step" class="approved-oauth-body" @submit.prevent="exchangeOAuthCode">
@@ -2303,7 +2335,7 @@ async function copyText(text: string, event?: MouseEvent) {
       </form>
       <section v-else-if="oauthResult" class="approved-oauth-body oauth-result">
         <NoticeStrip tone="success" class="oauth-success"><Check />授权成功 · {{ oauthResult.email_address || '账号信息已获取' }} · {{ oauthTarget ? '已保存到原账号' : '继续填写账号配置' }}</NoticeStrip>
-        <EntityBlock><dl class="oauth-result-fields"><dt>授权方式</dt><dd>{{ oauthMode === 'oauth' ? 'OAuth' : 'Setup Token' }}</dd><dt>过期时间</dt><dd>{{ oauthResult.expires_at ? new Date(oauthResult.expires_at * 1000).toLocaleString('zh-CN') : '未提供' }}</dd></dl></EntityBlock>
+        <EntityBlock><dl class="oauth-result-fields"><dt>授权方式</dt><dd>{{ oauthMode === 'oauth' ? 'OAuth' : 'Setup Token' }}</dd><template v-if="oauthPlatform === 'antigravity' && !oauthTarget"><dt>初始请求内核</dt><dd>{{ agyPresetLabel(oauthSessionKernelPreset) }}</dd></template><dt>过期时间</dt><dd>{{ oauthResult.expires_at ? new Date(oauthResult.expires_at * 1000).toLocaleString('zh-CN') : '未提供' }}</dd></dl></EntityBlock>
         <details v-if="oauthPlatform === 'claude_code'" class="oauth-result-details"><summary>查看授权详情<ChevronRight :size="14" /></summary><dl class="oauth-result-fields"><dt>Account UUID</dt><dd>{{ oauthResult.account_uuid || '未提供' }}</dd><dt>Organization UUID</dt><dd>{{ oauthResult.organization_uuid || '未提供' }}</dd><dt>Scope</dt><dd>{{ oauthResult.scope || '未提供' }}</dd><dt>Access Token</dt><dd>已获取 <Button type="button" variant="outline" size="sm" aria-label="复制 Access Token" @click="copyText(oauthResult.access_token, $event)">复制</Button></dd><template v-if="oauthResult.refresh_token"><dt>Refresh Token</dt><dd>已获取 <Button type="button" variant="outline" size="sm" aria-label="复制 Refresh Token" @click="copyText(oauthResult.refresh_token, $event)">复制</Button></dd></template></dl></details>
       </section>
       <template #footer>

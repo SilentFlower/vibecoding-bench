@@ -354,6 +354,73 @@ class AgyEnvironmentTests(unittest.TestCase):
             configuration['credential_state']['phase']='reconcile'
             self.assertFalse(runtime_snapshot(self.runtime)['ready'])
 
+    def test_initial_kernel_preset_applied_on_register_ready_and_transport_retry_without_overwriting_selection(self):
+        """验证 initial_kernel_preset='1.6.1-v2' 在 register_ready、直接 register+transport 及失败重试时均于 selection 前落盘，且不覆盖后续改选。@return 无。"""
+        from agy_kernel_release import PRESET_KERNELS
+
+        k161 = PRESET_KERNELS['1.6.1-v2']
+        k1520 = PRESET_KERNELS['1.5.20-v2']
+        cfg_161 = {
+            'account_id': 71, 'platform': 'antigravity', 'auth_type': 'oauth',
+            'status': 'active', 'proxy_url': 'socks5://synthetic.test:1080',
+            'concurrency': 2, 'credential_state': {'phase': 'ready'},
+            'initial_kernel_preset': '1.6.1-v2',
+        }
+        self.runtime.gateway._request.return_value = cfg_161
+
+        def fake_prepare(runtime, row, preset):
+            (runtime._root(row) / 'runtime').mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        # 1. register_ready 在 environment_lock 内按 initial_kernel_preset='1.6.1-v2' 落盘 agy-kernel-startup.json。
+        with patch('agy_kernel.prepare_preset', side_effect=fake_prepare) as prep, \
+                patch('agy_environment.configured_release', return_value='rel-161'):
+            row = register_ready(self.runtime, 71)
+        prep.assert_called_once()
+        self.assertEqual(selection(self.runtime, row), k161)
+
+        # 2. 若管理员后续切回 1.5.20-v2，再次调用 _apply_initial_preset 绝不反向覆写。
+        from agy_environment import _apply_initial_preset
+        from agy_kernel import module_root
+        from runtime_files import atomic_json
+        atomic_json(self.runtime._root(row) / 'runtime/agy-kernel-startup.json', {
+            'account_id': 71, 'generation': 0, 'release': 'rel-161', 'module_root': module_root(k1520),
+        })
+        with patch('agy_kernel.prepare_preset', side_effect=AssertionError('must not overwrite existing selection')):
+            _apply_initial_preset(self.runtime, row, cfg_161)
+        self.assertEqual(selection(self.runtime, row), k1520)
+
+        # 3. 直接 register（模拟 agy_placement.py）或上次 register_ready 失败未写启动文件时，transport 在 selection 前补齐预设。
+        cfg_72 = {**cfg_161, 'account_id': 72}
+        self.runtime.gateway._request.return_value = cfg_72
+        with patch('agy_kernel.prepare_preset', side_effect=RuntimeError('transient docker error')):
+            with self.assertRaisesRegex(RuntimeError, 'transient docker error'):
+                register_ready(self.runtime, 72)
+        row72 = lookup(self.runtime, 72)
+        self.assertIsNotNone(row72)
+        self.assertIsNone(selection(self.runtime, row72))
+
+        observed_selection = {}
+
+        def fake_request_kernel(runtime, current_row, image, saved_kernel, *, verify=False):
+            observed_selection['saved'] = saved_kernel
+            raise RuntimeError('stop-after-selection-check')
+
+        fake_image = SimpleNamespace(attrs={'Id': 'sha256:img', 'Config': {'Labels': {
+            'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'rel-161',
+            'vibebench.isolation-version': '2', 'vibebench.agy-runtime-protocol': '1',
+            'vibebench.agy-runtime-1520-candidates': 'agy_tui',
+        }}})
+        self.runtime.client.images.get.return_value = fake_image
+        with patch('agy_kernel.prepare_preset', side_effect=fake_prepare) as prep2, \
+                patch('agy_environment.configured_release', return_value='rel-161'), \
+                patch('agy_environment.request_kernel', side_effect=fake_request_kernel):
+            with self.assertRaisesRegex(RuntimeError, 'stop-after-selection-check'):
+                transport(self.runtime, 72, wake=True)
+        prep2.assert_called_once()
+        self.assertEqual(observed_selection['saved'], k161)
+        self.assertEqual(selection(self.runtime, row72), k161)
+
+
 
 if __name__=='__main__':
     unittest.main()

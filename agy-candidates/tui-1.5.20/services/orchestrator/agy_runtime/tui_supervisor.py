@@ -2421,12 +2421,14 @@ class TuiSupervisor:
                     and _cwd_hint_needed(active_cwd, cwd_hint_step, cwd_hint_cwd, latest_checkpoint_step))
                 if results and (reinject_reminder or reinject_lazy or reinject_cwd):
                     blocks = []
-                    if reinject_reminder:
-                        blocks.append(tool_reminder)
-                    if reinject_lazy:
-                        blocks.append(f'<system-reminder>\n{interactive.LAZY_TOOL_HINT.strip()}\n</system-reminder>')
+                    # 原厂对超 10KB 的 MCP 工具回包做头尾保留截断（头部约 4KB）；将紧凑的目录/file:// 纠偏与懒加载指引
+                    # 置于可能长达数十 KB 的 tool_reminder 之前，确保截断中段时不会被吞掉。
                     if reinject_cwd:
                         blocks.append(f'<system-reminder>\n{interactive.client_cwd_hint(active_cwd)}\n</system-reminder>')
+                    if reinject_lazy:
+                        blocks.append(f'<system-reminder>\n{interactive.LAZY_TOOL_HINT.strip()}\n</system-reminder>')
+                    if reinject_reminder:
+                        blocks.append(tool_reminder)
                     # 工具循环中途触发原厂远程压缩或目录变更时，借紧随其后的工具回包补注一次，
                     # 避免剩余工具步缺失或使用旧目录，同时不改写公开历史与前缀缓存。
                     results = [*results[:-1], {**results[-1], 'system_reminder': '\n\n'.join(blocks)}]

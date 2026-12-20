@@ -530,11 +530,13 @@ pub(super) fn native_document(account: &Account) -> Result<Value, AppError> {
     let expiry = account
         .expires_at
         .ok_or_else(|| AppError::BadRequest("AGY 凭据缺少有效期".into()))?;
-    Ok(
-        json!({"auth_method":"consumer","id_token_email":account.email,"token":{
+    let mut document = json!({"auth_method":"consumer","id_token_email":account.email,"token":{
         "access_token":account.access_token,"refresh_token":account.refresh_token,"token_type":"Bearer",
-        "expiry":expiry.to_rfc3339(),"expires_in":(expiry-Utc::now()).num_seconds().max(0)}}),
-    )
+        "expiry":expiry.to_rfc3339(),"expires_in":(expiry-Utc::now()).num_seconds().max(0)}});
+    if account.usage_data["oauth_unified"] == true {
+        document["unified"] = json!(true);
+    }
+    Ok(document)
 }
 
 fn apply_document(account: &mut Account, value: &Value) -> Result<(), AppError> {
@@ -556,6 +558,16 @@ fn apply_document(account: &mut Account, value: &Value) -> Result<(), AppError> 
     account.access_token = access.to_owned();
     account.refresh_token = refresh.to_owned();
     account.expires_at = Some(expiry);
+    if let Some(unified) = value.get("unified").and_then(Value::as_bool) {
+        if unified {
+            if !account.usage_data.is_object() {
+                account.usage_data = json!({"platform": "antigravity"});
+            }
+            account.usage_data["oauth_unified"] = json!(true);
+        } else if let Some(obj) = account.usage_data.as_object_mut() {
+            obj.remove("oauth_unified");
+        }
+    }
     Ok(())
 }
 
@@ -579,10 +591,12 @@ fn apply_capabilities(account: &mut Account, capabilities: &Value) {
     {
         return;
     }
-    // 原生凭据续期不查询平台额度，保留最近一次管理侧读数。
+    // 原生凭据续期不查询平台额度，保留最近一次管理侧读数以及 Unified OAuth / 初始内核预设标记。
     let mut usage = json!({"platform":"antigravity","capabilities":capabilities});
-    if let Some(quota) = account.usage_data.get("platform_quota") {
-        usage["platform_quota"] = quota.clone();
+    for key in ["platform_quota", "oauth_unified", "initial_kernel_preset"] {
+        if let Some(value) = account.usage_data.get(key) {
+            usage[key] = value.clone();
+        }
     }
     account.usage_data = usage;
 }
@@ -1574,6 +1588,10 @@ impl AccountService {
         let mut payload = json!({"document": document, "proxy_url": account.proxy_url});
         if account.id > 0 {
             payload["account_id"] = json!(account.id);
+        } else if !quota_only
+            && account.usage_data["initial_kernel_preset"].as_str() == Some("1.6.1-v2")
+        {
+            payload["source_version"] = json!("1.6.1");
         }
         if quota_only {
             payload["quota_only"] = json!(true);
@@ -1995,6 +2013,19 @@ impl AccountService {
                 }
             }
             account.usage_data["platform_quota"] = merged_quota;
+            // 保留最新权威账号上的凭据与初始预设标记，避免并发重授或清标后被旧快照回写覆盖。
+            if let Some(obj) = account.usage_data.as_object_mut() {
+                for key in ["oauth_unified", "initial_kernel_preset"] {
+                    match current.usage_data.get(key) {
+                        Some(val) => {
+                            obj.insert(key.to_owned(), val.clone());
+                        }
+                        None => {
+                            obj.remove(key);
+                        }
+                    }
+                }
+            }
             if account.usage_data == current.usage_data {
                 return Ok(current.usage_data);
             }
@@ -2199,7 +2230,19 @@ impl AccountService {
             })
             .collect();
         if credentials_changed {
-            let document = native_document(&candidate)?;
+            // 手工替换 refresh_token 视为引入非 Unified 凭据：清除本地标记并向 prepare 显式传入 unified=false，
+            // 确保正常提交与网关重启后按回执对账两条路径均一致清标；仅改代理保留原标记。
+            let refresh_token_replaced = fields.contains_key("refresh_token")
+                && candidate.refresh_token != current.refresh_token;
+            if refresh_token_replaced
+                && let Some(obj) = candidate.usage_data.as_object_mut()
+            {
+                obj.remove("oauth_unified");
+            }
+            let mut document = native_document(&candidate)?;
+            if refresh_token_replaced {
+                document["unified"] = json!(false);
+            }
             // 先在同操作中关闭刷新，再核验候选；普通字段只写本次差异，保留并发编辑。
             let operation = Uuid::new_v4().simple().to_string();
             let generation = self
@@ -4130,6 +4173,434 @@ mod eligibility_tests {
                 0.71
             );
         }
+
+        server_task.abort();
+    }
+
+    /// 端到端验证 1.6.1 Unified OAuth 网关契约：kernel_preset 校验透传、exchange 400 白名单映射、
+    /// native_document/apply_document/apply_capabilities 标记往返、新建首验 source_version、
+    /// 以及手工换 RT 清标与仅换代理保留 oauth_unified。@return 无。
+    #[tokio::test]
+    async fn agy_unified_oauth_roundtrip_exchange_errors_and_manual_rt_clear() {
+        use crate::service::oauth_flow::{
+            ExchangeCodeRequest, GenerateAuthUrlRequest, OAuthFlowService,
+        };
+        use crate::service::runtime_bridge::agy_request;
+        use crate::store::db;
+        use crate::store::settings_store::SettingsStore;
+        use super::native_document;
+        use axum::extract::Path as AxumPath;
+        use axum::{Json, Router, http::StatusCode, routing::post, serve};
+        use sqlx::any::{AnyPoolOptions, install_default_drivers};
+        use std::env::{current_exe, set_var, var};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use tokio::process::Command;
+
+        if var("CCGW_AGY_UNIFIED_OAUTH_TEST").ok().as_deref() != Some("1") {
+            let exe = current_exe().expect("读取测试可执行文件路径");
+            let output = tokio::time::timeout(
+                Duration::from_secs(60),
+                Command::new(exe)
+                    .args([
+                        "--exact",
+                        "service::account::agy_account::eligibility_tests::agy_unified_oauth_roundtrip_exchange_errors_and_manual_rt_clear",
+                        "--nocapture",
+                    ])
+                    .env("CCGW_AGY_UNIFIED_OAUTH_TEST", "1")
+                    .output(),
+            )
+            .await
+            .expect("子进程测试超时")
+            .expect("启动子进程失败");
+            assert!(
+                output.status.success(),
+                "子进程失败:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let exchange_queue: Arc<Mutex<Vec<(StatusCode, Value)>>> = Arc::new(Mutex::new(vec![
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"detail": "AGY 账号关联多个套餐，暂不支持自动选择"}),
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"detail": "raw secret should not leak"}),
+            ),
+            (
+                StatusCode::OK,
+                json!({
+                    "proxy_url": "",
+                    "email_address": "unified@example.test",
+                    "document": {
+                        "auth_method": "consumer",
+                        "unified": true,
+                        "token": {
+                            "access_token": "at-unified-1",
+                            "refresh_token": "rt-unified-1",
+                            "expiry": (Utc::now() + TimeDelta::hours(1)).to_rfc3339()
+                        }
+                    }
+                }),
+            ),
+        ]));
+        let start_status: Arc<Mutex<StatusCode>> = Arc::new(Mutex::new(StatusCode::OK));
+
+        let cap_clone = Arc::clone(&captured);
+        let ex_clone = Arc::clone(&exchange_queue);
+        let st_clone = Arc::clone(&start_status);
+        let app = Router::new().route(
+            "/internal/v3/agy-auth/:action",
+            post(move |AxumPath(action): AxumPath<String>, Json(body): Json<Value>| {
+                let cap = Arc::clone(&cap_clone);
+                let ex = Arc::clone(&ex_clone);
+                let st = Arc::clone(&st_clone);
+                async move {
+                    cap.lock().unwrap().push((action.clone(), body.clone()));
+                    match action.as_str() {
+                        "start" => {
+                            let code = *st.lock().unwrap();
+                            if code != StatusCode::OK {
+                                return (
+                                    code,
+                                    Json(json!({"detail": "AGY 账号关联多个套餐，暂不支持自动选择"})),
+                                );
+                            }
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "session_id": "a".repeat(32),
+                                    "auth_url": "https://accounts.google.com/o/oauth2/auth?synthetic=1"
+                                })),
+                            )
+                        }
+                        "exchange" => {
+                            let (code, val) = ex.lock().unwrap().remove(0);
+                            (code, Json(val))
+                        }
+                        "verify" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "email_address": "unified@example.test",
+                                "source_version": "1.6.1",
+                                "source_observed_at_ms": 1_700_000_000_000i64,
+                                "capabilities": {
+                                    "source": "agy:1.6.1:native",
+                                    "observed_at_ms": 1_700_000_000_000i64,
+                                    "models": ["gemini-3-pro"],
+                                    "model_mappings": {"gemini-3-pro": 36},
+                                    "model_mapping_status": "observed"
+                                }
+                            })),
+                        ),
+                        "prepare" => {
+                            let doc = body["document"].clone();
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "email_address": "unified@example.test",
+                                    "proxy_url": body["proxy_url"],
+                                    "document": doc,
+                                    "capabilities": {
+                                        "source": "agy:1.6.1:native",
+                                        "observed_at_ms": 1_700_000_001_000i64,
+                                        "models": ["gemini-3-pro"],
+                                        "model_mappings": {"gemini-3-pro": 36},
+                                        "model_mapping_status": "observed"
+                                    }
+                                })),
+                            )
+                        }
+                        "recover" => {
+                            let last_prep = cap
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .rev()
+                                .find(|(act, _)| act == "prepare")
+                                .unwrap()
+                                .1
+                                .clone();
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "operation_id": body["operation_id"],
+                                    "account_id": body["account_id"],
+                                    "generation": body["generation"],
+                                    "email_address": "unified@example.test",
+                                    "proxy_url": last_prep["proxy_url"],
+                                    "document": last_prep["document"],
+                                    "capabilities": {
+                                        "source": "agy:1.6.1:native",
+                                        "observed_at_ms": 1_700_000_002_000i64,
+                                        "models": ["gemini-3-pro"],
+                                        "model_mappings": {"gemini-3-pro": 36},
+                                        "model_mapping_status": "observed"
+                                    }
+                                })),
+                            )
+                        }
+                        _ => (StatusCode::OK, Json(json!({"ok": true}))),
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = serve(listener, app).await;
+        });
+        unsafe {
+            set_var("V3_RUNTIME_URL", format!("http://{addr}"));
+            set_var("V3_INTERNAL_TOKEN", "synthetic-agy-internal-token-1234567890");
+        }
+
+        // 1. OAuthFlowService: kernel_preset 校验与 source_version 透传 + exchange 400 白名单映射。
+        let oauth = OAuthFlowService::new();
+        for bad_req in [
+            GenerateAuthUrlRequest {
+                platform: Some("claude_code".into()),
+                account_id: None,
+                proxy_url: None,
+                proxy_id: None,
+                proxy_revision: None,
+                replace_proxy: false,
+                kernel_preset: Some("1.6.1-v2".into()),
+            },
+            GenerateAuthUrlRequest {
+                platform: Some("antigravity".into()),
+                account_id: Some(1),
+                proxy_url: None,
+                proxy_id: None,
+                proxy_revision: None,
+                replace_proxy: false,
+                kernel_preset: Some("1.6.1-v2".into()),
+            },
+            GenerateAuthUrlRequest {
+                platform: Some("antigravity".into()),
+                account_id: None,
+                proxy_url: None,
+                proxy_id: None,
+                proxy_revision: None,
+                replace_proxy: false,
+                kernel_preset: Some("1.5.9".into()),
+            },
+        ] {
+            let err = oauth
+                .generate_platform_auth_url(&bad_req, None)
+                .await
+                .err()
+                .expect("非法 kernel_preset 须拒绝");
+            assert!(matches!(err, AppError::BadRequest(_)));
+        }
+
+        // 非 exchange 动作即使返回 400 + 白名单文案，也不得映射为 BadRequest（必须保持通用 ServiceUnavailable）。
+        *start_status.lock().unwrap() = StatusCode::BAD_REQUEST;
+        let start_err = agy_request("start", &json!({"proxy_url": "", "account_id": null, "generation": null}))
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(start_err, AppError::ServiceUnavailable(_)));
+        *start_status.lock().unwrap() = StatusCode::OK;
+
+        let ok_start = oauth
+            .generate_platform_auth_url(
+                &GenerateAuthUrlRequest {
+                    platform: Some("antigravity".into()),
+                    account_id: None,
+                    proxy_url: Some(String::new()),
+                    proxy_id: None,
+                    proxy_revision: None,
+                    replace_proxy: false,
+                    kernel_preset: Some("1.6.1-v2".into()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_start.session_id, "a".repeat(32));
+        assert_eq!(captured.lock().unwrap().last().unwrap().1["source_version"], "1.6.1");
+
+        // 1a. exchange 白名单 400 → BadRequest 原文透传。
+        let ex_bad = oauth
+            .exchange_code(&ExchangeCodeRequest {
+                session_id: ok_start.session_id.clone(),
+                code: "c1".into(),
+            })
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            ex_bad,
+            AppError::BadRequest(ref msg) if msg == "AGY 账号关联多个套餐，暂不支持自动选择"
+        ));
+
+        // 1b. exchange 非白名单 400 → 通用 ServiceUnavailable，不泄正文。
+        let ex_secret = oauth
+            .exchange_code(&ExchangeCodeRequest {
+                session_id: ok_start.session_id.clone(),
+                code: "c2".into(),
+            })
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            ex_secret,
+            AppError::ServiceUnavailable(ref msg) if !msg.contains("raw secret")
+        ));
+
+        // 1c. exchange 成功 → oauth_unified == Some(true)。
+        let ex_ok = oauth
+            .exchange_code(&ExchangeCodeRequest {
+                session_id: ok_start.session_id.clone(),
+                code: "c3".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(ex_ok.oauth_unified, Some(true));
+
+        // 2. 新建账号首验（account.id == 0）带 initial_kernel_preset='1.6.1-v2' → 传 source_version='1.6.1' 且保留标记；
+        //    手工替换 RT 清标、仅换代理保留 oauth_unified。
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::migrate(&pool, "sqlite").await.unwrap();
+        let store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+        let settings = Arc::new(SettingsStore::new(pool));
+        let cache = Arc::new(MemoryStore::new());
+        let svc = Arc::new(AccountService::new(store.clone(), cache, settings));
+
+        let mut account: Account = serde_json::from_value(json!({
+            "id": 0,
+            "name": "unified-acc",
+            "email": "unified@example.test",
+            "platform": "antigravity",
+            "status": "active",
+            "auth_type": "oauth",
+            "setup_token": "",
+            "access_token": "at-unified-1",
+            "refresh_token": "rt-unified-1",
+            "proxy_url": "",
+            "device_id": "",
+            "canonical_env": {},
+            "canonical_prompt_env": {},
+            "canonical_process": {},
+            "request_backend": "legacy",
+            "concurrency": 2,
+            "priority": 50,
+            "rpm_limit": 0,
+            "auto_poll_usage": false,
+            "allow_fast_mode": false,
+            "usage_data": {
+                "platform": "antigravity",
+                "oauth_unified": true,
+                "initial_kernel_preset": "1.6.1-v2"
+            },
+            "created_at": "2026-12-20T00:00:00Z",
+            "updated_at": "2026-12-20T00:00:00Z"
+        }))
+        .unwrap();
+        account.expires_at = Some(Utc::now() + TimeDelta::hours(1));
+
+        // native_document 保留 unified=true；首验透传 source_version="1.6.1" 且 apply_capabilities 保留双标记。
+        assert_eq!(native_document(&account).unwrap()["unified"], json!(true));
+        svc.verify_agy_account(&mut account).await.unwrap();
+        let verify_req = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(act, _)| act == "verify")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(verify_req["source_version"], "1.6.1");
+        assert_eq!(account.usage_data["oauth_unified"], json!(true));
+        assert_eq!(account.usage_data["initial_kernel_preset"], "1.6.1-v2");
+
+        store.create(&mut account).await.unwrap();
+
+        // 2a. 仅修改代理：保留 oauth_unified=true 且传给 prepare 的 document 含 unified=true。
+        let updated_proxy = svc
+            .update_agy_fields(account.id, &json!({"proxy_url": "socks5://127.0.0.1:1080"}))
+            .await
+            .unwrap();
+        let prep_proxy = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(act, _)| act == "prepare")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(prep_proxy["document"]["unified"], json!(true));
+        assert_eq!(updated_proxy.usage_data["oauth_unified"], json!(true));
+
+        // 2b. 手工替换 refresh_token：向 prepare 显式传 unified=false，正常提交与重启对账均一致清标。
+        let updated_rt = svc
+            .update_agy_fields(
+                account.id,
+                &json!({"refresh_token": "manual-consumer-rt"}),
+            )
+            .await
+            .unwrap();
+        let prep_rt = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(act, _)| act == "prepare")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(prep_rt["document"]["unified"], json!(false));
+        assert!(updated_rt.usage_data.get("oauth_unified").is_none());
+        assert!(
+            store
+                .get_by_id(account.id)
+                .await
+                .unwrap()
+                .usage_data
+                .get("oauth_unified")
+                .is_none()
+        );
+
+        // 2c. P1-1：模拟网关在手工替换 RT 后提交前重启（数据库仍残留 oauth_unified=true 且阶段为 reconcile），
+        //     经 recover_agy_operation 拉回含 unified=false 的导入回执后必须彻底清标。
+        let mut stale = store.get_by_id(account.id).await.unwrap();
+        stale.usage_data["oauth_unified"] = json!(true);
+        store
+            .update_usage(account.id, &stale.usage_data.to_string())
+            .await
+            .unwrap();
+        let stale = store.get_by_id(account.id).await.unwrap();
+        assert_eq!(stale.usage_data["oauth_unified"], json!(true));
+        let rec_op = "b".repeat(32);
+        let _rec_gen = store
+            .begin_agy_credentials(&stale, &rec_op, "reauth")
+            .await
+            .unwrap();
+        store.reconcile_agy_credentials(account.id, &rec_op).await.unwrap();
+        svc.recover_agy_operation(account.id).await.unwrap();
+        assert!(
+            store
+                .get_by_id(account.id)
+                .await
+                .unwrap()
+                .usage_data
+                .get("oauth_unified")
+                .is_none()
+        );
 
         server_task.abort();
     }

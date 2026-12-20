@@ -2603,9 +2603,9 @@ with tempfile.TemporaryDirectory() as folder:
             assert compactions == [None, 2, None, 6, None], compactions
             assert len(delivered_batches) == 4
             assert 'system_reminder' not in delivered_batches[0][-1]
-            assert delivered_batches[1][-1]['system_reminder'] == short_reminder + '\n\n' + lazy_hint
+            assert delivered_batches[1][-1]['system_reminder'] == lazy_hint + '\n\n' + short_reminder
             assert 'system_reminder' not in delivered_batches[2][-1]
-            assert delivered_batches[3][-1]['system_reminder'] == short_reminder + '\n\n' + lazy_hint
+            assert delivered_batches[3][-1]['system_reminder'] == lazy_hint + '\n\n' + short_reminder
             assert state['reminder_step'] > state['checkpoint_step']
             assert state['lazy_hint_step'] > state['checkpoint_step']
             # 下一条新用户消息不应重复补注。
@@ -2632,9 +2632,9 @@ with tempfile.TemporaryDirectory() as folder:
             prefix_c, state_c = run_tool_chain(scope_c, initial_cwd=cwd_a, backfill_cwds=[cwd_b, None, None, None])
             assert len(delivered_batches) == 4
             assert delivered_batches[0][-1]['system_reminder'] == cwd_hint_b
-            assert delivered_batches[1][-1]['system_reminder'] == short_reminder + '\n\n' + lazy_hint + '\n\n' + cwd_hint_b
+            assert delivered_batches[1][-1]['system_reminder'] == cwd_hint_b + '\n\n' + lazy_hint + '\n\n' + short_reminder
             assert 'system_reminder' not in delivered_batches[2][-1]
-            assert delivered_batches[3][-1]['system_reminder'] == short_reminder + '\n\n' + lazy_hint + '\n\n' + cwd_hint_b
+            assert delivered_batches[3][-1]['system_reminder'] == cwd_hint_b + '\n\n' + lazy_hint + '\n\n' + short_reminder
             assert state_c['cwd_hint_cwd'] == cwd_b and state_c['cwd_hint_step'] > state_c['checkpoint_step']
             before_c = len(sent_prompts)
             settle(submit([*prefix_c, row('同目录追问')], scope_c, client_cwd=cwd_b))

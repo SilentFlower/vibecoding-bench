@@ -21,9 +21,10 @@ from requests.exceptions import ReadTimeout
 
 from agy_auth import (AgyAuthManager, AgyEligibilityError, AgyOperationBusy, CANDIDATE_161_BINARY,
     CANDIDATE_161_LABEL, CANDIDATE_161_SHA256, CANDIDATE_161_VERSION, CANDIDATE_BINARY, CANDIDATE_BYTES,
-    CANDIDATE_LABEL, CANDIDATE_SHA256, CANDIDATE_VERSION, LEGACY_SOURCE_SHA256, SAFE_ERROR_MESSAGES,
-    TOKEN_PATH, authorization_url, extract_validation_url, native_document, safe_error_summary,
-    sanitize_validation_url, stage_native_candidate)
+    CANDIDATE_LABEL, CANDIDATE_SHA256, CANDIDATE_VERSION, EXCHANGE_INVALID_GRANT_ERROR,
+    EXCHANGE_MULTI_PLAN_ERROR, EXCHANGE_NO_PLAN_ERROR, LEGACY_SOURCE_SHA256, SAFE_ERROR_MESSAGES,
+    TOKEN_PATH, UNIFIED_SESSION_MARKER, UNIFIED_TOKEN_PATH, authorization_url, extract_validation_url,
+    native_document, safe_error_summary, sanitize_validation_url, stage_native_candidate)
 from agy_runtime.models import decode_cli_usage_quota, decode_quota
 from runtime_files import atomic_json
 
@@ -47,9 +48,9 @@ class AgyAuthTests(unittest.TestCase):
         self.manager._stop = Mock()
         self.manager.verify = Mock(return_value={'email_address': 'synthetic@example.test', 'capabilities': {}})
 
-    def token_file(self, folder, value):
-        """模拟原生用户的原子保存。@param folder 操作目录。@param value 原生对象。@return 无。"""
-        path = folder / 'home' / TOKEN_PATH
+    def token_file(self, folder, value, *, unified=False):
+        """模拟原生用户的原子保存。@param folder 操作目录。@param value 原生对象。@param unified 是否写入 Unified 槽位。@return 无。"""
+        path = folder / 'home' / (UNIFIED_TOKEN_PATH if unified else TOKEN_PATH)
         atomic_json(path, value)
         os.chown(path, 1001, 1001)
 
@@ -545,14 +546,16 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         self.manager._send = Mock(side_effect=lambda *_: self.token_file(folder, document()))
         result = self.manager.exchange(identity, 'synthetic-code')
         self.assertEqual(result['proxy_url'], state['proxy_url'])
-        self.manager.verify.assert_called_once_with(document(), state['proxy_url'], identity_only=True, account_id=1)
+        expected_doc = {**document(), 'unified': False}
+        self.manager.verify.assert_called_once_with(
+            expected_doc, state['proxy_url'], identity_only=True, account_id=1, source_version=CANDIDATE_VERSION)
         self.assertEqual(self.manager.exchange(identity, 'synthetic-code'), result)
         self.assertEqual(self.manager._send.call_count, 1)
         with self.assertRaises(ValueError): self.manager.exchange(identity, 'other-code')
         self.manager.cancel(identity)
         with self.assertRaises(ValueError): self.manager.exchange(identity, 'synthetic-code')
         recovered = self.manager.recover(identity, 1, 1)
-        self.assertEqual(recovered['document'], document())
+        self.assertEqual(recovered['document'], expected_doc)
         self.assertEqual(recovered['proxy_url'], state['proxy_url'])
         with self.assertRaises(ValueError):
             self.manager.recover(identity, 1, 2)
@@ -623,7 +626,8 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         result = self.manager.recover(identity, 1, 1)
         self.assertEqual('synthetic@example.test', result['email_address'])
         self.assertEqual(proxy, result['proxy_url'])
-        self.manager.verify.assert_called_once_with(document(), proxy, identity_only=True, account_id=1)
+        self.manager.verify.assert_called_once_with(
+            {**document(), 'unified': False}, proxy, identity_only=True, account_id=1, source_version=CANDIDATE_VERSION)
         self.manager._send.assert_not_called()
         self.assertEqual(result, self.manager.recover(identity, 1, 1))
 
@@ -1091,7 +1095,7 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
                         self.assertIn(node.exc.args[0].value, SAFE_ERROR_MESSAGES)
 
     def test_management_operations_follow_account_kernel_while_oauth_stays_on_1520(self):
-        """1.6.1 账号的查用量、查模型/核验、令牌刷新与导入自动切至 agy-1.6.1，OAuth 登录保持 1.5.20。@return 无。"""
+        """1.6.1 账号的查用量、查模型/核验、令牌刷新、导入与已有账号 OAuth 重授均自动切至 agy-1.6.1，新建账号缺省 1.5.20。@return 无。"""
         current_version = {'ver': CANDIDATE_161_VERSION}
         manager = AgyAuthManager(
             self.client, self.data, self.data, 'synthetic-image', 'bridge',
@@ -1131,18 +1135,32 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
                 self.assertEqual('off', kwargs['environment']['AGY_CLI_GRAPHICS'])
                 self.assertEqual(CANDIDATE_161_VERSION, state['source_version'])
 
-        # 2. 即便账号已选 1.6.1，OAuth 登录授权仍固定走 1.5.20，保证签发双向兼容 consumer 令牌。
+        # 2. 1.6.1 账号的 OAuth 重授也跟随切至 agy-1.6.1，以非 TTY login --no-browser 启动；
+        #    新建账号（account_id=None）未指定版本时仍默认 1.5.20。
         self.client.containers.run.reset_mock()
         auth_id = 'd' * 32
         auth_folder = manager._folder(auth_id)
         auth_folder.mkdir(mode=0o700)
         auth_state = {'kind': 'authorization', 'operation_id': auth_id, 'account_id': 7,
                       'created_at': time.time(), 'proxy_url': ''}
-        manager._launch(auth_folder, auth_state, interactive=True)
-        self.assertEqual([], self.client.containers.run.call_args.args[1])
+        manager._launch(auth_folder, auth_state, interactive=False, native_args=['login', '--no-browser'])
+        self.assertEqual(['--no-server', 'login', '--no-browser'], self.client.containers.run.call_args.args[1])
         auth_ep = self.client.containers.run.call_args.kwargs['entrypoint']
-        self.assertEqual((CANDIDATE_BINARY, CANDIDATE_SHA256), (auth_ep[-2], auth_ep[-1]))
-        self.assertEqual(CANDIDATE_VERSION, auth_state['source_version'])
+        self.assertEqual((CANDIDATE_161_BINARY, CANDIDATE_161_SHA256), (auth_ep[-2], auth_ep[-1]))
+        self.assertFalse(self.client.containers.run.call_args.kwargs['tty'])
+        self.assertEqual(CANDIDATE_161_VERSION, auth_state['source_version'])
+
+        self.client.containers.run.reset_mock()
+        new_auth_id = 'b' * 32
+        new_auth_folder = manager._folder(new_auth_id)
+        new_auth_folder.mkdir(mode=0o700)
+        new_auth_state = {'kind': 'authorization', 'operation_id': new_auth_id, 'account_id': None,
+                          'created_at': time.time(), 'proxy_url': ''}
+        manager._launch(new_auth_folder, new_auth_state, interactive=True)
+        self.assertEqual([], self.client.containers.run.call_args.args[1])
+        new_auth_ep = self.client.containers.run.call_args.kwargs['entrypoint']
+        self.assertEqual((CANDIDATE_BINARY, CANDIDATE_SHA256), (new_auth_ep[-2], new_auth_ep[-1]))
+        self.assertEqual(CANDIDATE_VERSION, new_auth_state['source_version'])
 
         # 3. 镜像缺少 1.6.1 标签时对 1.6.1 账号直接 fail-closed 拒绝，绝不静默降级执行 1.5.20。
         self.client.images.get.return_value = SimpleNamespace(labels={
@@ -1351,6 +1369,340 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         finally:
             slow_server.shutdown()
             slow_server.server_close()
+
+    def test_161_unified_oauth_plan_selection_errors_and_reconcile_unlock(self):
+        """验证 1.6.1 Unified OAuth 单套餐自动确认、0/多套餐/无效码确定性拒收、缺凭据对账退役解封与降级清标。@return 无。"""
+        dual_labels = {
+            'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256,
+            CANDIDATE_LABEL: 'agy_tui',
+            CANDIDATE_161_LABEL: 'agy_tui',
+        }
+        self.client.images.get.return_value = SimpleNamespace(labels=dual_labels)
+        current_version = {'ver': CANDIDATE_161_VERSION}
+        manager = AgyAuthManager(
+            self.client, self.data, self.data, 'synthetic-image', 'bridge',
+            source_version_lookup=lambda account_id: current_version['ver'] if account_id == 9 else CANDIDATE_VERSION,
+        )
+        manager._stop = Mock()
+        manager.verify = Mock(return_value={'email_address': 'unified@example.test'})
+
+        pkce_url = 'https://accounts.google.com/o/oauth2/auth?' + urlencode({
+            'client_id': 'synthetic-client', 'response_type': 'code',
+            'redirect_uri': 'https://antigravity.google/oauth-callback',
+            'scope': 'https://www.googleapis.com/auth/flexible-api',
+            'code_challenge': 'A' * 43, 'code_challenge_method': 'S256', 'state': 'st-161',
+        })
+
+        # 1. 新建账号指定 source_version='1.6.1' + 单套餐自动发 1\n 落盘 antigravity-oauth-token-unified 并输出 unified=True。
+        sent_inputs: list[bytes] = []
+        driver = Mock()
+        driver.status = 'running'
+        log_buf = {'text': f'{pkce_url}\nPaste the authorization code (or full callback URL) and press Enter:\n'}
+        driver.logs.side_effect = lambda **kw: log_buf['text'].encode()
+        self.client.containers.run.return_value = driver
+        self.client.containers.get.return_value = driver
+
+        started = manager.handle('start', {'proxy_url': '', 'account_id': None, 'generation': None, 'source_version': '1.6.1'})
+        self.assertEqual(pkce_url, started['auth_url'])
+        self.assertEqual(['--no-server', 'login', '--no-browser'], self.client.containers.run.call_args.args[1])
+        self.assertFalse(self.client.containers.run.call_args.kwargs['tty'])
+        op_folder = manager._folder(started['session_id'])
+
+        def send_single_plan(_container, payload: bytes):
+            sent_inputs.append(payload)
+            if payload == b'auth-code-161\n':
+                log_buf['text'] += 'Select a plan for unified@example.test:\n  1. g1-pro-tier\nEnter plan number (1-1, or q to cancel):\n'
+            elif payload == b'1\n':
+                self.token_file(op_folder, {**document('unified-rt-1'), 'unified': True}, unified=True)
+                driver.status = 'exited'
+
+        manager._send = Mock(side_effect=send_single_plan)
+        exchanged = manager.exchange(started['session_id'], 'auth-code-161')
+        self.assertEqual([b'auth-code-161\n', b'1\n'], sent_inputs)
+        self.assertIs(True, exchanged['document']['unified'])
+        manager.verify.assert_called_once_with(
+            {**document('unified-rt-1'), 'unified': True}, '', identity_only=True,
+            account_id=None, source_version=CANDIDATE_161_VERSION,
+        )
+
+        # 2. 多套餐 (1-2) 必须发送 q\n、停容器、写 failed 且抛出确定性错误；cancel 与 recover-status 均能解封。
+        for case_idx, (case_name, expected_err, log_after_code, expect_quit) in enumerate((
+            ('multi_plan', EXCHANGE_MULTI_PLAN_ERROR,
+             'Select a plan for unified@example.test:\n  1. g1-pro\n  2. corp-ent\nEnter plan number (1-2, or q to cancel):\n', True),
+            ('no_plan', EXCHANGE_NO_PLAN_ERROR,
+             "Error: no plan found for this account; launch 'antigravity' for other billing options\n", False),
+            ('invalid_grant', EXCHANGE_INVALID_GRANT_ERROR,
+             'Error: token exchange failed: oauth2: "invalid_grant" Bad Request\n', False),
+        )):
+            with self.subTest(case=case_name):
+                op_id = f'a{case_idx}' * 16
+                case_driver = Mock()
+                case_driver.status = 'running'
+                case_buf = {'text': f'{pkce_url}\nPaste the authorization code (or full callback URL) and press Enter:\n'}
+                case_driver.logs.side_effect = lambda **kw: case_buf['text'].encode()
+                self.client.containers.run.return_value = case_driver
+                self.client.containers.get.return_value = case_driver
+                manager.start('', 9, case_idx + 1, op_id)
+                case_sent: list[bytes] = []
+
+                def on_send(_c, payload: bytes):
+                    case_sent.append(payload)
+                    if payload == b'bad-code\n':
+                        case_buf['text'] += log_after_code
+                        if not expect_quit:
+                            case_driver.status = 'exited'
+
+                manager._send = Mock(side_effect=on_send)
+                with self.assertRaises(ValueError) as ctx:
+                    manager.exchange(op_id, 'bad-code')
+                self.assertEqual(expected_err, str(ctx.exception))
+                if expect_quit:
+                    self.assertEqual([b'bad-code\n', b'q\n'], case_sent)
+                self.assertEqual('failed', manager._read(manager._folder(op_id) / 'state.json')['phase'])
+                # cancel 确认未落盘凭据后应直接解锁为 cancelled；即使先走 recover-status 也会退役解封。
+                cancelled = manager.cancel(op_id)
+                self.assertEqual({'cancelled': True, 'phase': 'cancelled'}, cancelled)
+                retired = manager.recover(op_id, 9, case_idx + 1, report_status=True)
+                self.assertIs(True, retired.get('retired'))
+
+        # 3. 授权码提交后容器异常退出且未落盘凭据：recover / recover-status 停容器确认无文件后直接 retire，避免永久卡在 reconcile。
+        crash_op = '9' * 32
+        crash_driver = Mock()
+        crash_driver.status = 'running'
+        crash_buf = {'text': f'{pkce_url}\nPaste the authorization code (or full callback URL) and press Enter:\n'}
+        crash_driver.logs.side_effect = lambda **kw: crash_buf['text'].encode()
+        self.client.containers.run.return_value = crash_driver
+        self.client.containers.get.return_value = crash_driver
+        manager.start('', 9, 10, crash_op)
+        manager._send = Mock(side_effect=lambda *_: setattr(crash_driver, 'status', 'exited'))
+        with self.assertRaisesRegex(ValueError, 'AGY 原生认证仍待完成'):
+            manager.exchange(crash_op, 'transient-code')
+        self.assertEqual('code_pending', manager._read(manager._folder(crash_op) / 'state.json')['phase'])
+        retired_crash = manager.recover(crash_op, 9, 10, report_status=True)
+        self.assertIs(True, retired_crash.get('retired'))
+        self.assertEqual('retired', retired_crash.get('phase'))
+
+        # 4. 降级重授（账号切回 1.5.20）：正常 exchange 与重启后 recover 均显式输出 unified=False 以清标。
+        current_version['ver'] = CANDIDATE_VERSION
+        down_op = '8' * 32
+        down_folder = manager._folder(down_op)
+        down_folder.mkdir(mode=0o700)
+        atomic_json(down_folder / 'state.json', {
+            'kind': 'authorization', 'operation_id': down_op, 'created_at': time.time(),
+            'phase': 'reconcile', 'code_digest': 'digest-down', 'proxy_url': '',
+            'container': 'synthetic', 'account_id': 9, 'generation': 11,
+            'source_version': CANDIDATE_VERSION,
+        })
+        self.token_file(down_folder, document('consumer-rt-down'), unified=False)
+        manager.verify.reset_mock()
+        recovered_down = manager.recover(down_op, 9, 11)
+        self.assertIs(False, recovered_down['document']['unified'])
+
+        # 5. handle 校验：已有账号禁传 source_version；verify 仅新建且非 quota_only 允许 source_version；
+        #    start 版本解析失败时不创建操作目录。
+        with self.assertRaisesRegex(ValueError, 'AGY 管理输入无效'):
+            manager.handle('start', {'proxy_url': '', 'account_id': 9, 'generation': 12, 'source_version': '1.6.1'})
+        with self.assertRaisesRegex(ValueError, 'AGY 管理输入无效'):
+            manager.handle('verify', {'document': document(), 'proxy_url': '', 'account_id': 9, 'source_version': '1.6.1'})
+        with self.assertRaisesRegex(ValueError, 'AGY 管理输入无效'):
+            manager.handle('verify', {'document': document(), 'proxy_url': '', 'quota_only': True, 'source_version': '1.6.1'})
+        broken = AgyAuthManager(
+            self.client, self.data, self.data, 'synthetic-image', 'bridge',
+            source_version_lookup=Mock(side_effect=ValueError('AGY 账号内核版本待核对')),
+        )
+        broken_op = '7' * 32
+        with self.assertRaisesRegex(ValueError, 'AGY 账号内核版本待核对'):
+            broken.start('', 9, 12, broken_op)
+        self.assertFalse(broken._folder(broken_op).exists())
+
+    def test_unified_rt_refresh_and_import_route_via_161_slot_even_on_1520_account(self):
+        """Unified RT 在 1.5.20 账号上刷新与导入仍固定走 agy-1.6.1 + -unified/-unified-session 槽位并保留 unified=True；标准 RT 在 1.6.1 账号走常规槽位。@return 无。"""
+        dual_labels = {
+            'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256,
+            CANDIDATE_LABEL: 'agy_tui',
+            CANDIDATE_161_LABEL: 'agy_tui',
+        }
+        self.client.images.get.return_value = SimpleNamespace(labels=dual_labels)
+        manager = AgyAuthManager(
+            self.client, self.data, self.data, 'synthetic-image', 'bridge',
+            source_version_lookup=lambda account_id: CANDIDATE_VERSION if account_id == 15 else CANDIDATE_161_VERSION,
+        )
+        manager._stop = Mock()
+        manager.verify = Mock(return_value={'email_address': 'u15@example.test'})
+
+        unified_doc = {**document('rt-unified-15'), 'unified': True}
+        refresh_op = '6' * 32
+        ref_folder = manager._folder(refresh_op)
+
+        def fake_refresh_run(_image, cmd, **kwargs):
+            # 确认落盘到 -unified 与 -unified-session 且路由到 agy-1.6.1。
+            self.assertEqual(['--no-server', 'models'], cmd)
+            self.assertEqual((CANDIDATE_161_BINARY, CANDIDATE_161_SHA256),
+                             (kwargs['entrypoint'][-2], kwargs['entrypoint'][-1]))
+            self.assertTrue((ref_folder / 'home' / UNIFIED_TOKEN_PATH).is_file())
+            self.assertTrue((ref_folder / 'home' / UNIFIED_SESSION_MARKER).is_file())
+            self.assertFalse((ref_folder / 'home' / TOKEN_PATH).exists())
+            # 模拟 1.6.1 刷新后更新 AT 且省略 RT，验证原 RT 与 unified=True 均保留。
+            self.token_file(ref_folder, {
+                'auth_method': 'consumer',
+                'token': {'access_token': 'new-at-unified', 'expiry': '2099-02-01T00:00:00Z'},
+            }, unified=True)
+            d = Mock()
+            d.wait.return_value = {'StatusCode': 0}
+            return d
+
+        self.client.containers.run.side_effect = fake_refresh_run
+        refreshed = manager.refresh(refresh_op, 15, 1, unified_doc, '')
+        self.assertEqual('new-at-unified', refreshed['document']['token']['access_token'])
+        self.assertEqual('rt-unified-15', refreshed['document']['token']['refresh_token'])
+        self.assertIs(True, refreshed['document']['unified'])
+
+        # 2. 标准 consumer RT（无 unified）在 1.6.1 账号上刷新写常规 TOKEN_PATH，不建 -unified 槽位。
+        std_op = '5' * 32
+        std_folder = manager._folder(std_op)
+
+        def fake_std_run(_image, cmd, **kwargs):
+            self.assertEqual(['--no-server', 'models'], cmd)
+            self.assertTrue((std_folder / 'home' / TOKEN_PATH).is_file())
+            self.assertFalse((std_folder / 'home' / UNIFIED_TOKEN_PATH).exists())
+            self.assertFalse((std_folder / 'home' / UNIFIED_SESSION_MARKER).exists())
+            self.token_file(std_folder, document('rt-std-16'), unified=False)
+            d = Mock()
+            d.wait.return_value = {'StatusCode': 0}
+            return d
+
+        self.client.containers.run.side_effect = fake_std_run
+        std_refreshed = manager.refresh(std_op, 16, 1, document('rt-std-16'), '')
+        self.assertNotIn('unified', std_refreshed['document'])
+
+        # 3. P1-1：手工替换标准 RT（显式传 unified=False）导入到期刷新及中断后恢复，回执均须保留 unified=False 以确保网关重启对账清标。
+        imp_op = '4' * 32
+        imp_folder = manager._folder(imp_op)
+        expired_manual = {
+            'auth_method': 'consumer',
+            'unified': False,
+            'token': {'access_token': 'old-at', 'refresh_token': 'manual-rt-16', 'expiry': '2020-01-01T00:00:00Z'},
+        }
+
+        def fake_imp_run(_image, cmd, **kwargs):
+            self.assertTrue((imp_folder / 'home' / TOKEN_PATH).is_file())
+            self.assertFalse((imp_folder / 'home' / UNIFIED_TOKEN_PATH).exists())
+            self.token_file(imp_folder, document('manual-rt-16'), unified=False)
+            d = Mock()
+            d.wait.return_value = {'StatusCode': 0}
+            return d
+
+        self.client.containers.run.side_effect = fake_imp_run
+        imported = manager.prepare_import(imp_op, 16, 2, expired_manual, '')
+        self.assertIs(False, imported['document']['unified'])
+        # 模拟导入完成前中断并走 recover() 路径：同样保留 unified=False。
+        rec_state = manager._read(imp_folder / 'state.json')
+        rec_state['phase'] = 'reconcile'
+        atomic_json(imp_folder / 'state.json', rec_state)
+        recovered_imp = manager.recover(imp_op, 16, 2)
+        self.assertIs(False, recovered_imp['document']['unified'])
+
+    def test_161_non_tty_subprocess_two_step_stdin_roundtrip(self):
+        """在真实非 TTY 子进程 stdin/stdout 管道上验证 1.6.1 login --no-browser 的授权码 + 套餐号双次输入闭环。@return 无。"""
+        pkce_url = 'https://accounts.google.com/o/oauth2/auth?' + urlencode({
+            'client_id': 'synthetic-client', 'response_type': 'code',
+            'redirect_uri': 'https://antigravity.google/oauth-callback',
+            'scope': 'https://www.googleapis.com/auth/flexible-api',
+            'code_challenge': 'B' * 43, 'code_challenge_method': 'S256', 'state': 'st-subproc',
+        })
+        script = (
+            'import json, os, pathlib, sys\n'
+            f'url = {pkce_url!r}\n'
+            'print("Open this URL:", flush=True)\n'
+            'print(url, flush=True)\n'
+            'print("Paste the authorization code (or full callback URL) and press Enter:", flush=True)\n'
+            'code = sys.stdin.readline().strip()\n'
+            'assert code == "real-pipe-code", code\n'
+            'print("Select a plan for pipe@example.test:", flush=True)\n'
+            'print("  1. g1-pro-tier", flush=True)\n'
+            'print("Enter plan number (1-1, or q to cancel):", flush=True)\n'
+            'plan = sys.stdin.readline().strip()\n'
+            'assert plan == "1", plan\n'
+            'home = pathlib.Path(os.environ["FAKE_HOME"])\n'
+            'tok = home / ".gemini/antigravity-cli/antigravity-oauth-token-unified"\n'
+            'tok.parent.mkdir(parents=True, exist_ok=True)\n'
+            'tok.write_text(json.dumps({"auth_method":"consumer","unified":True,"token":{'
+            '"access_token":"pipe-at","refresh_token":"pipe-rt","expiry":"2099-03-01T00:00:00Z"}}))\n'
+            'tok.chmod(0o600)\n'
+            'os.chown(tok, 1001, 1001)\n'
+        )
+        captured_out = bytearray()
+        proc_holder: dict = {}
+
+        class PipeContainer:
+            status = 'running'
+
+            def __init__(self, p):
+                self.proc = p
+
+                def reader():
+                    fd = p.stdout.fileno()
+                    while True:
+                        chunk = os.read(fd, 4096)
+                        if not chunk:
+                            break
+                        captured_out.extend(chunk)
+
+                Thread(target=reader, daemon=True).start()
+
+            def logs(self, **_kw):
+                return bytes(captured_out)
+
+            def reload(self):
+                if self.proc.poll() is not None:
+                    self.status = 'exited'
+
+        manager = AgyAuthManager(self.client, self.data, self.data, 'synthetic-image', 'bridge')
+        manager._stop = Mock()
+        manager.verify = Mock(return_value={'email_address': 'pipe@example.test'})
+
+        def launch_pipe(folder, state, *, interactive, document=None, native_args=None):
+            self.assertFalse(interactive)
+            self.assertEqual(['login', '--no-browser'], native_args)
+            home = folder / 'home'
+            home.mkdir(mode=0o700, exist_ok=True)
+            p = subprocess.Popen(
+                [sys.executable, '-c', script],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                env={**os.environ, 'FAKE_HOME': str(home)},
+            )
+            c = PipeContainer(p)
+            proc_holder['container'] = c
+            state['container'] = 'pipe-container'
+            atomic_json(folder / 'state.json', state)
+            self.client.containers.get.return_value = c
+            return c
+
+        def send_pipe(container, payload: bytes):
+            container.proc.stdin.write(payload)
+            container.proc.stdin.flush()
+
+        manager._launch = launch_pipe
+        manager._send = send_pipe
+        try:
+            started = manager.handle('start', {'proxy_url': '', 'account_id': None, 'generation': None, 'source_version': '1.6.1'})
+            self.assertEqual(pkce_url, started['auth_url'])
+            res = manager.exchange(started['session_id'], 'real-pipe-code')
+            self.assertEqual('pipe-at', res['document']['token']['access_token'])
+            self.assertEqual('pipe-rt', res['document']['token']['refresh_token'])
+            self.assertIs(True, res['document']['unified'])
+            self.assertEqual(0, proc_holder['container'].proc.wait(timeout=5))
+        finally:
+            c = proc_holder.get('container')
+            if c:
+                if c.proc.poll() is None:
+                    c.proc.kill()
+                    c.proc.wait(timeout=5)
+                if c.proc.stdin:
+                    c.proc.stdin.close()
+                if c.proc.stdout:
+                    c.proc.stdout.close()
+
 
 
 if __name__ == '__main__':

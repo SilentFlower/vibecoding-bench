@@ -37,6 +37,17 @@ CANDIDATE_161_LABEL = 'vibebench.agy-runtime-161-candidates'
 TUI_BACKEND = 'agy_tui'
 CANDIDATE_BACKENDS = TUI_BACKEND
 TOKEN_PATH = Path('.gemini/antigravity-cli/antigravity-oauth-token')
+UNIFIED_TOKEN_PATH = Path('.gemini/antigravity-cli/antigravity-oauth-token-unified')
+UNIFIED_SESSION_MARKER = Path('.gemini/antigravity-cli/antigravity-oauth-token-unified-session')
+EXCHANGE_MULTI_PLAN_ERROR = 'AGY 账号关联多个套餐，暂不支持自动选择'
+EXCHANGE_NO_PLAN_ERROR = 'AGY 账号暂无可用 Antigravity 套餐'
+EXCHANGE_INVALID_GRANT_ERROR = 'AGY 原生授权码已被拒绝，请重新获取'
+EXCHANGE_CLIENT_ERRORS = frozenset({
+    EXCHANGE_MULTI_PLAN_ERROR,
+    EXCHANGE_NO_PLAN_ERROR,
+    EXCHANGE_INVALID_GRANT_ERROR,
+})
+_PLAN_PROMPT_PATTERN = re.compile(r'Enter plan number \(1-(\d+), or q to cancel\):')
 TTL_SECONDS = 1800
 USER_STATUS_RPC_BUDGET_SECONDS = 20.0
 
@@ -166,6 +177,7 @@ def native_document(value: dict, *, require_refresh: bool = True) -> dict:
     """校验固定原版的私有凭据。@param value 原生对象。@param require_refresh 是否要求RT。@return 独立副本。"""
     token = value.get('token') if isinstance(value, dict) else None
     if (not isinstance(token, dict) or value.get('auth_method') != 'consumer'
+            or ('unified' in value and type(value['unified']) is not bool)
             or not isinstance(token.get('access_token'), str) or not token['access_token'].strip()
             or len(token['access_token']) > 16384):
         raise ValueError('AGY 凭据结构无效')
@@ -333,6 +345,9 @@ SAFE_ERROR_MESSAGES = frozenset({
     'AGY 原授权码回执不符',
     'AGY 原授权操作待核对',
     'AGY 原生认证仍待完成，请查询原会话',
+    EXCHANGE_MULTI_PLAN_ERROR,
+    EXCHANGE_NO_PLAN_ERROR,
+    EXCHANGE_INVALID_GRANT_ERROR,
     'AGY 访问凭据有效期不足',
     'AGY 账号状态服务未就绪',
     'AGY 已认证状态读取失败',
@@ -548,7 +563,7 @@ class AgyAuthManager:
             os.close(directory)
         with os.fdopen(descriptor, 'rb') as stream:
             info = os.fstat(stream.fileno())
-            expected_uid = 1001 if path.name == TOKEN_PATH.name else os.geteuid()
+            expected_uid = 1001 if path.name in (TOKEN_PATH.name, UNIFIED_TOKEN_PATH.name) else os.geteuid()
             if not S_ISREG(info.st_mode) or info.st_uid != expected_uid or info.st_mode & 0o077 or info.st_size > 2 * 1024 * 1024:
                 raise ValueError('AGY 私有材料权限或大小无效')
             value = json.loads(stream.read(2 * 1024 * 1024 + 1))
@@ -629,16 +644,18 @@ class AgyAuthManager:
             raise ValueError('AGY 原生进程归属不符')
         container.remove(force=True)
 
-    def _resolve_source_version(self, state: dict) -> str:
+    def _resolve_source_version(self, state: dict, *, document: dict | None = None) -> str:
         """解析本次管理操作应使用的原厂 CLI 版本。
-        OAuth 授权在双内核过渡期固定走 1.5.20，保证签发双向兼容的 consumer 凭据以支持无损回滚；
-        查用量、查模型/核验、令牌刷新与导入跟随账号当前生效内核版本（1.5.20 / 1.6.1），
-        已登记账号无法核实内核版本时直接 fail-closed 报错，绝不静默降级覆盖目录。
+        Unified RT（unified=True）的刷新/导入固定由 1.6.1 执行（即使账号运行时已切回 1.5.20-v2）；
+        其余管理操作（含已有账号 OAuth 重授、查用量、查模型/核验、标准 consumer 刷新/导入）跟随账号当前生效内核版本，
+        已登记账号无法核实内核版本时直接 fail-closed 报错；新建账号缺省使用 1.5.20。
         @param state 当前操作状态。
+        @param document 可选待处理凭据文档。
         @return 已核验的现役原生版本号。
         """
-        if state.get('kind') == 'authorization':
-            return CANDIDATE_VERSION
+        if state.get('kind') in ('refresh', 'import') and (
+                (document or {}).get('unified') is True or state.get('unified') is True):
+            return CANDIDATE_161_VERSION
         pinned = state.get('source_version')
         if isinstance(pinned, str) and pinned in ACTIVE_TUI_SOURCES:
             return pinned
@@ -654,7 +671,7 @@ class AgyAuthManager:
 
     def _launch(self, folder: Path, state: dict, *, interactive: bool, document: dict | None = None, native_args: list[str] | None = None):
         """按账号目标内核版本启动固定身份的原生进程，镜像标签及完整执行体均核验。"""
-        source_version = self._resolve_source_version(state)
+        source_version = self._resolve_source_version(state, document=document)
         expected_sha256, _, binary, required_label = ACTIVE_TUI_SOURCES[source_version]
         image = self.client.images.get(self.image)
         labels = image.labels or {}
@@ -668,7 +685,22 @@ class AgyAuthManager:
         account_id = state.get('account_id')
         self._seed_profile(home, account_id)
         if document is not None:
-            atomic_json(home / TOKEN_PATH, document)
+            use_unified_slot = (
+                document.get('unified') is True
+                and source_version == CANDIDATE_161_VERSION
+                and state.get('kind') in ('refresh', 'import')
+            )
+            if use_unified_slot:
+                # 1.6.1 刷新 Unified RT 需要同时存在 -unified 凭据与 -unified-session 空标记文件。
+                atomic_json(home / UNIFIED_TOKEN_PATH, document)
+                marker = home / UNIFIED_SESSION_MARKER
+                marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                marker.write_bytes(b'')
+                marker.chmod(0o600)
+            else:
+                written = copy.deepcopy(document)
+                written.pop('unified', None)
+                atomic_json(home / TOKEN_PATH, written)
         for path in [home, workspace, *home.rglob('*')]:
             if path.is_symlink():
                 raise ValueError('AGY 私有目录包含链接')
@@ -719,13 +751,15 @@ class AgyAuthManager:
             connection.close()
 
     def start(self, proxy_url: str, account_id: int | None, generation: int | None,
-              operation_id: str | None = None) -> dict:
-        """生成原生 OOB 链接。@param proxy_url 授权线路。@param account_id 原账号。@param generation 原代次。@param operation_id 网关预占身份。@return 会话及链接。"""
+              operation_id: str | None = None, *, source_version: str | None = None) -> dict:
+        """生成原生 OOB 链接。@param proxy_url 授权线路。@param account_id 原账号。@param generation 原代次。@param operation_id 网关预占身份。@param source_version 可选新建账号原生版本。@return 会话及链接。"""
         if (account_id is None) != (generation is None) or (account_id is not None and
                 (type(account_id) is not int or account_id < 1 or type(generation) is not int or generation < 1)):
             raise ValueError('AGY 授权目标无效')
         if operation_id is not None and (account_id is None or not isinstance(operation_id, str)):
             raise ValueError('AGY 授权预占身份无效')
+        if source_version is not None and (account_id is not None or source_version not in ACTIVE_TUI_SOURCES):
+            raise ValueError('AGY 管理输入无效')
         identity = operation_id if operation_id is not None else uuid.uuid4().hex
         folder = self._folder(identity)
         with ExitStack() as operation:
@@ -738,33 +772,54 @@ class AgyAuthManager:
                     previous = self._read(folder / 'state.json')
                     if (previous.get('kind') == 'authorization' and previous.get('phase') == 'authorizing'
                             and previous.get('account_id') == account_id and previous.get('generation') == generation
-                            and previous.get('proxy_url') == proxy_url):
+                            and previous.get('proxy_url') == proxy_url
+                            and (source_version is None or previous.get('source_version') == source_version)):
                         return {'session_id': identity, 'auth_url': previous['auth_url']}
                     raise ValueError('AGY 原授权操作已结束或归属已变化')
                 active = sum(self._read(path).get('phase') in ('starting', 'authorizing', 'code_pending')
                     for path in self.root.glob('*/state.json'))
                 if active >= 8:
                     raise ValueError('AGY 授权会话已满')
+                # 在建目录前完成内核版本解析，避免已有账号版本核对失败后留下空目录或脏状态。
+                resolved_version = self._resolve_source_version({
+                    'kind': 'authorization',
+                    'account_id': account_id,
+                    **({'source_version': source_version} if source_version is not None else {}),
+                })
                 folder.mkdir(mode=0o700)
                 state = {'kind': 'authorization', 'operation_id': identity, 'phase': 'starting',
-                    'created_at': time.time(), 'proxy_url': proxy_url, 'account_id': account_id, 'generation': generation}
+                    'created_at': time.time(), 'proxy_url': proxy_url, 'account_id': account_id, 'generation': generation,
+                    'source_version': resolved_version}
                 atomic_json(folder / 'state.json', state)
             return self._start_authorization(folder, state)
 
     def _start_authorization(self, folder: Path, state: dict) -> dict:
         """启动同一预占会话，整个调用保持操作锁。"""
         selected = False
+        is_unified = state.get('source_version') == CANDIDATE_161_VERSION
         try:
-            container = self._launch(folder, state, interactive=True)
+            if is_unified:
+                container = self._launch(folder, state, interactive=False, native_args=['login', '--no-browser'])
+            else:
+                container = self._launch(folder, state, interactive=True)
             deadline = time.monotonic() + 25
             while time.monotonic() < deadline:
                 screen = container.logs(tail=160).decode(errors='replace')[-131072:]
                 url = authorization_url(screen)
-                if url:
+                if url and (not is_unified or 'Paste the authorization code' in screen):
                     state.update(phase='authorizing', auth_url=url)
                     atomic_json(folder / 'state.json', state)
                     return {'session_id': state['operation_id'], 'auth_url': url}
-                if not selected and 'Select login method:' in screen and '1. Google OAuth' in screen:
+                if is_unified:
+                    reload_fn = getattr(container, 'reload', None)
+                    if callable(reload_fn):
+                        try:
+                            reload_fn()
+                        except Exception:
+                            pass
+                    if getattr(container, 'status', None) == 'exited':
+                        break
+                elif not selected and 'Select login method:' in screen and '1. Google OAuth' in screen:
                     self._send(container, b'\r')
                     selected = True
                 time.sleep(.1)
@@ -786,7 +841,11 @@ class AgyAuthManager:
                     atomic_json(folder / 'state.json', state)
                     return {'cancelled': False, 'phase': 'reconcile'}
                 self._stop(state)
-                state['phase'] = 'reconcile' if state.get('code_digest') else 'cancelled'
+                token_path = UNIFIED_TOKEN_PATH if state.get('source_version') == CANDIDATE_161_VERSION else TOKEN_PATH
+                if state.get('phase') == 'failed' and not (folder / 'home' / token_path).exists():
+                    state['phase'] = 'cancelled'
+                else:
+                    state['phase'] = 'reconcile' if state.get('code_digest') else 'cancelled'
                 atomic_json(folder / 'state.json', state)
             else:
                 raise ValueError('AGY 原授权操作归属无效')
@@ -838,27 +897,82 @@ class AgyAuthManager:
                 return self._read(folder / 'result.json')
             if state['phase'] not in ('authorizing', 'code_pending') or state.get('code_digest', digest) != digest:
                 raise ValueError('AGY 原授权操作待核对')
+            source_version = state.get('source_version') or CANDIDATE_VERSION
+            is_unified = source_version == CANDIDATE_161_VERSION
+            token_file = folder / 'home' / (UNIFIED_TOKEN_PATH if is_unified else TOKEN_PATH)
+            container = None
             if state['phase'] == 'authorizing':
                 state.update(phase='code_pending', code_digest=digest)
                 atomic_json(folder / 'state.json', state)
                 container = self.client.containers.get(state['container'])
-                self._send(container, b'\x1b[200~' + code.strip().encode() + b'\x1b[201~\r')
+                if is_unified:
+                    self._send(container, code.strip().encode() + b'\n')
+                else:
+                    self._send(container, b'\x1b[200~' + code.strip().encode() + b'\x1b[201~\r')
+            elif is_unified and state.get('container'):
+                try:
+                    container = self.client.containers.get(state['container'])
+                except Exception:
+                    container = None
+            plan_selected = False
             deadline = time.monotonic() + 45
             while time.monotonic() < deadline:
-                path = folder / 'home' / TOKEN_PATH
-                if path.exists():
-                    document = native_document(self._read(path))
+                if token_file.exists():
+                    document = native_document(self._read(token_file))
+                    # 显式写入布尔值，确保 1.6.1 升标与 1.5.20 降级重授在正常提交与重启对账路径保持完全一致。
+                    document['unified'] = is_unified
                     self._stop(state)
                     self._sync_profile(folder / 'home', state.get('account_id'))
                     # 授权成功以同线路的已认证身份为准，目录由账号管理流程另行读取。
                     verified = self.verify(document, state['proxy_url'], identity_only=True,
-                        account_id=state.get('account_id'))
+                        account_id=state.get('account_id'), source_version=source_version)
                     # 对账读取同一份核验回执，避免依赖重启后丢失的网关会话。
                     result = {'document': document, **verified, 'proxy_url': state['proxy_url']}
                     atomic_json(folder / 'result.json', result)
                     state['phase'] = 'completed'
                     atomic_json(folder / 'state.json', state)
                     return result
+                if is_unified and container is not None:
+                    screen = container.logs(tail=160).decode(errors='replace')[-131072:]
+                    match = _PLAN_PROMPT_PATTERN.search(screen)
+                    if match and not plan_selected:
+                        plan_count = int(match.group(1))
+                        if plan_count == 1:
+                            self._send(container, b'1\n')
+                            plan_selected = True
+                        else:
+                            try:
+                                self._send(container, b'q\n')
+                            except Exception:
+                                pass
+                            self._stop(state)
+                            if token_file.exists():
+                                continue
+                            state['phase'] = 'failed'
+                            atomic_json(folder / 'state.json', state)
+                            raise ValueError(EXCHANGE_MULTI_PLAN_ERROR)
+                    reload_fn = getattr(container, 'reload', None)
+                    if callable(reload_fn):
+                        try:
+                            reload_fn()
+                        except Exception:
+                            pass
+                    if getattr(container, 'status', None) == 'exited':
+                        if token_file.exists():
+                            continue
+                        final_screen = container.logs(tail=160).decode(errors='replace')[-131072:]
+                        lower = final_screen.lower()
+                        if 'no plan found for this account' in lower:
+                            self._stop(state)
+                            state['phase'] = 'failed'
+                            atomic_json(folder / 'state.json', state)
+                            raise ValueError(EXCHANGE_NO_PLAN_ERROR)
+                        if 'invalid_grant' in lower:
+                            self._stop(state)
+                            state['phase'] = 'failed'
+                            atomic_json(folder / 'state.json', state)
+                            raise ValueError(EXCHANGE_INVALID_GRANT_ERROR)
+                        break
                 time.sleep(.1)
             raise ValueError('AGY 原生认证仍待完成，请查询原会话')
 
@@ -1097,11 +1211,15 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 raise ValueError('AGY 原刷新结果待对账')
             # 在建目录与落盘状态前先完成内核版本解析；未启动原厂写者时的前置失败不留 reconcile 残局，
             # 后续 recover-status 可直接产出 not_started/retired 证明解除网关门禁。
-            source_version = self._resolve_source_version({'kind': 'refresh', 'account_id': account_id})
+            is_unified = document.get('unified') is True
+            source_version = self._resolve_source_version(
+                {'kind': 'refresh', 'account_id': account_id, 'unified': is_unified},
+                document=document,
+            )
             folder.mkdir(mode=0o700)
             state = {'kind': 'refresh', 'operation_id': identity, 'account_id': account_id, 'generation': generation,
                 'phase': 'pending', 'created_at': time.time(), 'proxy_url': proxy_url, 'request_digest': fingerprint,
-                'source_version': source_version}
+                'source_version': source_version, 'unified': is_unified}
             atomic_json(folder / 'state.json', state)
             # 只在唯一管理副本设置到期，强制原生刷新；权威数据库和在途 AT 保持原值。
             atomic_json(folder / 'input.json', document)
@@ -1133,7 +1251,7 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 self._sync_profile(folder / 'home', account_id)
                 stage = 'credential_file'
                 try:
-                    updated = self._refresh_document(folder)
+                    updated = self._refresh_document(folder, state)
                 except (OSError, ValueError):
                     if explicit_rejection:
                         stage, status = 'refresh', 'reauthorization_required'
@@ -1189,7 +1307,7 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
             if state.get('recovery_status') == 'reauthorization_required':
                 status = 'reauthorization_required'
                 raise ValueError('AGY OAuth 明确拒绝原刷新')
-            document = self._refresh_document(folder)
+            document = self._refresh_document(folder, state)
             expiry = datetime.fromisoformat(document['token']['expiry'].replace('Z', '+00:00')).timestamp()
             stage = 'credential_expiry'
             if expiry <= time.time() + 60:
@@ -1208,11 +1326,25 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
             return {key: state[key] for key in ('operation_id', 'account_id', 'generation',
                 'first_failure', 'recovery_status')} | {'expires_at': int(expiry) if expiry else None}
 
-    def _refresh_document(self, folder: Path) -> dict:
-        """优先保留已落盘的新 RT，原生省略时沿用原操作输入。"""
-        value = self._read(folder / 'home' / TOKEN_PATH)
+    def _refresh_document(self, folder: Path, state: dict | None = None) -> dict:
+        """优先保留已落盘的新 RT，原生省略时沿用原操作输入；保留 Unified 槽位标记及手工替换 RT 的显式 unified=False 清标。"""
+        unified_path = folder / 'home' / UNIFIED_TOKEN_PATH
+        use_unified = bool((state or {}).get('unified') is True) or unified_path.exists()
+        value = self._read(unified_path if use_unified else folder / 'home' / TOKEN_PATH)
+        original_input = None
+        if use_unified:
+            value['unified'] = True
+        else:
+            try:
+                original_input = self._read(folder / 'input.json')
+            except FileNotFoundError:
+                original_input = None
+            if isinstance(original_input, dict) and original_input.get('unified') is False:
+                value['unified'] = False
         if isinstance(value.get('token'), dict) and 'refresh_token' not in value['token']:
-            value['token']['refresh_token'] = self._read(folder / 'input.json')['token']['refresh_token']
+            if original_input is None:
+                original_input = self._read(folder / 'input.json')
+            value['token']['refresh_token'] = original_input['token']['refresh_token']
         return native_document(value)
 
     def prepare_import(self, identity: str, account_id: int, generation: int, document: dict, proxy_url: str) -> dict:
@@ -1229,11 +1361,15 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                     raise ValueError('AGY 原导入操作待核对')
                 return self._read(folder / 'result.json')
             # 导入前置版本解析在落盘状态前执行，避免原厂写者未启动就进入人工对账。
-            source_version = self._resolve_source_version({'kind': 'import', 'account_id': account_id})
+            is_unified = document.get('unified') is True
+            source_version = self._resolve_source_version(
+                {'kind': 'import', 'account_id': account_id, 'unified': is_unified},
+                document=document,
+            )
             folder.mkdir(mode=0o700)
             state = dict(kind='import', operation_id=identity, account_id=account_id, generation=generation,
                 phase='pending', created_at=time.time(), proxy_url=proxy_url, request_digest=fingerprint,
-                source_version=source_version)
+                source_version=source_version, unified=is_unified)
             atomic_json(folder / 'state.json', state)
             atomic_json(folder / 'input.json', document)
             try:
@@ -1245,7 +1381,7 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                     container = self._launch(folder, state, interactive=False, document=pending, native_args=['models'])
                     if container.wait(timeout=45).get('StatusCode') != 0:
                         raise ValueError('AGY 候选线路刷新未完成')
-                    document = self._refresh_document(folder)
+                    document = self._refresh_document(folder, state)
                     self._stop(state)
                     self._sync_profile(folder / 'home', account_id)
                 outcome = {'document': document, **self.verify(document, proxy_url, account_id=account_id), 'proxy_url': proxy_url}
@@ -1287,6 +1423,8 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                     if result.get('proxy_url', state['proxy_url']) != state['proxy_url']:
                         raise ValueError('AGY 原授权回执线路不符')
                     result['proxy_url'] = state['proxy_url']
+                    if isinstance(result.get('document'), dict):
+                        result['document'].setdefault('unified', state.get('source_version') == CANDIDATE_161_VERSION)
                 return result | {'operation_id': identity, 'account_id': account_id, 'generation': generation}
             if state['kind'] == 'refresh':
                 result = self._recover_refresh(folder, state)
@@ -1306,11 +1444,22 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
             # 先结束原唯一 RT 进程，再核对已原子保存的当前材料；恢复仅使用 AT。
             self._stop(state)
             if state['kind'] == 'import':
-                document = self._refresh_document(folder) if (folder / 'home' / TOKEN_PATH).exists() else native_document(self._read(folder / 'input.json'))
+                refreshed_slot = UNIFIED_TOKEN_PATH if state.get('unified') is True else TOKEN_PATH
+                document = (self._refresh_document(folder, state)
+                            if (folder / 'home' / refreshed_slot).exists()
+                            else native_document(self._read(folder / 'input.json')))
+                verified = self.verify(document, state['proxy_url'], identity_only=False, account_id=account_id)
             else:
-                document = self._refresh_document(folder) if state['kind'] == 'refresh' else native_document(self._read(folder / 'home' / TOKEN_PATH))
-            verified = self.verify(document, state['proxy_url'], identity_only=state['kind'] == 'authorization',
-                account_id=account_id)
+                source_version = state.get('source_version') or CANDIDATE_VERSION
+                is_unified = source_version == CANDIDATE_161_VERSION
+                token_file = folder / 'home' / (UNIFIED_TOKEN_PATH if is_unified else TOKEN_PATH)
+                if not token_file.exists():
+                    # 授权流程从未消费账号原有 RT；写者已退出且确认未落盘新凭据时直接退役解封，避免永久锁死在 reconcile。
+                    return self._retire_locked(folder, identity, account_id, generation)
+                document = native_document(self._read(token_file))
+                document['unified'] = is_unified
+                verified = self.verify(document, state['proxy_url'], identity_only=True,
+                    account_id=account_id, source_version=source_version)
             outcome = {'document': document, **verified, 'proxy_url': state['proxy_url'], 'account_id': account_id,
                 'generation': generation, 'operation_id': identity}
             atomic_json(folder / 'result.json', outcome)
@@ -1347,6 +1496,10 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
             fields = fields | {'replace_proxy'}
         if action == 'start' and 'operation_id' in value and value.get('account_id') is not None:
             fields = fields | {'operation_id'}
+        if action == 'start' and 'source_version' in value:
+            if value.get('account_id') is not None or value['source_version'] not in ACTIVE_TUI_SOURCES:
+                raise ValueError('AGY 管理输入无效')
+            fields = fields | {'source_version'}
         if action == 'verify':
             if 'account_id' in value:
                 if type(value['account_id']) is not int or value['account_id'] < 1:
@@ -1356,12 +1509,18 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 if type(value['quota_only']) is not bool:
                     raise ValueError('AGY 管理输入无效')
                 fields = fields | {'quota_only'}
+            if 'source_version' in value:
+                if ('account_id' in value or value.get('quota_only') is True
+                        or value['source_version'] not in ACTIVE_TUI_SOURCES):
+                    raise ValueError('AGY 管理输入无效')
+                fields = fields | {'source_version'}
         if set(value) != fields:
             raise ValueError('AGY 管理输入无效')
         if 'proxy_url' in value and (not isinstance(value['proxy_url'], str) or len(value['proxy_url']) > 8192 or any(ord(c) < 32 for c in value['proxy_url'])):
             raise ValueError('AGY 代理配置无效')
         if action == 'start':
-            return self.start(value['proxy_url'], value['account_id'], value['generation'], value.get('operation_id'))
+            return self.start(value['proxy_url'], value['account_id'], value['generation'],
+                value.get('operation_id'), source_version=value.get('source_version'))
         if action == 'exchange':
             return self.exchange(value['session_id'], value['code'])
         if action == 'cancel':
@@ -1371,7 +1530,8 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 return self.quota(value['document'], value['proxy_url'], account_id=value.get('account_id'))
             if 'account_id' in value:
                 return self.verify(value['document'], value['proxy_url'], include_quota=True, account_id=value['account_id'])
-            return self.verify(value['document'], value['proxy_url'], include_quota=True)
+            return self.verify(value['document'], value['proxy_url'], include_quota=True,
+                source_version=value.get('source_version'))
         if action == 'refresh':
             return self.refresh(value['operation_id'], value['account_id'], value['generation'], value['document'], value['proxy_url'])
         if action == 'retire':

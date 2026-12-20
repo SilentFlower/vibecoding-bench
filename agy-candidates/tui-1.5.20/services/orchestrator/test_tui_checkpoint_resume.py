@@ -973,3 +973,101 @@ class CheckpointTests(TestCase):
             )
             self.assertEqual(diag_text.get('checkpoint_resume'), 'upgrade')
             self.assertIsNone(self.actors[-1].seed)
+
+    def test_remote_compaction_reinject_puts_cwd_and_lazy_hints_before_large_reminder(self) -> None:
+        """远程压缩触发中途补注时，紧凑的 client_cwd_hint 与 LAZY_TOOL_HINT 必须排在长 tool_reminder 之前并落入 MCP 回包头部 4KB。@return 无。"""
+        from agy_runtime import tui_caller_tools
+
+        large_extension = '\n\n<system-reminder>\n' + ('LONG-PROJECT-RULES-' * 1500) + '\n</system-reminder>'
+        self.assertGreater(len(large_extension.encode()), 25_000)
+        active_cwd = '/workspace/flower-compaction'
+        # 构造真实超预算的懒加载工具定义，自然触发 has_lazy_tools == True。
+        big_desc = '说明' * 800
+        tools = [TOOL] + [
+            {'name': f'LazyTool{i}', 'description': big_desc,
+             'parameters': {'type': 'object', 'properties': {'arg': {'type': 'string', 'description': big_desc}}}}
+            for i in range(12)
+        ]
+        normalized_tools = interactive.tool_definitions({'tools': [{'functionDeclarations': tools}]})
+        self.assertTrue(tui_caller_tools.has_lazy_tools(normalized_tools))
+
+        captured_results = []
+        original_ask = FixtureActor.ask
+
+        def ask_with_checkpoint(actor, prompt, until, cancelled, *, before_write, **options):
+            answer = original_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+            if answer.get('calls'):
+                # 模拟工具轮中途原厂执行远程压缩，checkpoint_step 晚于首轮注入步骤。
+                answer['checkpoint_step'] = answer['step'] + 5
+            return answer
+
+        def capture_resume(actor, results, until, cancelled, *, on_delivered, **options):
+            captured_results.append(deepcopy(results))
+            return actor.ask('继续', until, cancelled, before_write=on_delivered)
+
+        head = [{'role': 'user', 'parts': [{'text': '读取'}, {'text': large_extension}]}]
+        pending = [*head, {'role': 'model', 'parts': [{'functionCall': CALL}]}, REPLY]
+        parent = self._submission(head, messages=True, tools=True, client_cwd=active_cwd, extension=1)
+        parent['body']['tools'] = [{'functionDeclarations': tools}]
+        parent['system_prompt_policy'] = {**system_prompt.default_policy(), 'use_native_defaults': True}
+        child = self._submission(pending, messages=True, tools=True, client_cwd=active_cwd, extension=1)
+        child['body']['tools'] = [{'functionDeclarations': tools}]
+        child['system_prompt_policy'] = {**system_prompt.default_policy(), 'use_native_defaults': True}
+        child.update(previous_tool_attempt=parent['request_id'], previous_tool_revision=self.revision,
+                     credential_snapshot=deepcopy(parent['credential_snapshot']))
+
+        control = dict(request_id=str(uuid4()), previous_request_id=parent['request_id'], api_token_id=3,
+                       body=deepcopy(child['body']))
+
+        emit = self.owner.emit
+        submitted_child = False
+
+        def on_event(kind, req=None, **data):
+            nonlocal submitted_child
+            emit(kind, req, **data)
+            if not submitted_child and data.get('event', {}).get('native_tool_pending'):
+                submitted_child = True
+                self.owner.finish_tools(control, Event())
+                self.owner.submit(child)
+
+        with patch.object(system_prompt, '_rule', return_value=({}, 'a' * 64)), \
+                patch.object(tui_supervisor, 'MCP_HOT_WAIT_SECONDS', 5), \
+                patch.object(self.owner, 'emit', on_event), \
+                patch.object(FixtureActor, 'ask', ask_with_checkpoint), \
+                patch.object(FixtureActor, 'resume_tools', capture_resume):
+            self.owner.submit(parent)
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if kind == 'rejected':
+                    self.fail(f'unexpected rejected: {req} {data}')
+                if req == child['request_id'] and kind == 'job_finalized':
+                    self.assertEqual(data.get('status'), 'completed', data)
+                    break
+
+        self.assertEqual(len(captured_results), 1)
+        delivered_results = captured_results[0]
+        self.assertEqual(len(delivered_results), 1)
+        self.assertIn('system_reminder', delivered_results[0])
+
+        # 通过真实 CallerTools.deliver() 序列化出 MCP reply JSON，验证最终发往原厂工具层的字节序与位置。
+        caller = tui_caller_tools.CallerTools(self.root, normalized_tools)
+        self.addCleanup(caller.close)
+        call_file = caller.folder / 'call-001.json'
+        call_file.write_text('{}', encoding='utf-8')
+        caller.batch = {'calls': [CALL], 'bound': {0: call_file}, 'results': None}
+        caller.accept(delivered_results)
+        caller.deliver()
+        reply_payload = json.loads((caller.folder / 'reply-001.json').read_bytes())
+        self.assertNotIn('structuredContent', reply_payload)
+        first_text = reply_payload['content'][0]['text']
+        cwd_text = interactive.client_cwd_hint(active_cwd)
+        lazy_text = interactive.LAZY_TOOL_HINT.strip()
+        cwd_pos = first_text.find(cwd_text)
+        lazy_pos = first_text.find(lazy_text)
+        rem_pos = first_text.find('LONG-PROJECT-RULES-')
+        self.assertGreaterEqual(cwd_pos, 0)
+        self.assertGreater(lazy_pos, cwd_pos)
+        self.assertGreater(rem_pos, lazy_pos)
+        # 两条紧凑纠偏指引的结束偏移均必须落在原厂 10KB 截断保留的头部 4KB 窗口内。
+        self.assertLess(len(first_text[:lazy_pos + len(lazy_text)].encode('utf-8')), 4096)
+

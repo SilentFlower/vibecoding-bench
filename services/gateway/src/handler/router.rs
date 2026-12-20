@@ -747,6 +747,8 @@ struct CreateAccountRequest {
     client_system_prompt_policy: Option<ClientSystemPromptPolicy>,
     agy_gif_frames_enabled: Option<bool>,
     agy_disable_safety_filtering: Option<bool>,
+    agy_oauth_unified: Option<bool>,
+    agy_kernel_preset: Option<String>,
     cli_identity: Option<CliIdentityImport>,
     credential_ownership: Option<CredentialOwnershipInput>,
     name: Option<String>,
@@ -925,6 +927,12 @@ async fn runtime_account_config(
             "auth_type":account.auth_type,"status":account.status,"email":account.email,"concurrency":account.concurrency,
             "work_enabled":work.work_enabled,"api_accepting":work.api_accepting,
             "request_backend":"agy159","credential_state":state.account_svc.agy_state(id).await?});
+        if let Some(preset) = account.usage_data["initial_kernel_preset"]
+            .as_str()
+            .filter(|value| matches!(*value, "1.5.20-v2" | "1.6.1-v2"))
+        {
+            configuration["initial_kernel_preset"] = json!(preset);
+        }
         if let Some(operation) = query.capacity_operation {
             configuration["capacity_edit_active"] =
                 json!(state.account_svc.agy_capacity_edit_active(id, &operation));
@@ -1435,6 +1443,18 @@ async fn create_account(
     if platform != "antigravity" && req.agy_disable_safety_filtering == Some(true) {
         return Err(AppError::BadRequest("原生安全开关仅适用于 AGY 账号".into()));
     }
+    if platform != "antigravity"
+        && (req.agy_oauth_unified.is_some() || req.agy_kernel_preset.is_some())
+    {
+        return Err(AppError::BadRequest("AGY OAuth 选项仅适用于 AGY 账号".into()));
+    }
+    if let Some(preset) = req.agy_kernel_preset.as_deref()
+        && !matches!(preset, "1.5.20-v2" | "1.6.1-v2")
+    {
+        return Err(AppError::BadRequest(
+            "初始请求内核预设仅支持 1.5.20-v2 或 1.6.1-v2".into(),
+        ));
+    }
     if platform == "antigravity" && req.tui_cli_version.is_some() {
         return Err(AppError::BadRequest("V2 CLI 版本仅适用于 Claude 账号".into()));
     }
@@ -1572,7 +1592,20 @@ async fn create_account(
         upstream_session_refresh_policy: req
             .upstream_session_refresh_policy
             .unwrap_or_else(|| DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY.to_string()),
-        usage_data: serde_json::json!({}),
+        usage_data: {
+            let mut usage = serde_json::json!({});
+            if platform == "antigravity" {
+                if req.agy_oauth_unified == Some(true) {
+                    usage["platform"] = json!("antigravity");
+                    usage["oauth_unified"] = json!(true);
+                }
+                if req.agy_kernel_preset.as_deref() == Some("1.6.1-v2") {
+                    usage["platform"] = json!("antigravity");
+                    usage["initial_kernel_preset"] = json!("1.6.1-v2");
+                }
+            }
+            usage
+        },
         usage_fetched_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
@@ -2675,6 +2708,13 @@ async fn oauth_generate_auth_url(
     if !agy && req.account_id.is_some() {
         return Err(AppError::BadRequest("此目标参数仅适用于 AGY 授权".into()));
     }
+    if let Some(preset) = req.kernel_preset.as_deref()
+        && (!agy || req.account_id.is_some() || !matches!(preset, "1.5.20-v2" | "1.6.1-v2"))
+    {
+        return Err(AppError::BadRequest(
+            "初始请求内核预设仅支持新建 AGY 账号的 1.5.20-v2 或 1.6.1-v2".into(),
+        ));
+    }
     let mut reservation = if let Some(id) = req.account_id {
         // 等待原刷新期间开放目录操作。开始原生授权前在目录锁内重读线路及修订。
         resolve_agy_auth_proxy(&state, req.clone()).await?;
@@ -2744,6 +2784,7 @@ async fn oauth_generate_setup_token_url(
     if req.platform.as_deref().unwrap_or("claude_code") != "claude_code"
         || req.account_id.is_some()
         || req.replace_proxy
+        || req.kernel_preset.is_some()
     {
         return Err(AppError::BadRequest(
             "Setup Token 仅适用于 Claude Code".into(),
@@ -2763,7 +2804,8 @@ async fn oauth_exchange_code(
         let expiry = chrono::DateTime::from_timestamp(resp.expires_at, 0)
             .ok_or_else(|| AppError::ServiceUnavailable("AGY 授权有效期无效".into()))?;
         state.account_svc.finish_agy_operation(id, &req.session_id, &json!({
-            "email_address":resp.email_address,"capabilities":resp.capabilities,"proxy_url":proxy_url,"document":{"token":{"access_token":resp.access_token,
+            "email_address":resp.email_address,"capabilities":resp.capabilities,"proxy_url":proxy_url,"document":{
+            "unified":resp.oauth_unified == Some(true),"token":{"access_token":resp.access_token,
             "refresh_token":resp.refresh_token,"expiry":expiry.to_rfc3339()}}})).await?;
     }
     Ok(Json(resp))
@@ -6705,5 +6747,96 @@ mod tests {
         .await;
         assert!(updated.get("rate_limit_tier").is_none());
         assert_eq!(updated["refresh_token"], "synthetic-rotated-refresh");
+    }
+
+    /// 核对 AGY Unified OAuth 路由边界校验、runtime config 暴露 initial_kernel_preset 以及更新路由拒收新建专属字段。@return 无。
+    #[tokio::test]
+    async fn agy_oauth_kernel_preset_validation_and_runtime_config() {
+        let (app, _, _, pool, _) = test_router_with_scheduling(true).await;
+
+        // 1. OAuth 生成链接路由校验 kernel_preset 仅允许新建 AGY 的 1.5.20-v2 / 1.6.1-v2。
+        for (path, payload) in [
+            (
+                "/admin/oauth/generate-auth-url",
+                json!({"platform": "claude_code", "kernel_preset": "1.6.1-v2"}),
+            ),
+            (
+                "/admin/oauth/generate-auth-url",
+                json!({"platform": "antigravity", "account_id": 1, "kernel_preset": "1.6.1-v2"}),
+            ),
+            (
+                "/admin/oauth/generate-auth-url",
+                json!({"platform": "antigravity", "kernel_preset": "1.5.9"}),
+            ),
+            (
+                "/admin/oauth/generate-setup-token-url",
+                json!({"platform": "claude_code", "kernel_preset": "1.6.1-v2"}),
+            ),
+        ] {
+            let (status, _) = account_admin_json(&app, Method::POST, path, payload).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "path={path}");
+        }
+
+        // 2. 创建账号路由：非 AGY 账号拒收 agy_oauth_unified / agy_kernel_preset；AGY 账号拒收非法预设。
+        for payload in [
+            json!({"email": "cc-u@example.invalid", "setup_token": "synthetic", "agy_oauth_unified": true}),
+            json!({"email": "cc-k@example.invalid", "setup_token": "synthetic", "agy_kernel_preset": "1.6.1-v2"}),
+            json!({"platform": "antigravity", "auth_type": "oauth", "email": "agy-bad@example.invalid",
+                   "access_token": "at", "refresh_token": "rt", "agy_kernel_preset": "1.5.9"}),
+        ] {
+            let (status, _) = account_admin_json(&app, Method::POST, "/admin/accounts", payload).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        // 3. runtime_account_config 对含 initial_kernel_preset='1.6.1-v2' 的 AGY 账号输出该字段；
+        //    PUT 更新路由拒收新建专属字段 agy_oauth_unified / agy_kernel_preset。
+        let (status, saved) = account_admin_json(
+            &app,
+            Method::POST,
+            "/admin/accounts",
+            json!({"email": "agy-preset@example.invalid", "setup_token": "synthetic"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = saved["id"].as_i64().unwrap();
+        sqlx::query(
+            "UPDATE accounts SET platform='antigravity',auth_type='oauth',usage_data=$2 WHERE id=$1",
+        )
+        .bind(id)
+        .bind(json!({"platform": "antigravity", "oauth_unified": true, "initial_kernel_preset": "1.6.1-v2"}).to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO account_credential_states(account_id,generation,phase,updated_at_ms) VALUES($1,1,'ready',0)",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (status, cfg) = account_admin_json(
+            &app,
+            Method::GET,
+            &format!("/admin/runtime/accounts/{id}/config"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cfg["initial_kernel_preset"], "1.6.1-v2");
+
+        for forbidden_edit in [
+            json!({"agy_oauth_unified": false}),
+            json!({"agy_kernel_preset": "1.5.20-v2"}),
+        ] {
+            let (status, _) = account_admin_json(
+                &app,
+                Method::PUT,
+                &format!("/admin/accounts/{id}"),
+                forbidden_edit,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
     }
 }

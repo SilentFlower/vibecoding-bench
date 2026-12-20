@@ -446,6 +446,13 @@ pub(super) fn config() -> Result<(String, String, reqwest::Client), AppError> {
     Ok((base.trim_end_matches('/').into(), token, client))
 }
 
+const AGY_EXCHANGE_ERROR_MAX_BYTES: usize = 64 * 1024;
+const AGY_EXCHANGE_CLIENT_ERRORS: &[&str] = &[
+    "AGY 账号关联多个套餐，暂不支持自动选择",
+    "AGY 账号暂无可用 Antigravity 套餐",
+    "AGY 原生授权码已被拒绝，请重新获取",
+];
+
 /// 调用受信管理侧的 AGY 原生适配。@param action 固定操作名。@param input 私有请求。@return 有界原生结果或脱敏错误。
 pub async fn agy_request(action: &str, input: &Value) -> Result<Value, AppError> {
     if ![
@@ -478,6 +485,31 @@ pub async fn agy_request(action: &str, input: &Value) -> Result<Value, AppError>
         .await
         .map_err(|_| AppError::ServiceUnavailable("AGY 管理结果待核对".into()))?;
     if !response.status().is_success() {
+        // 仅对 exchange 的 400 响应做有界读取，且只透传白名单内的固定中文业务错误文案。
+        if action == "exchange"
+            && response.status() == reqwest::StatusCode::BAD_REQUEST
+            && response
+                .content_length()
+                .is_none_or(|length| length <= AGY_EXCHANGE_ERROR_MAX_BYTES as u64)
+        {
+            let mut response = response;
+            let mut bytes = Vec::new();
+            let mut within_limit = true;
+            while let Ok(Some(chunk)) = response.chunk().await {
+                if bytes.len() + chunk.len() > AGY_EXCHANGE_ERROR_MAX_BYTES {
+                    within_limit = false;
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if within_limit
+                && let Ok(parsed) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(detail) = parsed["detail"].as_str()
+                && AGY_EXCHANGE_CLIENT_ERRORS.contains(&detail)
+            {
+                return Err(AppError::BadRequest(detail.to_owned()));
+            }
+        }
         return Err(AppError::ServiceUnavailable(
             "AGY 原生授权或凭据操作未完成，请查询原会话".into(),
         ));
