@@ -321,9 +321,10 @@ def prepare_steer_chunks(steer_text, replaced_texts=()):
     return tuple(chunks)
 
 
-def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None):
+def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None, defer_labels=False):
     """解析交替的纯文本历史及新轮。@param body Gemini 正文。@param contents_offset 正文中首轮下标。
-    @param parts_offset 拆分旧回填后的当前 Part 起点。@param current_images 可选，本轮验证后的附件列表。@return 新问题与待核对前缀。"""
+    @param parts_offset 拆分旧回填后的当前 Part 起点。@param current_images 可选，本轮验证后的附件列表。
+    @param defer_labels 为真时推迟拼接本轮附件名称，交由监督器合并历史图片偏移后统一生成。@return 新问题与待核对前缀。"""
     body = transport_body(body)
     generation = body.get('generationConfig', {})
     generation_path = '/body/generationConfig'
@@ -372,7 +373,7 @@ def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None):
         for part_index, part in enumerate(parts, start=parts_offset):
             if (current_images is not None and index == len(contents) - 1 and isinstance(part, dict)
                     and ('inlineData' in part or 'inline_data' in part)):
-                current_images.append(tui_history.inline_image(part, f'{location}/parts/{part_index}', role))
+                current_images.append(tui_history.inline_media(part, f'{location}/parts/{part_index}', role, allow_pdf=True))
                 continue
             fragment = plain_text(part)
             if fragment is None:
@@ -393,13 +394,16 @@ def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None):
         if not text.strip():
             if not (current_images and index == len(contents) - 1):
                 raise InputError(unsupported, field=location + '/parts')
-            # 原厂终端单独回车只保留附件；中性说明使其提交真实图片，不添加用户问题。
-            text = '本轮用户仅提交图片附件。'
+            # 原厂终端单独回车只保留附件；中性说明使其提交真实附件，不添加用户问题。
+            has_pdf = any(item.get('type') == 'pdf' for item in current_images)
+            text = '本轮用户仅提交文档或图片附件。' if has_pdf else '本轮用户仅提交图片附件。'
         texts.append(text)
-    labels = {str(i): item['displayName'] for i, item in enumerate(current_images or [], 1) if 'displayName' in item}
-    if labels:
-        # 标签随正文一同计入历史输入容量，磁盘路径始终由会话生成。
-        texts[-1] = native_text(texts[-1] + '\n本轮附件名称（按序号）' + json.dumps(labels, ensure_ascii=False))
+    # 含 PDF 或显式推迟时，待展开且确定历史/停放前置图片数量后再按全局 1-based 序号范围拼装名称标签，避免编号错位。
+    if current_images and not defer_labels and not any(item.get('type') == 'pdf' for item in current_images):
+        labels = {str(i): item['displayName'] for i, item in enumerate(current_images, 1) if 'displayName' in item}
+        if labels:
+            # 标签随正文一同计入历史输入容量，磁盘路径始终由会话生成。
+            texts[-1] = native_text(texts[-1] + '\n本轮附件名称（按序号）' + json.dumps(labels, ensure_ascii=False))
     return texts[-1], texts[:-1]
 
 
@@ -1651,7 +1655,7 @@ def _native_error(row, diagnostic):
 
 def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_planner=None, cancel_receipt=False,
             image_count=None, allow_empty_suggestion=False, diagnostic=None, caller=None, published_tool_step=None,
-            steered_prompts=()):
+            steered_prompts=(), steered_image_counts=()):
     brain = home / TRANSCRIPT
     if not brain.is_dir():
         return None, None, False, None, None
@@ -1717,6 +1721,14 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         if (expected_steer is not None and row.get('source') == 'USER_EXPLICIT'
                                 and (cancel_receipt or row.get('status') == 'DONE')
                                 and isinstance(content, str) and content.startswith(expected_steer)):
+                            expected_media = (steered_image_counts[steer_index]
+                                              if steer_index < len(steered_image_counts) else 0)
+                            if expected_media > 0:
+                                media = row.get('media', [])
+                                if (not isinstance(media, list) or len(media) != expected_media
+                                        or any(not isinstance(item, dict) or not str(item.get('mime_type', '')).startswith('image/')
+                                               for item in media)):
+                                    raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_user_media')
                             steer_index += 1
                             last_steer_step = step
                             projectable = False
@@ -1903,6 +1915,8 @@ class Conversation:
     """保留同一受管会话的真实 PTY 和当前档案坐标。"""
 
     steered_prompts = ()
+    steered_image_counts = ()
+    attachment_bar_dirty = False
     last_delivery_steered = False
 
     def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, system='', history=None,
@@ -1932,8 +1946,10 @@ class Conversation:
         self.planned_calls = None
         self.prompt = None
         self.input_image_count = 0
+        self.attachment_bar_dirty = False
         self.after_planner = None
         self.steered_prompts = []
+        self.steered_image_counts = []
         self.last_delivery_steered = False
         self.model = model
         # 阈值只在原厂进程启动时读取，复用前由监督器与账号当前值比较。
@@ -2046,12 +2062,12 @@ class Conversation:
                     watch = _ExecutorWatch(self.home, terminal, _log_cursor(self.home, terminal.projection), self.relay)
                 self.pending_seed = None
                 del steps, history_images
-            if images or self.input_image_count > 0:
+            if images or self.input_image_count > 0 or self.attachment_bar_dirty:
                 stage = 'attach_images'
                 while True:
                     try:
                         tui_history.attach_images(images, self.work, terminal, until, cancelled,
-                                                  clear_previous=self.input_image_count > 0)
+                                                  clear_previous=self.input_image_count > 0 or self.attachment_bar_dirty)
                         break
                     except tui_history.AttachmentStalled as error:
                         if diagnostic is not None:
@@ -2074,12 +2090,14 @@ class Conversation:
                         # 已经切换到干净编辑器，同一故障持续存在时交还发送权，避免循环重启。
                         restart_image = None
                         self.input_image_count = 0
+                        self.attachment_bar_dirty = False
                         wait_editor(self.resume is not None)
                         stage = 'attach_images'
                         watch = _ExecutorWatch(self.home, terminal, _log_cursor(self.home, terminal.projection), self.relay)
                 if diagnostic is not None and images:
                     diagnostic.observe('images_attached_ms')
             self.input_image_count = len(images)
+            self.attachment_bar_dirty = bool(images)
             # 图片已进入原厂编辑区，长流期间只需保留附件数量核对转录。
             del images
             # 固定说明占据编辑器命令位，原始问题仍完整出现在同一条用户输入里。
@@ -2087,6 +2105,7 @@ class Conversation:
             self.prompt = prompt
             self.after_planner = None
             self.steered_prompts = []
+            self.steered_image_counts = []
             self.last_delivery_steered = False
             # 工具卡片和批准提示有独立的终端重绘。使用原生步骤的精确正文。
             projection = terminal.projection if project and not self.caller else None
@@ -2187,7 +2206,8 @@ class Conversation:
                 _, receipt, _, _, _ = _answer(self.home, self.resume, self.cursor, self.prompt, self.model,
                                             after_planner=self.after_planner, cancel_receipt=True,
                                             image_count=self.input_image_count,
-                                            steered_prompts=self.steered_prompts)
+                                            steered_prompts=self.steered_prompts,
+                                            steered_image_counts=self.steered_image_counts)
                 if receipt:
                     if not can_continue:
                         return
@@ -2213,6 +2233,7 @@ class Conversation:
             raise InputError('agy_tui_session_uncertain')
         self.cursor, self.interrupted_step, self.prompt = self.interrupted_step, None, None
         self.steered_prompts = []
+        self.steered_image_counts = []
         self.last_delivery_steered = False
 
     def _wait(self, until, cancelled, projection, project, project_tool=None, *, allow_empty_suggestion=False,
@@ -2237,7 +2258,8 @@ class Conversation:
                         after_planner=self.after_planner, image_count=self.input_image_count,
                         allow_empty_suggestion=allow_empty_suggestion, diagnostic=diagnostic,
                         caller=getattr(self, 'caller', None), published_tool_step=started_tool[0][1] if started_tool else None,
-                        steered_prompts=self.steered_prompts)
+                        steered_prompts=self.steered_prompts,
+                        steered_image_counts=self.steered_image_counts)
                 except InputError as error:
                     if str(error) == 'agy_tui_unverified_answer' and error.diagnostic_code == 'unverified_empty_output':
                         now = time.monotonic()
@@ -2284,6 +2306,7 @@ class Conversation:
                         self.resume, self.cursor = answer['session'], answer['step']
                         self.prompt = None
                         self.steered_prompts = []
+                        self.steered_image_counts = []
                         self.last_delivery_steered = False
                     if diagnostic is not None and (answer['text'].strip() or answer.get('calls')):
                         diagnostic.observe('native_output_ms')
@@ -2354,10 +2377,11 @@ class Conversation:
                 diagnostic.failure(error, watch.cursor(), relay_refused=watch.relay_refused())
             raise
 
-    def _steer_messages(self, chunks, until, cancelled, *, allow_fallback):
-        """在原厂仍阻塞等待末笔 MCP 回包期间，经 PTY send-immediately 通道有序发送分片并逐片核验屏幕排队计数。
+    def _steer_messages(self, chunks, until, cancelled, *, allow_fallback, images=()):
+        """在原厂仍阻塞等待末笔 MCP 回包期间，经 PTY send-immediately 通道有序发送可选附件与分片并逐片核验屏幕排队计数。
         @param chunks 已规范化的有序分片元组。@param until 外层请求单调截止。
         @param cancelled 取消事件。@param allow_fallback 为真时允许在尚未向 PTY 写入任何字节前干净降级。
+        @param images 可选，随首片发送的忙态图片附件序列。
         @return (是否成功发送全部切片, 降级原因或 None)。
         """
         terminal = self.terminal
@@ -2412,6 +2436,26 @@ class Conversation:
                 return False, 'ready_timeout'
 
         wrote_pty = False
+        if images:
+            if self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
+                raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
+            # 忙态首片挂图直接写入编辑区附件栏，写入后禁止降级回裸 MCP；任一终端异常统一转为工具失配供网关分叉恢复。
+            wrote_pty = True
+            try:
+                tui_history.attach_images(
+                    images,
+                    self.work,
+                    terminal,
+                    until,
+                    cancelled,
+                    clear_previous=self.attachment_bar_dirty,
+                )
+            except InputError as error:
+                if str(error) in ('request_cancelled', 'request_deadline_exceeded'):
+                    raise
+                raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_failed') from None
+            except OSError:
+                raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_failed') from None
         for index, piece in enumerate(chunks):
             if self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
                 raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
@@ -2448,6 +2492,8 @@ class Conversation:
                     request_redraw()
                     ack_redrew = True
                 advance_bounded(ack_until, wrote_pty=True, timeout_code='native_tool_steer_timeout')
+        if images:
+            self.attachment_bar_dirty = True
         return True, None
 
     def _deliver(self, results, until, cancelled, on_delivered, diagnostic=None):
@@ -2471,8 +2517,12 @@ class Conversation:
         chunks = None
         if plan is not None:
             chunks = prepare_steer_chunks(plan.steer_text, plan.replaced_texts)
-            if chunks is None and diagnostic is not None:
-                diagnostic.facts['tool_steer_fallback'] = 'chunks_rejected'
+            if chunks is None:
+                if plan.steer_images:
+                    # 含抽取图片的工具结果禁止降级回普通 MCP（防原厂大文件卸载与失配引用），交由网关经历史分叉恢复。
+                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_failed')
+                if diagnostic is not None:
+                    diagnostic.facts['tool_steer_fallback'] = 'chunks_rejected'
         if chunks is not None:
             self.caller.accept(plan.mcp_results)
         else:
@@ -2498,15 +2548,21 @@ class Conversation:
                 if self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
                     raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
                 self.caller.deliver(hold_last=True)
-            # 阶段二：在原厂被末笔 MCP 阻塞期间完成全部 steer 切片排队确认；已发布任何被裁剪项后禁止静默降级。
-            irreversible = self.caller.has_handled_any(plan.steered_indices)
-            steered, fallback_reason = self._steer_messages(chunks, until, cancelled, allow_fallback=not irreversible)
+            # 阶段二：在原厂被末笔 MCP 阻塞期间完成全部 steer 切片排队确认；已发布被裁剪项或携带抽取附件时禁止静默降级。
+            irreversible = self.caller.has_handled_any(plan.steered_indices) or bool(plan.steer_images)
+            steered, fallback_reason = self._steer_messages(
+                chunks, until, cancelled, allow_fallback=not irreversible, images=plan.steer_images,
+            )
             if steered:
                 self.steered_prompts = [*self.steered_prompts, *chunks]
+                chunk_images = (len(plan.steer_images),) + (0,) * (len(chunks) - 1)
+                self.steered_image_counts = [*self.steered_image_counts, *chunk_images]
                 self.last_delivery_steered = True
                 if diagnostic is not None:
                     diagnostic.facts['tool_output_steered'] = True
                     diagnostic.facts['tool_steer_chunks'] = len(chunks)
+                    if plan.steer_images:
+                        diagnostic.facts['tool_steer_images'] = len(plan.steer_images)
             else:
                 # 写前降级：所有被计划 steer 的调用均未发布 reply-*，安全恢复原始完整结果直走 MCP。
                 self.caller.reset_results(results)

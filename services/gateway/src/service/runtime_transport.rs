@@ -598,6 +598,8 @@ struct RuntimeBinding {
     #[serde(default)]
     agy_credential_relay_protocol: u32,
     #[serde(default)]
+    agy_pdf_render_protocol: u32,
+    #[serde(default)]
     sender_body_zstd_protocol: u32,
     #[serde(default)]
     agy_request_backend: Option<String>,
@@ -906,6 +908,8 @@ pub struct PreparedTransport {
     agy_auto_compact_override: Option<String>,
     /// 绑定确认发送器与 V2 内核都能把新代次交给原生进程的本机刷新端点。
     agy_credential_relay: bool,
+    /// 绑定确认账号镜像具备 PDF 渲染依赖且已选 V2 内核包含独立渲染模块。
+    agy_pdf_render: bool,
     /// 绑定或原生状态确认账号发送器支持内部 `x-v3-body-encoding: zstd` 有界解压。
     sender_body_zstd: AtomicBool,
     tui_predecessors: Vec<TuiBindingProof>,
@@ -927,6 +931,17 @@ impl PreparedTransport {
     /// 核对热续轮可以向原生进程推送当前代次。@return 发送器与 V2 内核都已声明受管刷新。
     pub(super) fn agy_credential_relay(&self) -> bool {
         self.agy_credential_relay
+    }
+
+    /// 核对账号镜像与已选 V2 内核共同支持独立 PDF 渲染。@return 是否允许派发 PDF 请求。
+    pub(super) fn supports_agy_pdf_render(&self) -> bool {
+        self.agy_pdf_render
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_agy_pdf_render(mut self, enabled: bool) -> Self {
+        self.agy_pdf_render = enabled;
+        self
     }
 
     /// 核对发送器与当前内核是否共同支持进度提示。@return 已核验能力。
@@ -989,6 +1004,7 @@ impl PreparedTransport {
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            agy_pdf_render: false,
             sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
@@ -1023,6 +1039,7 @@ impl PreparedTransport {
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            agy_pdf_render: false,
             sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
@@ -1376,6 +1393,7 @@ async fn prepare_transport(
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            agy_pdf_render: false,
             sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
@@ -3767,6 +3785,7 @@ async fn prepare_existing_binding_from_runtime(
         agy_subagent_prompt_protocol,
         agy_auto_compact_protocol,
         agy_credential_relay_protocol,
+        agy_pdf_render_protocol,
         sender_body_zstd_protocol,
         agy_request_backend,
         tui_predecessors,
@@ -3794,6 +3813,8 @@ async fn prepare_existing_binding_from_runtime(
             agy_request_backend.as_deref(),
         ),
         agy_credential_relay: agy_credential_relay_protocol == 1
+            && agy_request_backend.as_deref() == Some("agy_tui"),
+        agy_pdf_render: agy_pdf_render_protocol == 1
             && agy_request_backend.as_deref() == Some("agy_tui"),
         sender_body_zstd: AtomicBool::new(sender_body_zstd_protocol == 1),
         tui_predecessors,
@@ -3870,6 +3891,7 @@ async fn prepare_from_runtime(
         agy_subagent_prompt_protocol,
         agy_auto_compact_protocol,
         agy_credential_relay_protocol,
+        agy_pdf_render_protocol,
         sender_body_zstd_protocol,
         agy_request_backend,
         tui_predecessors,
@@ -3903,6 +3925,8 @@ async fn prepare_from_runtime(
             agy_request_backend.as_deref(),
         ),
         agy_credential_relay: agy_credential_relay_protocol == 1
+            && agy_request_backend.as_deref() == Some("agy_tui"),
+        agy_pdf_render: agy_pdf_render_protocol == 1
             && agy_request_backend.as_deref() == Some("agy_tui"),
         sender_body_zstd: AtomicBool::new(sender_body_zstd_protocol == 1),
         tui_predecessors,
@@ -5942,6 +5966,7 @@ mod tests {
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            agy_pdf_render: false,
             sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
@@ -6959,6 +6984,7 @@ mod tests {
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            agy_pdf_render: false,
             sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
@@ -7032,6 +7058,7 @@ mod tests {
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            agy_pdf_render: false,
             sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
@@ -7076,6 +7103,7 @@ mod tests {
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            agy_pdf_render: false,
             sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
@@ -7145,6 +7173,7 @@ mod tests {
                 agy_subagent_prompt: false,
                 agy_auto_compact_override: None,
                 agy_credential_relay: false,
+                agy_pdf_render: false,
                 sender_body_zstd: AtomicBool::new(false),
                 tui_predecessors: Vec::new(),
                 tui_oauth_profile: None,
@@ -7528,6 +7557,7 @@ mod tests {
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            agy_pdf_render: false,
             sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
@@ -7569,6 +7599,7 @@ mod tests {
                 agy_subagent_prompt: false,
                 agy_auto_compact_override: None,
                 agy_credential_relay: false,
+                agy_pdf_render: false,
                 sender_body_zstd: AtomicBool::new(false),
                 tui_predecessors: Vec::new(),
                 tui_oauth_profile: None,
@@ -9110,5 +9141,150 @@ mod tests {
         assert_eq!(rows[3].1.as_deref(), Some("zstd"));
         assert!(rows[3].2 * 4 < raw_len);
         assert_eq!(rows[3].3["body"], big_body);
+    }
+
+    /// 核对 RuntimeBinding 仅在 agy_tui + agy_pdf_render_protocol=1 时开启 supports_agy_pdf_render，
+    /// 以及 finish_agy_tools 透传 pdf_conversion_limit(400) 与 agy_pdf_renderer_unavailable(503)。@return 无。
+    #[tokio::test]
+    async fn agy_pdf_render_capability_negotiation_and_finish_tools_error_projection() {
+        let deployment = "dep-pdf";
+        let release = "rel-pdf";
+        let env_id = "e".repeat(32);
+        let host = format!(
+            "flower2api-{}-{env_id}",
+            hex::encode(Sha256::digest(deployment.as_bytes()))
+                .chars()
+                .take(12)
+                .collect::<String>()
+        );
+        let account: Account = serde_json::from_value(json!({
+            "id": 7,
+            "name": "agy-pdf",
+            "email": "pdf@example.invalid",
+            "platform": "antigravity",
+            "status": "active",
+            "device_id": "dev-pdf",
+            "canonical_env": {},
+            "canonical_prompt_env": {},
+            "canonical_process": {},
+            "concurrency": 4,
+            "priority": 50,
+            "created_at": chrono::Utc::now(),
+            "updated_at": chrono::Utc::now(),
+        }))
+        .unwrap();
+
+        for (backend, protocol, expected) in [
+            (Some("agy_tui"), 1_u32, true),
+            (Some("agy_tui"), 0_u32, false),
+            (None, 1_u32, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let endpoint = format!("http://{host}:8091");
+            let env_id_srv = env_id.clone();
+            let app = Router::new().route(
+                "/internal/v3/transport/7",
+                get(move || {
+                    let endpoint = endpoint.clone();
+                    let env_id_srv = env_id_srv.clone();
+                    async move {
+                        let mut body = json!({
+                            "account_id": 7,
+                            "environment_id": env_id_srv,
+                            "generation": 1,
+                            "endpoint": endpoint,
+                            "secret": "synthetic-secret-at-least-32-bytes",
+                            "release_id": release,
+                            "agy_pdf_render_protocol": protocol,
+                        });
+                        if let Some(name) = backend {
+                            body["agy_request_backend"] = json!(name);
+                        }
+                        Json(body)
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let client = Client::builder()
+                .no_proxy()
+                .resolve(&host, addr)
+                .build()
+                .unwrap();
+            let transport = prepare_from_runtime(
+                &account,
+                client,
+                &format!("http://{addr}"),
+                "synthetic-control",
+                deployment,
+                release,
+                Duration::from_secs(5),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                transport.supports_agy_pdf_render(),
+                expected,
+                "backend={backend:?} protocol={protocol}"
+            );
+            server.abort();
+        }
+
+        // 验证 finish_agy_tools 将 AGY_TOOL_INPUT_REJECTION 头正确投影为 400 与 503。
+        for code in [
+            "pdf_conversion_limit:/body/contents/0/parts/0/inlineData/data",
+            "agy_pdf_renderer_unavailable",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new().route(
+                "/internal/agy/tools",
+                post(move || async move {
+                    let mut resp = StatusCode::BAD_REQUEST.into_response();
+                    resp.headers_mut()
+                        .insert(AGY_TOOL_INPUT_REJECTION, HeaderValue::from_static(code));
+                    resp
+                }),
+            );
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let transport = PreparedTransport::agy_tui_test_fixture(
+                7,
+                endpoint,
+                "synthetic".into(),
+                1,
+                false,
+            );
+            let err = transport
+                .finish_agy_tools(
+                    &Uuid::new_v4().to_string(),
+                    3,
+                    json!({"contents": []}),
+                    Instant::now() + Duration::from_secs(5),
+                    false,
+                )
+                .await
+                .unwrap_err();
+            if code.starts_with("pdf_conversion_limit") {
+                assert!(matches!(
+                    err,
+                    AppError::AgyInput {
+                        reason: "AGY_PDF_CONVERSION_LIMIT",
+                        field: Some(ref f),
+                        ..
+                    } if f == "contents[0].parts[0].inlineData"
+                ));
+            } else {
+                assert!(matches!(
+                    err,
+                    AppError::ServiceUnavailable(ref msg) if msg.contains("PDF 渲染依赖")
+                ));
+            }
+            server.abort();
+        }
     }
 }

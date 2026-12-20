@@ -13,10 +13,11 @@ from dataclasses import dataclass
 
 import runtime_files
 
+from . import pdf_render
 from .contract import InputError
 from .credentials import read_private
 from .input_media import media_part
-from .tui_messages_history import archive_images
+from .tui_messages_history import archive_images, iter_response_pdf_parts
 from .storage import private_dir
 
 # 固定 TUI 会裁剪较长的 MCP 结果。2 KiB 原文给文本与结构化副本、引号转义留出实测空间。
@@ -253,9 +254,10 @@ def has_gif(body, *, messages):
     return False
 
 
-def inline_image(part, field, role):
-    """校验标准图片载荷，保留输入位置供私有诊断。@param part 用户 Part。@param field 原始 Part 路径。
-    @param role 消息角色。@return 已核对 MIME 和规范化的 Base64。
+def inline_media(part, field, role, *, allow_pdf=False):
+    """校验标准图片或 PDF 载荷，保留输入位置供私有诊断。
+    @param part 用户 Part。@param field 原始 Part 路径。@param role 消息角色。
+    @param allow_pdf 是否放行 application/pdf。@return 已核对 MIME 和规范化的 Base64。
     """
     key = 'inlineData' if 'inlineData' in part else 'inline_data'
     path = field + '/' + key
@@ -266,42 +268,149 @@ def inline_image(part, field, role):
     mime = inline.get(mime_key)
     if not isinstance(mime, str) or not mime:
         raise InputError('agy_tui_input_unsupported', field=path + '/' + mime_key, diagnostic_code='invalid_gemini_media')
-    if mime not in IMAGE_SUFFIXES:
+    is_pdf = allow_pdf and mime == pdf_render.PDF_MIME
+    if not is_pdf and mime not in IMAGE_SUFFIXES:
         raise InputError('agy_tui_input_unsupported', field=path + '/' + mime_key, diagnostic_code='unsupported_gemini_media_type')
     if set(inline) - {mime_key, 'data', 'displayName'} or not isinstance(inline.get('displayName', ''), str):
         raise InputError('agy_tui_input_unsupported', field=path, diagnostic_code='invalid_gemini_media')
     try:
         item = media_part(part, field, role)[0]
     except InputError as error:
+        code = str(error).partition(':')[0]
+        if is_pdf and code == 'invalid_gemini_media':
+            raise InputError('invalid_gemini_media', field=path + '/data') from None
         raise InputError('agy_tui_input_unsupported', field=path + '/data',
-                         diagnostic_code=str(error).partition(':')[0]) from None
-    return {'type': 'image', 'mimeType': item['mimeType'], 'data': item['inlineData'],
-            **({'displayName': inline['displayName']} if 'displayName' in inline else {})}
+                         diagnostic_code=code) from None
+    result = {'type': 'pdf' if is_pdf else 'image', 'mimeType': item['mimeType'], 'data': item['inlineData'],
+              **({'displayName': inline['displayName']} if 'displayName' in inline else {})}
+    if is_pdf:
+        result['field'] = path + '/data'
+    return result
 
 
-def _image(part, field, role, images):
+def inline_image(part, field, role):
+    """校验标准图片载荷，保留输入位置供私有诊断。@param part 用户 Part。@param field 原始 Part 路径。
+    @param role 消息角色。@return 已核对 MIME 和规范化的 Base64。
+    """
+    return inline_media(part, field, role, allow_pdf=False)
+
+
+def _is_inline_pdf(part):
+    if not isinstance(part, dict):
+        return False
+    inline = part.get('inlineData', part.get('inline_data'))
+    return isinstance(inline, dict) and inline.get('mimeType', inline.get('mime_type')) == pdf_render.PDF_MIME
+
+
+def _collect_history_pdfs(turns, messages):
+    """按原始正序收集历史中的所有内嵌 PDF（含工具结果中的 PDF），供从新到旧分配剩余页额。"""
+    found = []
+    if not isinstance(turns, list):
+        return found
+    for index, turn in enumerate(turns):
+        if not isinstance(turn, dict) or not isinstance(turn.get('parts'), list):
+            continue
+        path = f'/body/contents/{index}'
+        for offset, part in enumerate(turn['parts']):
+            if not isinstance(part, dict):
+                continue
+            field = f'{path}/parts/{offset}'
+            if ('inlineData' in part or 'inline_data' in part) and _is_inline_pdf(part):
+                cleaned = {k: v for k, v in part.items() if k != 'thoughtSignature'}
+                found.append((field, cleaned))
+                continue
+            response = part.get('functionResponse')
+            if not isinstance(response, dict):
+                continue
+            if messages and isinstance(response.get('response'), dict):
+                for pdf_path, pdf_part in iter_response_pdf_parts(response['response'], field + '/functionResponse/response'):
+                    found.append((pdf_path, pdf_part))
+            if isinstance(response.get('parts'), list):
+                for i, nested in enumerate(response['parts']):
+                    if _is_inline_pdf(nested):
+                        found.append((f'{field}/functionResponse/parts/{i}', nested))
+    return found
+
+
+def _prerender_history_pdfs(turns, messages, pdf_budget, until, cancelled):
+    """按从新到旧顺序使用剩余预算渲染历史 PDF，配额耗尽的历史旧 PDF 标记省略而不阻断当前轮。"""
+    entries = _collect_history_pdfs(turns, messages)
+    if not entries:
+        return {}
+    budget = pdf_budget if pdf_budget is not None else pdf_render.PdfBudget()
+    rendered = {}
+    for field, part in reversed(entries):
+        is_messages_source = field.endswith('/source')
+        try:
+            media = inline_media(part, field, 'user', allow_pdf=True)
+        except InputError as error:
+            if is_messages_source:
+                code = str(error).partition(':')[0]
+                leaf = {'mimeType': '/media_type', 'data': '/data'}.get((error.field or '').rsplit('/', 1)[-1], '')
+                raise InputError(code, field=field + leaf, diagnostic_code=error.diagnostic_code) from None
+            raise
+        display_name = media.get('displayName')
+        if not budget.can_render_history_pdf():
+            rendered[field] = (None, display_name)
+            continue
+        raw_bytes = base64.b64decode(media['data'], validate=True)
+        render_field = (field + '/data') if is_messages_source else media.get('field', field)
+        result = budget.render(
+            raw_bytes,
+            field=render_field,
+            display_name=display_name or '',
+            until=until,
+            cancelled=cancelled,
+        )
+        rendered[field] = (result, display_name)
+    return rendered
+
+
+def _image(part, field, role, images, rendered_pdfs=None):
+    if rendered_pdfs is not None and _is_inline_pdf(part):
+        if field in rendered_pdfs:
+            # 复用预渲染阶段已核验的名称与页面结果，避免对大 PDF 重复做第二次 Base64 编解码。
+            rendered, display_name = rendered_pdfs[field]
+        else:
+            media = inline_media(part, field, role, allow_pdf=True)
+            rendered, display_name = None, media.get('displayName')
+        if rendered is None:
+            return {'omitted': True, 'mimeType': pdf_render.PDF_MIME, 'note': pdf_render.OMITTED_HISTORY_NOTE,
+                    **({'displayName': display_name} if display_name is not None else {})}
+        start = len(images) + 1
+        images.extend(rendered.images)
+        end = len(images)
+        return {
+            'images': list(range(start, end + 1)),
+            'mimeType': pdf_render.PDF_MIME,
+            'rendered_pages': rendered.rendered_pages,
+            'total_pages': rendered.total_pages,
+            **({'displayName': display_name} if display_name is not None else {}),
+            **({'truncated': True, 'note': rendered.truncation_note} if rendered.truncation_note else {}),
+        }
     image = inline_image(part, field, role)
     images.append(image)
     return {'image': len(images), 'mimeType': image['mimeType'],
             **({'displayName': image['displayName']} if 'displayName' in image else {})}
 
 
-def _tool_record(operation, entry, field, images, messages):
+def _tool_record(operation, entry, field, images, messages, rendered_pdfs=None):
     """按原值归档旧工具记录。@param operation 原工具记录类型。@param entry 历史对象。
     @param field 真实请求位置。@param images 本轮已确认的图片列表。@return 只读记录。
     """
     if not isinstance(entry, dict):
         raise InputError('agy_tui_input_unsupported', field=field, diagnostic_code='invalid_history_tool_record')
+    materialize = (lambda p, f, r, imgs: _image(p, f, r, imgs, rendered_pdfs))
     # 工具的 args/response 是任意业务 JSON。只有协议定义的 functionResponse.parts 含真实附件。
     content = dict(entry)
     if messages and operation == 'functionResponse' and isinstance(entry.get('response'), dict):
-        content['response'] = archive_images(entry['response'], field + '/response', images, _image)
+        content['response'] = archive_images(entry['response'], field + '/response', images, materialize)
     if operation == 'functionResponse' and 'parts' in content:
         parts = content['parts']
         if not isinstance(parts, list):
             raise InputError('agy_tui_input_unsupported', field=field + '/parts', diagnostic_code='invalid_history_tool_parts')
         content['parts'] = [
-            _image(part, f'{field}/parts/{i}', 'user', images)
+            materialize(part, f'{field}/parts/{i}', 'user', images)
             if isinstance(part, dict) and ('inlineData' in part or 'inline_data' in part) else part
             for i, part in enumerate(parts)
         ]
@@ -309,11 +418,14 @@ def _tool_record(operation, entry, field, images, messages):
     return {'record': operation, 'value': content}
 
 
-def client_history(turns, *, messages=False):
-    """归档当前问题之前的客户端消息。@param turns 早于当前问题的原始轮次。@param messages 工具结果来自受信 Messages 入口。@return 当前请求私有历史。"""
+def client_history(turns, *, messages=False, pdf_budget=None, until=None, cancelled=None):
+    """归档当前问题之前的客户端消息。@param turns 早于当前问题的原始轮次。@param messages 工具结果来自受信 Messages 入口。
+    @param pdf_budget 可选单轮共享 PDF 预算。@param until 外层截止时间。@param cancelled 取消事件。@return 当前请求私有历史。
+    """
     images = []
+    rendered_pdfs = _prerender_history_pdfs(turns, messages, pdf_budget, until, cancelled)
     def parts():
-        for index, row in enumerate(_client_records(turns, images, messages)):
+        for index, row in enumerate(_client_records(turns, images, messages, rendered_pdfs)):
             if index:
                 yield '\n'
             yield from json_parts(row)
@@ -339,7 +451,7 @@ def client_history(turns, *, messages=False):
     return History(pages, images)
 
 
-def _client_records(turns, images, messages):
+def _client_records(turns, images, messages, rendered_pdfs=None):
     for index, turn in enumerate(turns):
         path = f'/body/contents/{index}'
         if not isinstance(turn, dict) or set(turn) - {'role', 'parts'}:
@@ -366,7 +478,7 @@ def _client_records(turns, images, messages):
                 continue
             if 'inlineData' in item or 'inline_data' in item:
                 # 模型在旧轮生成的图片也属于这次调用方提供的资料，行中的 source 保留原角色。
-                record.append(_image(item, field, 'user', images))
+                record.append(_image(item, field, 'user', images, rendered_pdfs))
                 continue
             if role == 'model' and set(item) in ({'executableCode'}, {'codeExecutionResult'}):
                 record.append(item)
@@ -374,16 +486,18 @@ def _client_records(turns, images, messages):
             operation = 'functionCall' if role == 'model' else 'functionResponse'
             if set(item) != {operation}:
                 raise _invalid(field)
-            record.append(_tool_record(operation, item[operation], field + '/' + operation, images, messages))
+            record.append(_tool_record(operation, item[operation], field + '/' + operation, images, messages, rendered_pdfs))
         yield {'turn': index + 1, 'source': role, 'parts': record}
 
 
-def native_history(turns, *, messages=False, reminder=None):
+def native_history(turns, *, messages=False, reminder=None, pdf_budget=None, until=None, cancelled=None):
     """将可见历史投影为原生会话的有序文字步骤。@param turns 原轮次。@param messages 是否为 Messages 工具协议。
-    @param reminder 历史提醒的下标和文字。@return 原生角色和正文列表以及引用的图片。
+    @param reminder 历史提醒的下标和文字。@param pdf_budget 可选共享 PDF 预算。@param until 外层截止。@param cancelled 取消事件。
+    @return 原生角色和正文列表以及引用的图片。
     """
     steps, images = [], []
-    for row in _client_records(turns, images, messages):
+    rendered_pdfs = _prerender_history_pdfs(turns, messages, pdf_budget, until, cancelled)
+    for row in _client_records(turns, images, messages, rendered_pdfs):
         text = ''.join(part['text'] if 'text' in part else '\n[历史记录] ' + _encode(part) + '\n'
                        for part in row['parts'])
         if reminder and row['turn'] == reminder[0] + 1:

@@ -453,6 +453,46 @@ class AgyKernelSelectionTests(unittest.TestCase):
             else:
                 self.assertNotIn('sender_body_zstd_protocol', binding)
 
+    def test_pdf_render_binding_requires_image_label_and_registered_kernel(self) -> None:
+        """PDF 渲染能力位须同时具备账号镜像标签与已选 V2 内核的 pdf_render.py，防止旧钉选内核放行裸 PDF。@return 无。"""
+        if self.image_name:
+            self.skipTest('真实镜像标签固定，本用例使用合成标签切换')
+        for account, label, include_module in ((17, None, True), (18, '1', True), (18, '1', False)):
+            with self.subTest(account=account, label=label, include_module=include_module):
+                if label:
+                    self.labels['vibebench.agy-pdf-render-protocol'] = label
+                else:
+                    self.labels.pop('vibebench.agy-pdf-render-protocol', None)
+                self.apply(account, '1.5.20-v2')
+                configuration = {'account_id': account, 'platform': 'antigravity', 'auth_type': 'oauth', 'status': 'active',
+                    'credential_state': {'phase': 'ready'}, 'proxy_url': 'http://127.0.0.1:9', 'concurrency': 1}
+
+                def create(runtime, environment, sender, _name, _write, account=account):
+                    runtime._update(environment, generation=environment['generation'] + 1)
+                    runtime._write_sender_config(environment, {'binding': {'account_id': account,
+                        'environment_id': environment['environment_id'], 'generation': environment['generation'],
+                        'release_id': self.labels['vibebench.release']}, 'agy': sender['agy_sender']})
+
+                import agy_environment
+                real_request_kernel = agy_environment.request_kernel
+
+                def patched_request_kernel(*args, **kwargs):
+                    kernel, meta = real_request_kernel(*args, **kwargs)
+                    if not include_module:
+                        meta = {**meta, 'files': {k: v for k, v in meta['files'].items() if k != 'pdf_render.py'}}
+                    return kernel, meta
+
+                with patch.object(self.runtime.gateway, '_request', return_value=configuration), \
+                        patch.object(self.runtime, '_make_room'), patch.object(self.runtime, '_wait_network'), \
+                        patch.object(self.runtime, '_sender_active', return_value=0), \
+                        patch('agy_environment.create_environment', side_effect=create), \
+                        patch('agy_environment.request_kernel', side_effect=patched_request_kernel):
+                    binding = transport(self.runtime, self.rows[account]['gateway_account_id'], allow_eviction=False)
+                if label and include_module:
+                    self.assertEqual(1, binding['agy_pdf_render_protocol'])
+                else:
+                    self.assertNotIn('agy_pdf_render_protocol', binding)
+
     def test_new_release_first_wake_preserves_v2_and_converges_retired_v1_and_159(self) -> None:
         """跨批次首次启动保留现役 V2，并自动将原 1.5.20 V1 与 1.5.9 账号收敛至 1.5.20 V2。@return 无。"""
         self.apply(17, '1.5.20-v2')

@@ -855,6 +855,7 @@ impl ContinuationClaim {
             .as_ref()
             .ok_or(AppError::AgyToolReplayUnavailable)?;
         let batch = ToolBatch::read(body)?.ok_or_else(|| tool_mismatch(None))?;
+        let media = requested_media(body, matches!(protocol, ResponseProtocol::Messages))?;
         // 当轮系统文本也影响原热进程能否继续，因此这里仍计入后缀。
         let has_suffix = has_user_suffix(batch.contents, &[], |part| {
             user_text_part(part).is_some_and(|text| !text.trim().is_empty())
@@ -874,6 +875,11 @@ impl ContinuationClaim {
                 .turns
                 .get_mut(key)
                 .ok_or(AppError::AgyToolReplayUnavailable)?;
+            // 热回填发送控制请求或切换停放前先核对原工具轮绑定是否支持 PDF 渲染，
+            // 防止旧钉选 V2 内核提前暂存原始回填、污染等待轮状态。
+            if turn.receipt_body.is_none() {
+                ensure_agy_pdf_render_capability(&media, &turn.transport)?;
+            }
             let hot_followup = has_suffix
                 && batch.has_plain_text_suffix()
                 && turn
@@ -963,7 +969,7 @@ impl ContinuationClaim {
                             error @ (AppError::AgyToolTurnFailed
                             | AppError::AgyToolTurnMissing
                             | AppError::ServiceUnavailable(_)),
-                        ) if history_closed.is_some() => {
+                        ) if history_closed.is_some() && !is_pdf_renderer_unavailable(&error) => {
                             // 客户端恰于 150s 热等临界抵达时，监督器可能刚完成主动停放并关闭热进程；
                             // 仅在有界窗口内等到原流持久化 source_parked 后的停放证明信号，才无感切走历史接续。
                             let close_until = until.min(Instant::now() + AGY_JOB_CLOSE_LIMIT);
@@ -1035,7 +1041,11 @@ impl ContinuationClaim {
                         result = &mut finish => {
                             match result {
                                 Ok(()) => false,
-                                Err(error @ (AppError::AgyToolTurnFailed | AppError::ServiceUnavailable(_) | AppError::BadRequest(_))) => {
+                                Err(
+                                    error @ (AppError::AgyToolTurnFailed
+                                    | AppError::ServiceUnavailable(_)
+                                    | AppError::BadRequest(_)),
+                                ) if !is_pdf_renderer_unavailable(&error) => {
                                     if !wait_for_history_closure(history_closed, until).await {
                                         return Err(error);
                                     }
@@ -1545,6 +1555,12 @@ fn gemini_error_body(error: AppError) -> (StatusCode, Value) {
             };
             (code, status, error.to_string())
         }
+        AppError::ServiceUnavailable(message)
+            if message == AGY_PDF_CAPABILITY_UNAVAILABLE_MESSAGE
+                || message == AGY_PDF_RENDERER_UNAVAILABLE_MESSAGE =>
+        {
+            (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", message)
+        }
         _ => (
             StatusCode::SERVICE_UNAVAILABLE,
             "UNAVAILABLE",
@@ -1781,7 +1797,7 @@ fn paired_tool_history(body: &Value) -> bool {
         .is_some_and(|batch| batch.pair(&batch.calls).is_some())
 }
 
-fn requested_media(body: &Value) -> Result<BTreeSet<&str>, AppError> {
+fn requested_media(body: &Value, messages_protocol: bool) -> Result<BTreeSet<&str>, AppError> {
     let supported_non_images = [
         "audio/wav",
         "audio/x-wav",
@@ -1805,6 +1821,48 @@ fn requested_media(body: &Value) -> Result<BTreeSet<&str>, AppError> {
             .flatten()
             .enumerate()
         {
+            if messages_protocol
+                && let Some(blocks) = part
+                    .pointer("/functionResponse/response/result")
+                    .and_then(Value::as_array)
+            {
+                // Messages 工具回包中的标准 base64 图片与 PDF 保留原始投影，在此补采以便统一视觉能力准入、GIF 策略与渲染能力门禁。
+                for (block_index, block) in blocks.iter().enumerate() {
+                    if block["source"]["type"] != "base64" {
+                        continue;
+                    }
+                    let field = || {
+                        Some(format!(
+                            "contents[{index}].parts[{part_index}].functionResponse.response.result[{block_index}].source"
+                        ))
+                    };
+                    match block["type"].as_str() {
+                        Some("document")
+                            if block["source"]["media_type"] == "application/pdf" =>
+                        {
+                            media.insert("application/pdf");
+                        }
+                        Some("image") => {
+                            let Some(mime) = block["source"]["media_type"].as_str() else {
+                                return Err(AppError::AgyInput {
+                                    reason: "AGY_INVALID_MEDIA",
+                                    message: "内嵌媒体缺少 MIME 类型",
+                                    field: field(),
+                                });
+                            };
+                            if !AGY_IMAGE_MIME_TYPES.contains(&mime) {
+                                return Err(AppError::AgyInput {
+                                    reason: "AGY_UNSUPPORTED_MEDIA_TYPE",
+                                    message: "AGY 入口不支持该媒体类型",
+                                    field: field(),
+                                });
+                            }
+                            media.insert(mime);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let nested = part.pointer("/functionResponse/parts").and_then(Value::as_array)
                 .into_iter().flatten().enumerate().map(|(n, item)| (Some(n), item));
             // Gemini 只在这些标准位置声明附件。业务结果中的同名 JSON 字段保持普通数据。
@@ -4117,7 +4175,7 @@ pub(super) async fn generate_messages(
         }
         if let Some(summary) = summary {
             let models = gemini_model_names(model, None);
-            let media = requested_media(&body)?;
+            let media = requested_media(&body, true)?;
             let deadline = input.started + Duration::from_secs(AGY_REQUEST_SECONDS as u64);
             let accounts = timeout_at(
                 deadline,
@@ -4209,7 +4267,7 @@ async fn execute(
         })
         .collect::<Vec<_>>();
     let stop_sequences = stops::VisibleStops::new(&body)?;
-    let media = requested_media(&body)?;
+    let media = requested_media(&body, matches!(protocol, ResponseProtocol::Messages))?;
     let thinking_config = body
         .pointer("/generationConfig/thinkingConfig")
         .filter(|_| model.starts_with("gemini-"));
@@ -4715,6 +4773,9 @@ async fn execute(
                     .map_err(|_| AppError::ServiceUnavailable("AGY环境准备超时".into()))??,
                 )
             };
+            // 仅当账号镜像具备 PDF 渲染依赖且已选 V2 内核包含 pdf_render.py 时才放行 PDF，
+            // 防止旧镜像或旧钉选内核把 tool_result PDF 当裸 base64 JSON 透传给上游。
+            ensure_agy_pdf_render_capability(&media, &transport)?;
             if portable_history {
                 if !transport.is_agy_tui() {
                     return Err(AppError::ServiceUnavailable(
@@ -19060,9 +19121,37 @@ fn is_agy_tui_native_tool_mismatch(code: &str) -> bool {
     )
 }
 
+const AGY_PDF_CAPABILITY_UNAVAILABLE_MESSAGE: &str =
+    "当前账号镜像或已选内核尚未支持 PDF 渲染，请升级账号镜像并切换至新版 V2 内核后重试";
+const AGY_PDF_RENDERER_UNAVAILABLE_MESSAGE: &str =
+    "当前账号运行镜像未安装 PDF 渲染依赖，请升级账号镜像后重试";
+
+/// 在派发给发送器前核对 PDF 渲染能力位，防止旧镜像或旧钉选内核将工具回包 PDF 当裸 base64 透传。
+/// @param media 请求采集到的媒体类型集合。@param transport 本次冻结的发送通道。@return 满足能力返回 Ok，否则返回 503。
+fn ensure_agy_pdf_render_capability(
+    media: &BTreeSet<&str>,
+    transport: &PreparedTransport,
+) -> Result<(), AppError> {
+    if media.contains("application/pdf") && !transport.supports_agy_pdf_render() {
+        return Err(AppError::ServiceUnavailable(
+            AGY_PDF_CAPABILITY_UNAVAILABLE_MESSAGE.into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 判断错误是否为运行镜像缺少 PDF 渲染依赖，避免热工具续轮对其误等停放关闭信号。
+/// @param error 待检查的应用错误。@return 是否为 PDF 渲染器缺失错误。
+fn is_pdf_renderer_unavailable(error: &AppError) -> bool {
+    matches!(error, AppError::ServiceUnavailable(message) if message == AGY_PDF_RENDERER_UNAVAILABLE_MESSAGE)
+}
+
 /// 投影受信发送器的输入错误。@param code 私有分类和字段。@return 允许公开的错误。
 pub(crate) fn agy_input_rejection(code: &str) -> AppError {
     let (kind, field) = code.split_once(':').map_or((code, ""), |parts| parts);
+    if kind == "agy_pdf_renderer_unavailable" {
+        return AppError::ServiceUnavailable(AGY_PDF_RENDERER_UNAVAILABLE_MESSAGE.into());
+    }
     if let Some(error) = agy_tui_session_error(kind, false) {
         return error;
     }
@@ -19123,6 +19212,10 @@ pub(crate) fn agy_input_rejection(code: &str) -> AppError {
         "gif_conversion_limit" => (
             "AGY_GIF_CONVERSION_LIMIT",
             "GIF 抽帧超过帧数、像素或请求大小上限",
+        ),
+        "pdf_conversion_limit" => (
+            "AGY_PDF_CONVERSION_LIMIT",
+            "PDF 转换超过文档数、页数或输出大小上限",
         ),
         "invalid_gemini_png" => ("AGY_INVALID_PNG", "内嵌 PNG 的结构或数据无效"),
         "unsupported_gemini_image_type" => {
@@ -19374,4 +19467,331 @@ pub fn aggregate(output: &mut Value, frame: Value) -> Result<(), AppError> {
         }
     }
     Ok(())
+}
+
+/// 核对 Messages tool_result PDF/图片媒体采集、公开 503 升级提示、旧内核热回填零请求拦截，以及缺依赖不误等停放信号。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn pdf_media_collection_capability_gate_and_finish_no_wait_on_renderer_unavailable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{
+        Router,
+        body::to_bytes,
+        http::{HeaderMap, HeaderValue},
+        routing::post,
+    };
+    use tokio::net::TcpListener;
+
+    // 1. requested_media 在 Messages 协议下补采 tool_result 中的 base64 PDF 与标准图片，在纯 Gemini 协议下保持原样。
+    let tool_pdf_and_img_body = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "读 PDF 与截图"}]},
+            {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "Read", "args": {}}}]},
+            {"role": "user", "parts": [{
+                "functionResponse": {
+                    "id": "c1",
+                    "name": "Read",
+                    "response": {
+                        "result": [
+                            {"type": "text", "text": "已读"},
+                            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/gif", "data": "R0lGODlh"}}
+                        ]
+                    }
+                }
+            }]}
+        ]
+    });
+    let msg_media = requested_media(&tool_pdf_and_img_body, true).unwrap();
+    assert!(msg_media.contains("application/pdf"));
+    assert!(msg_media.contains("image/gif"));
+    assert!(requested_media(&tool_pdf_and_img_body, false).unwrap().is_empty());
+
+    let tool_png_only = json!({
+        "contents": [{"role": "user", "parts": [{
+            "functionResponse": {
+                "id": "c1", "name": "Read",
+                "response": {"result": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw=="}}]}
+            }
+        }]}]
+    });
+    let png_media = requested_media(&tool_png_only, true).unwrap();
+    assert_eq!(png_media, BTreeSet::from(["image/png"]));
+
+    let tool_bad_img = json!({
+        "contents": [{"role": "user", "parts": [{
+            "functionResponse": {
+                "id": "c1", "name": "Read",
+                "response": {"result": [{"type": "image", "source": {"type": "base64", "media_type": "image/svg+xml", "data": "PHN2Zz4="}}]}
+            }
+        }]}]
+    });
+    assert!(matches!(
+        requested_media(&tool_bad_img, true).unwrap_err(),
+        AppError::AgyInput { reason: "AGY_UNSUPPORTED_MEDIA_TYPE", .. }
+    ));
+
+    // 2. 公开错误层保留两类受控 PDF 503 升级提示，同时继续脱敏其他内部 ServiceUnavailable 错误。
+    for expected in [
+        AGY_PDF_CAPABILITY_UNAVAILABLE_MESSAGE,
+        AGY_PDF_RENDERER_UNAVAILABLE_MESSAGE,
+    ] {
+        let (g_status, g_body) = gemini_error_body(AppError::ServiceUnavailable(expected.into()));
+        assert_eq!(g_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(g_body["error"]["message"], expected);
+
+        let m_resp = messages::error_response(AppError::ServiceUnavailable(expected.into()));
+        assert_eq!(m_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let m_bytes = to_bytes(m_resp.into_body(), 4096).await.unwrap();
+        let m_json: Value = serde_json::from_slice(&m_bytes).unwrap();
+        assert_eq!(m_json["error"]["message"], expected);
+    }
+    let (_, redacted) = gemini_error_body(AppError::ServiceUnavailable("内部私有详情".into()));
+    assert_eq!(redacted["error"]["message"], "AGY请求失败，请查询原请求状态");
+
+    // 3. agy_input_rejection 映射 pdf_conversion_limit(400) 与 agy_pdf_renderer_unavailable(503)。
+    assert!(matches!(
+        agy_input_rejection("pdf_conversion_limit:/body/contents/0/parts/1/inlineData/data"),
+        AppError::AgyInput {
+            reason: "AGY_PDF_CONVERSION_LIMIT",
+            field: Some(ref f),
+            ..
+        } if f == "contents[0].parts[1].inlineData"
+    ));
+    let unavail = agy_input_rejection("agy_pdf_renderer_unavailable");
+    assert!(is_pdf_renderer_unavailable(&unavail));
+
+    // 4. 旧钉选内核 (agy_pdf_render == false) 在热续轮收到 PDF 工具回包时，claim.finish 在发送任何 /internal/agy/tools
+    //    请求前直接返回 503，不污染原等待轮状态，后续订正为普通文本回填仍可成功收口。
+    let (service_old, token_old, mut turn_old, plain_backfill) = side_query_tool_turn_fixture().await;
+    let mut pdf_backfill = plain_backfill.clone();
+    pdf_backfill["contents"][2]["parts"][0]["functionResponse"]["response"] = json!({
+        "result": [
+            {"type": "text", "text": "已读"},
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}}
+        ]
+    });
+    let batch_old = ToolBatch::read(&pdf_backfill).unwrap().unwrap();
+    let session_old = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+    let active_old = tool_scope(true, Some(session_old));
+    let key_old = BatchKey::new(token_old.id, "gemini-synthetic", batch_old.prefix(), &batch_old.calls);
+    let source_old = "source-pdf-legacy-gate".to_string();
+    let pending_old = Receipt::new(
+        &key_old,
+        turn_old.account.id,
+        active_old.clone(),
+        Some(&source_old),
+        vec![None],
+    );
+    assert!(service_old.receipts.insert(&key_old, &pending_old).await.unwrap());
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let app_old = Router::new().route(
+        "/internal/agy/tools",
+        post(move |Json(payload): Json<Value>| {
+            let hits_srv = hits_srv.clone();
+            async move {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                Json(json!({
+                    "finished": true,
+                    "request_id": payload["request"]["request_id"],
+                    "previous_request_id": payload["previous_request_id"],
+                }))
+            }
+        }),
+    );
+    let listener_old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint_old = format!("http://{}", listener_old.local_addr().unwrap());
+    let server_old = tokio::spawn(async move { axum::serve(listener_old, app_old).await.unwrap() });
+    turn_old.transport = Arc::new(
+        PreparedTransport::agy_tui_test_fixture(
+            turn_old.account.id,
+            endpoint_old,
+            "fixture-env".into(),
+            1,
+            false,
+        )
+        .with_agy_pdf_render(false),
+    );
+    turn_old.mode = AgyToolContinuationMode::Claim;
+    turn_old.session_scope = Some(session_old.into());
+    service_old.registry().turns.insert(source_old.clone(), turn_old);
+
+    let deadline_old = Instant::now() + Duration::from_secs(5);
+    {
+        let Some(Continuation::Generate(_, _, mut claim_pdf)) = service_old
+            .continuation(
+                &token_old,
+                "gemini-synthetic",
+                &pdf_backfill,
+                &[],
+                Some(session_old),
+                ResponseProtocol::Messages,
+                false,
+                "http-pdf-old-kernel",
+                deadline_old,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("应命中旧内核热续轮认领");
+        };
+        let err = claim_pdf
+            .finish(
+                token_old.id,
+                ResponseProtocol::Messages,
+                &pdf_backfill,
+                &[],
+                deadline_old,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::ServiceUnavailable(ref msg) if msg == AGY_PDF_CAPABILITY_UNAVAILABLE_MESSAGE
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "旧内核绝不能收到 /internal/agy/tools 控制请求");
+        assert!(
+            service_old.registry().turns.get(&source_old).unwrap().receipt_body.is_none(),
+            "原等待轮回执状态应保持未冻结"
+        );
+    }
+    // 订正为不含 PDF 的结果后，同一原等待轮仍可正常完成热回填。
+    let Some(Continuation::Generate(_, _, mut claim_plain)) = service_old
+        .continuation(
+            &token_old,
+            "gemini-synthetic",
+            &plain_backfill,
+            &[],
+            Some(session_old),
+            ResponseProtocol::Messages,
+            false,
+            "http-plain-retry",
+            deadline_old,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("订正重试应继续命中原热等待轮");
+    };
+    claim_plain
+        .finish(
+            token_old.id,
+            ResponseProtocol::Messages,
+            &plain_backfill,
+            &[],
+            deadline_old,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    server_old.abort();
+
+    // 5. 新内核 (agy_pdf_render == true) 在 ContinuationClaim::finish 遇 agy_pdf_renderer_unavailable 时
+    //    立即返回 503，绝不误等未触发的 history_closed。
+    let (service, token, mut turn, mut backfill) = side_query_tool_turn_fixture().await;
+    backfill["contents"][2]["parts"][0]["functionResponse"]["response"] = json!({
+        "result": [
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}}
+        ]
+    });
+    let batch = ToolBatch::read(&backfill).unwrap().unwrap();
+    let session = "c2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3";
+    let active_scope = tool_scope(true, Some(session));
+    let key = BatchKey::new(token.id, "gemini-synthetic", batch.prefix(), &batch.calls);
+    let source = "source-pdf-unavail".to_string();
+    let pending = Receipt::new(
+        &key,
+        turn.account.id,
+        active_scope.clone(),
+        Some(&source),
+        vec![None],
+    );
+    assert!(service.receipts.insert(&key, &pending).await.unwrap());
+
+    let (_closed_tx, closed_rx) = watch::channel(false);
+    let app = Router::new().route(
+        "/internal/agy/tools",
+        post(|| async {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-flower2api-agy-input-rejection",
+                HeaderValue::from_static("agy_pdf_renderer_unavailable"),
+            );
+            (StatusCode::BAD_REQUEST, headers, "missing pypdfium2")
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let valid_snapshot = AgyAccessSnapshot {
+        account_id: turn.account.id,
+        credential_generation: 84,
+        access_token: "synthetic-valid-token".into(),
+        expires_at: runtime_transport::now_ms() as i64 + 3_600_000,
+        email: turn.account.email.clone(),
+    };
+    turn.transport = Arc::new(
+        PreparedTransport::agy_tui_test_fixture(
+            turn.account.id,
+            endpoint,
+            "fixture-env".into(),
+            1,
+            false,
+        )
+        .with_agy_pdf_render(true),
+    );
+    turn.mode = AgyToolContinuationMode::Claim;
+    turn.tui_snapshot = Some(valid_snapshot);
+    turn.history_closed = Some(closed_rx);
+    turn.session_scope = Some(session.into());
+    service.registry().turns.insert(source.clone(), turn);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let Some(Continuation::Generate(_, _, mut claim)) = service
+        .continuation(
+            &token,
+            "gemini-synthetic",
+            &backfill,
+            &[],
+            Some(session),
+            ResponseProtocol::Messages,
+            false,
+            "http-pdf-unavail",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("应命中热续轮认领");
+    };
+    let started = Instant::now();
+    let err = claim
+        .finish(
+            token.id,
+            ResponseProtocol::Messages,
+            &backfill,
+            &[],
+            deadline,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(is_pdf_renderer_unavailable(&err), "unexpected error: {err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "不应等待未关闭的 history_closed: {:?}",
+        started.elapsed()
+    );
+    server.abort();
 }

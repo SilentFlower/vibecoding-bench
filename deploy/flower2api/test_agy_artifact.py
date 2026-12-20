@@ -4792,7 +4792,7 @@ with tempfile.TemporaryDirectory() as root:
 assert len(paths) == len(resizes) == 1 and not paths[0].exists()
 
 for part, suffix, code in [
-        ({'inlineData':{'mimeType':'application/pdf','data':data}}, 'inlineData/mimeType','unsupported_gemini_media_type'),
+        ({'inlineData':{'mimeType':'audio/wav','data':data}}, 'inlineData/mimeType','unsupported_gemini_media_type'),
         ({'inline_data':{'mime_type':'video/mp4','data':data}}, 'inline_data/mime_type','unsupported_gemini_media_type'),
         ({'inlineData':{'data':data}}, 'inlineData/mimeType','invalid_gemini_media'),
         ({'inlineData':{'mimeType':'image/png','data':'YWJj'}}, 'inlineData/data','invalid_gemini_png'),
@@ -4807,6 +4807,19 @@ for part, suffix, code in [
     else:
         raise AssertionError('输入校验应在提交前拒绝')
     assert not target
+pdf_bad_target = []
+try:
+    parse({'inlineData':{'mimeType':'application/pdf','data':data}}, pdf_bad_target, offset=2)
+except InputError as error:
+    assert str(error) == 'invalid_gemini_media'
+    assert error.field == '/body/contents/360/parts/5/inlineData/data' and tui_rejections.STANDARD_FIELD.fullmatch(error.field)
+else:
+    raise AssertionError('非 PDF 魔数应以 invalid_gemini_media 拒绝')
+assert not pdf_bad_target
+pdf_ok_target = []
+pdf_b64 = base64.b64encode(b'%PDF-1.4\nminimal').decode()
+assert parse({'inlineData':{'mimeType':'application/pdf','data':pdf_b64,'displayName':'doc.pdf'}}, pdf_ok_target, offset=2) == ('原始问题', [])
+assert len(pdf_ok_target) == 1 and pdf_ok_target[0]['type'] == 'pdf' and pdf_ok_target[0]['displayName'] == 'doc.pdf'
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)
@@ -7252,7 +7265,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 for kernel_id in artifact.REGISTRATION_KERNELS:
                     with archive.extractfile(f'{kernel_id}/kernel.json') as stream:
                         receipts[kernel_id] = json.loads(stream.read())
-            self.assertEqual(92, len(files))
+            self.assertEqual(94, len(files))
             self.assertEqual(2, len(artifact.REGISTRATION_KERNELS))
             v1520, v161 = artifact.REGISTRATION_KERNELS
             self.assertNotEqual(v1520, v161)
@@ -7266,6 +7279,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 self.assertIn(f'{v2_kernel}/agy_runtime/tui_native_history.py', files)
                 self.assertIn(f'{v2_kernel}/agy_runtime/tui_stream.py', files)
                 self.assertIn(f'{v2_kernel}/agy_runtime/auto_compact.py', files)
+                self.assertIn(f'{v2_kernel}/agy_runtime/pdf_render.py', files)
                 self.assertIn(f'{v2_kernel}/agy_runtime/unicode17.py', files)
                 self.assertIn(f'{v2_kernel}/agy_runtime/adapter.json', files)
             self.assertEqual({f'{v1520}/kernel.json', f'{v161}/kernel.json'},

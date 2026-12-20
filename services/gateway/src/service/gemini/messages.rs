@@ -562,6 +562,67 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
                             "data": text(&block["source"]["data"])?,
                         },
                     }),
+                    ("user", Some("document")) => {
+                        let source = &block["source"];
+                        match source["type"].as_str() {
+                            Some("base64") => {
+                                let media_type = text(&source["media_type"])?;
+                                if media_type != "application/pdf" {
+                                    return Err(invalid("反重力 Messages 暂不支持此类文档媒体类型"));
+                                }
+                                let data = text(&source["data"])?;
+                                if let Some(context) =
+                                    block.get("context").filter(|value| !value.is_null())
+                                {
+                                    let context = text(context)?;
+                                    if !context.is_empty() {
+                                        parts.push(json!({"text": context}));
+                                    }
+                                }
+                                let mut inline = json!({
+                                    "mimeType": media_type,
+                                    "data": data,
+                                });
+                                if let Some(title) =
+                                    block.get("title").filter(|value| !value.is_null())
+                                {
+                                    let title = text(title)?;
+                                    if !title.is_empty() {
+                                        inline["displayName"] = json!(title);
+                                    }
+                                }
+                                json!({"inlineData": inline})
+                            }
+                            Some("text") => {
+                                let media_type = text(&source["media_type"])?;
+                                if media_type != "text/plain" {
+                                    return Err(invalid("反重力 Messages 暂不支持此类文本文档媒体类型"));
+                                }
+                                let data = text(&source["data"])?;
+                                if let Some(context) =
+                                    block.get("context").filter(|value| !value.is_null())
+                                {
+                                    let context = text(context)?;
+                                    if !context.is_empty() {
+                                        parts.push(json!({"text": context}));
+                                    }
+                                }
+                                if let Some(title) =
+                                    block.get("title").filter(|value| !value.is_null())
+                                {
+                                    let title = text(title)?;
+                                    if !title.is_empty() {
+                                        json!({"text": format!("[Document: {title}]\n{data}")})
+                                    } else {
+                                        json!({"text": data})
+                                    }
+                                } else {
+                                    json!({"text": data})
+                                }
+                            }
+                            _ => return Err(invalid("反重力 Messages 暂不支持此类文档来源")),
+                        }
+                    }
                     ("model", Some("thinking")) => {
                         let mut part = json!({"text": text(&block["thinking"])?, "thought": true});
                         if let Some(signature) =
@@ -1529,6 +1590,63 @@ mod tests {
             system_reminder_target(&convert_request(&request).unwrap()),
             None
         );
+    }
+
+    /// 核对用户消息 document 块（base64 PDF 与 text/plain）转换、title/context 映射及非法来源拒绝。@return 无。
+    #[test]
+    fn user_document_blocks_convert_pdf_and_plain_text_and_reject_unsupported_sources() {
+        let req = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "请总结以下两份材料"},
+                    {
+                        "type": "document",
+                        "title": "design.pdf",
+                        "context": "附加上下文说明",
+                        "cache_control": {"type": "ephemeral"},
+                        "citations": {"enabled": true},
+                        "source": {
+                            "type": "base64",
+                            "media_type": "application/pdf",
+                            "data": "JVBERi0xLjQK"
+                        }
+                    },
+                    {
+                        "type": "document",
+                        "title": "notes.txt",
+                        "context": "纯文背景",
+                        "source": {
+                            "type": "text",
+                            "media_type": "text/plain",
+                            "data": "第一行\n第二行"
+                        }
+                    }
+                ]
+            }]
+        });
+        let converted = convert_request(&req).unwrap();
+        let parts = converted["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[0], json!({"text": "请总结以下两份材料"}));
+        assert_eq!(parts[1], json!({"text": "附加上下文说明"}));
+        assert_eq!(
+            parts[2],
+            json!({"inlineData": {"mimeType": "application/pdf", "data": "JVBERi0xLjQK", "displayName": "design.pdf"}})
+        );
+        assert_eq!(parts[3], json!({"text": "纯文背景"}));
+        assert_eq!(parts[4], json!({"text": "[Document: notes.txt]\n第一行\n第二行"}));
+
+        // 拒绝 url / file 来源、非 PDF base64、非 text/plain 文本与 assistant 角色 document。
+        for bad in [
+            json!({"messages": [{"role": "user", "content": [{"type": "document", "source": {"type": "url", "url": "https://example.invalid/a.pdf"}}]}]}),
+            json!({"messages": [{"role": "user", "content": [{"type": "document", "source": {"type": "file", "file_id": "file_1"}}]}]}),
+            json!({"messages": [{"role": "user", "content": [{"type": "document", "source": {"type": "base64", "media_type": "application/msword", "data": "AA=="}}]}]}),
+            json!({"messages": [{"role": "user", "content": [{"type": "document", "source": {"type": "text", "media_type": "text/html", "data": "<p>x</p>"}}]}]}),
+            json!({"messages": [{"role": "assistant", "content": [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}}]}]}),
+        ] {
+            assert!(convert_request(&bad).is_err(), "应拒绝非法 document: {bad}");
+        }
     }
 
     #[test]

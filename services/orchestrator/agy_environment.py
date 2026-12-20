@@ -412,6 +412,10 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
         if (tui and labels.get('vibebench.agy-credential-relay-protocol') == '1'
                 and 'token_relay.py' in metadata['files']):
             binding = {**binding, 'agy_credential_relay_protocol': 1}
+        # 账号镜像具备独立 PDF 渲染依赖且已选 V2 内核包含 pdf_render.py 时，才放行 PDF 请求。
+        if (tui and labels.get('vibebench.agy-pdf-render-protocol') == '1'
+                and 'pdf_render.py' in metadata['files']):
+            binding = {**binding, 'agy_pdf_render_protocol': 1}
         if tui and labels.get('vibebench.agy-generation-seconds') == '240':
             binding = {**binding, 'agy_generation_seconds': 240}
         if (tui and labels.get('vibebench.agy-tui-stream-seconds') == '1800'

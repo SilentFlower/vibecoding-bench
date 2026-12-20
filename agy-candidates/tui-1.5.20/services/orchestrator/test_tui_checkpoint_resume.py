@@ -1264,6 +1264,330 @@ class CheckpointTests(TestCase):
         self.assertGreater(rule_pos, followup_pos)
         self.assertLess(len(rem[:followup_pos + len('[工具结果之后的用户消息]\n请先只改测试文件')].encode('utf-8')), 4096)
 
+    def test_pdf_user_mixed_numbering_cold_budget_and_parked_rollback_preservation(self):
+        """核对多页 PDF 与图片混排编号、冷历史从新到旧配额分配，以及停放恢复遇坏 PDF 时保护原检查点不损毁。@return 无。"""
+        import base64
+        from agy_runtime import pdf_render, tui_history
+
+        png_b64 = (
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+        )
+        png_bytes = base64.b64decode(png_b64)
+
+        def fake_pdf_b64(pages, tag):
+            return base64.b64encode(f'%PDF-1.4\n%PAGES={pages}\n%TAG={tag}\n'.encode('ascii')).decode('ascii')
+
+        def fake_render(raw_bytes, *, max_pages=100, dpi=0, max_edge=0, max_output_bytes=32 * 1024 * 1024,
+                        until=None, render_deadline=None, cancelled=None, field='/body/contents'):
+            if b'CORRUPT' in raw_bytes:
+                raise InputError('invalid_gemini_media', field=field)
+            marker = raw_bytes.split(b'%PAGES=', 1)[1].split(b'\n', 1)[0]
+            total = int(marker)
+            count = min(total, max_pages)
+            return total, [png_bytes for _ in range(count)]
+
+        with patch.object(pdf_render, 'render_pdf_bytes', side_effect=fake_render):
+            # 1. 当前轮混合 3 页 PDF + 1 张 PNG，验证展开为 4 张图且按真实序号范围生成名称标签。
+            self.session = '1' * 64
+            user_turn = {'role': 'user', 'parts': [
+                {'text': '请对照两个附件'},
+                {'inlineData': {'mimeType': 'application/pdf', 'data': fake_pdf_b64(3, 'cur'), 'displayName': 'spec.pdf'}},
+                {'inlineData': {'mimeType': 'image/png', 'data': png_b64, 'displayName': 'ui.png'}},
+            ]}
+            self._send([user_turn], messages=True, tools=False)
+            self.assertEqual(len(self.actors[-1].images_received[-1]), 4)
+            prompt = self.actors[-1].prompts[-1]
+            self.assertIn('本轮附件名称（按序号）', prompt)
+            self.assertIn('"1-3": "spec.pdf"', prompt)
+            self.assertIn('"4": "ui.png"', prompt)
+
+            # 2. 冷历史合并偏移 + 从新到旧配额 + 单次解码校验：
+            #    历史含 2 张旧图，当前轮含 3 页 spec.pdf + 1 张 ui.png，合并后历史占 1-2，当前轮名称标签必须为 3-5 与 6。
+            self.session = '4' * 64
+            cold_history = [
+                {'role': 'user', 'parts': [
+                    {'text': '历史轮'},
+                    {'inlineData': {'mimeType': 'image/png', 'data': png_b64}},
+                    {'inlineData': {'mimeType': 'image/png', 'data': png_b64}},
+                ]},
+                ANSWER,
+                user_turn,
+            ]
+            self._send(cold_history, messages=True, tools=False)
+            cold_actor = self.actors[-1]
+            self.assertIsNotNone(cold_actor.seed)
+            self.assertEqual(len(cold_actor.seed[1]), 2)
+            self.assertEqual(len(cold_actor.images_received[-1]), 4)
+            self.assertIn('"3-5": "spec.pdf"', cold_actor.prompts[-1])
+            self.assertIn('"6": "ui.png"', cold_actor.prompts[-1])
+
+            # 2a. 反向混排回归（P1-2）：历史含 3 页 PDF、当前轮仅带单张具名 PNG，截图最终名称编号须偏移为 4。
+            self.session = '6' * 64
+            reverse_cold = [
+                {'role': 'user', 'parts': [
+                    {'text': '历史含三页文档'},
+                    {'inlineData': {'mimeType': 'application/pdf', 'data': fake_pdf_b64(3, 'histpdf'), 'displayName': 'hist.pdf'}},
+                ]},
+                ANSWER,
+                {'role': 'user', 'parts': [
+                    {'text': '请对照新截图'},
+                    {'inlineData': {'mimeType': 'image/png', 'data': png_b64, 'displayName': 'ui.png'}},
+                ]},
+            ]
+            self._send(reverse_cold, messages=False, tools=False)
+            rev_actor = self.actors[-1]
+            self.assertIsNotNone(rev_actor.seed)
+            self.assertEqual(len(rev_actor.seed[1]), 3)
+            self.assertEqual(len(rev_actor.images_received[-1]), 1)
+            self.assertIn('"4": "ui.png"', rev_actor.prompts[-1])
+            self.assertNotIn('"1": "ui.png"', rev_actor.prompts[-1])
+
+            # 2b. 冷历史含旧 PDF(5页) + 较新 PDF(5页) + 当前轮 PDF(3页)，上限设为 8 页；同时核验历史 PDF 仅校验解码一次。
+            budget = pdf_render.PdfBudget(max_pages=8)
+            cur_expanded, cur_spans, cur_notes = pdf_render.expand_current_media(
+                [{'type': 'pdf', 'mimeType': 'application/pdf', 'data': fake_pdf_b64(3, 'c'),
+                  'displayName': 'c.pdf', 'field': '/body/contents/4/parts/0/inlineData/data'}],
+                budget,
+            )
+            self.assertEqual(len(cur_expanded), 3)
+            self.assertEqual(pdf_render.format_media_labels(cur_spans), {'1-3': 'c.pdf'})
+            self.assertEqual(cur_notes, [])
+            history_turns = [
+                {'role': 'user', 'parts': [
+                    {'inlineData': {'mimeType': 'image/png', 'data': png_b64}},
+                    {'inlineData': {'mimeType': 'application/pdf', 'data': fake_pdf_b64(5, 'oldest'), 'displayName': 'old.pdf'}},
+                ]},
+                ANSWER,
+                {'role': 'user', 'parts': [
+                    {'inlineData': {'mimeType': 'application/pdf', 'data': fake_pdf_b64(5, 'newer'), 'displayName': 'new.pdf'}},
+                ]},
+                ANSWER,
+            ]
+            with patch.object(tui_history, 'inline_media', wraps=tui_history.inline_media) as wrapped_media:
+                steps, hist_images = tui_history.native_history(history_turns, messages=True, pdf_budget=budget)
+            # 1 张历史 PNG + 2 份历史 PDF，每份历史 PDF 仅经 _prerender_history_pdfs 校验一次（共 3 次），无重复解码。
+            self.assertEqual(wrapped_media.call_count, 3)
+            self.assertEqual(len(hist_images), 6)
+            joined_steps = '\n'.join(text for _, text in steps)
+            self.assertIn('"image":1', joined_steps)
+            self.assertIn('"omitted":true', joined_steps)
+            self.assertIn(pdf_render.OMITTED_HISTORY_NOTE, joined_steps)
+            self.assertIn('"images":[2,3,4,5,6]', joined_steps)
+
+            # 3. 停放恢复遇到坏 PDF 尾批：在替换原库前走 BeforeSendRejected，原 .db 与 session.json 完好无损；
+            #    订正为合法 2 页 PDF 尾批并附带本轮 1 页 PDF + 截图，验证停放恢复复用检查点且当前名称偏移为 3 与 4。
+            self.session = '2' * 64
+            pending = deepcopy(self._park([QUESTION, ANSWER]))
+            original = self.actors[-1]
+            scope_dir = original.folder.parent.parent if original.folder.parent.name == 'workspaces' else original.folder
+            state_file = scope_dir / 'session.json'
+            before_db = original.db.read_bytes()
+            before_state = state_file.read_bytes()
+
+            bad_pending = deepcopy(pending)
+            bad_pending[-1]['parts'][0]['functionResponse']['response'] = {
+                'result': [
+                    {'type': 'text', 'text': '坏 PDF'},
+                    {'type': 'document', 'title': 'bad.pdf', 'source': {
+                        'type': 'base64', 'media_type': 'application/pdf',
+                        'data': fake_pdf_b64(2, 'CORRUPT'),
+                    }},
+                ]
+            }
+            bad_sub = self._submission(bad_pending, messages=True, tools=True)
+            self.owner.submit(bad_sub)
+            rejected_event = None
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == bad_sub['request_id'] and kind in ('rejected', 'job_finalized'):
+                    rejected_event = (kind, data)
+                    break
+            self.assertEqual(rejected_event[0], 'rejected', rejected_event)
+            self.assertEqual(rejected_event[1].get('code'), 'invalid_gemini_media')
+            self.assertTrue(rejected_event[1].get('before_send'))
+            self.assertEqual(original.db.read_bytes(), before_db)
+            self.assertEqual(state_file.read_bytes(), before_state)
+            self.assertFalse(list(original.db.parent.glob('*.tmp')))
+
+            good_pending = deepcopy(pending)
+            good_pending[-1]['parts'][0]['functionResponse']['response'] = {
+                'result': [
+                    {'type': 'text', 'text': '好 PDF'},
+                    {'type': 'document', 'title': 'ok.pdf', 'source': {
+                        'type': 'base64', 'media_type': 'application/pdf',
+                        'data': fake_pdf_b64(2, 'GOOD'),
+                    }},
+                ]
+            }
+            good_pending[-1]['parts'].extend([
+                {'text': '再看当前轮附件'},
+                {'inlineData': {'mimeType': 'application/pdf', 'data': fake_pdf_b64(1, 'tailcur'), 'displayName': 'cur.pdf'}},
+                {'inlineData': {'mimeType': 'image/png', 'data': png_b64, 'displayName': 'tail.png'}},
+            ])
+            resumed = self._send(good_pending, messages=True, tools=True)
+            self.assertEqual(resumed.get('checkpoint_resume'), 'parked_tool')
+            self.assertIsNone(self.actors[-1].seed)
+            self.assertEqual(len(self.actors[-1].images_received[-1]), 4)
+            self.assertIn('"3": "cur.pdf"', self.actors[-1].prompts[-1])
+            self.assertIn('"4": "tail.png"', self.actors[-1].prompts[-1])
+
+            # 4. P0-1 防重回归：完整历史带 PDF 在写入后异常落盘 unresolved，同一会话增量重发及相邻文本重新分片
+            #    必须算出完全一致的 prompt_sha256 并被 unresolved 拦截，绝不重复提交。
+            self.session = '5' * 64
+            seed_turn = {'role': 'user', 'parts': [
+                {'text': '首轮带图'},
+                {'inlineData': {'mimeType': 'image/png', 'data': png_b64}},
+            ]}
+            self._send([seed_turn], messages=False, tools=False)
+            pdf_part = {'inlineData': {'mimeType': 'application/pdf', 'data': fake_pdf_b64(1, 'dedup'), 'displayName': 'dedup.pdf'}}
+            full_turn = [seed_turn, ANSWER, {'role': 'user', 'parts': [{'text': '请看附件'}, pdf_part]}]
+            full_sub = self._submission(full_turn, messages=False, tools=False)
+            ask_calls = [0]
+
+            def fail_after_write(actor, prompt, until, cancelled, *, before_write, **options):
+                ask_calls[0] += 1
+                before_write()
+                raise InputError('agy_tui_process_ended')
+
+            with patch.object(FixtureActor, 'ask', fail_after_write):
+                self.owner.submit(full_sub)
+                while True:
+                    kind, req, data = self.events.get(timeout=5)
+                    if req == full_sub['request_id'] and kind in ('rejected', 'job_finalized'):
+                        break
+            self.assertEqual(ask_calls[0], 1)
+
+            # 增量重发（contents 下标 2 -> 0）与相邻文本重分片（parts 下标 1 -> 2）均必须命中同一 unresolved 回执。
+            for label, retry_contents in [
+                ('incremental', [{'role': 'user', 'parts': [{'text': '请看附件'}, pdf_part]}]),
+                ('resplit', [seed_turn, ANSWER, {'role': 'user', 'parts': [{'text': '请看'}, {'text': '附件'}, pdf_part]}]),
+            ]:
+                retry_sub = self._submission(retry_contents, messages=False, tools=False)
+                with self.assertRaises(InputError, msg=label) as dup_ctx:
+                    self.owner.submit(retry_sub)
+                self.assertEqual(str(dup_ctx.exception), 'agy_tui_session_uncertain', label)
+            self.assertEqual(ask_calls[0], 1)
+
+    def test_finish_tools_extracts_messages_pdf_out_of_lock_and_keeps_waiting_job_on_error(self):
+        """热工具回填在锁外抽取并渲染 Messages PDF/图片；坏 PDF、坏图片与缺依赖返回对应 control_error 且不伤原等待工具轮。@return 无。"""
+        import base64
+        from agy_runtime import pdf_render
+
+        png_b64 = (
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+        )
+        png_bytes = base64.b64decode(png_b64)
+        good_pdf_b64 = base64.b64encode(b'%PDF-1.4\n%GOOD\n').decode('ascii')
+        corrupt_pdf_b64 = base64.b64encode(b'%PDF-1.4\n%CORRUPT\n').decode('ascii')
+        missing_pdf_b64 = base64.b64encode(b'%PDF-1.4\n%MISSING\n').decode('ascii')
+
+        def fake_render(raw_bytes, *, max_pages=100, dpi=0, max_edge=0, max_output_bytes=32 * 1024 * 1024,
+                        until=None, render_deadline=None, cancelled=None, field='/body/contents'):
+            if b'%CORRUPT' in raw_bytes:
+                raise InputError('invalid_gemini_media', field=field)
+            if b'%MISSING' in raw_bytes:
+                raise InputError('agy_pdf_renderer_unavailable')
+            return 2, [png_bytes, png_bytes]
+
+        self.session = '3' * 64
+        head = [{'role': 'user', 'parts': [{'text': '读取'}]}]
+        parent = self._submission(head, messages=True, tools=True)
+
+        control_events = []
+        emit = self.owner.emit
+        tool_ready = Event()
+        delivered_results = []
+
+        def on_event(kind, req=None, **data):
+            emit(kind, req, **data)
+            if kind in ('control_error', 'tools_finished'):
+                control_events.append((req, kind, data))
+            if data.get('event', {}).get('native_tool_pending'):
+                tool_ready.set()
+
+        def capture_resume(actor, results, until, cancelled, *, on_delivered, **options):
+            delivered_results.append(deepcopy(results))
+            return FixtureActor.ask(actor, '继续', until, cancelled, before_write=on_delivered)
+
+        def call_finish(result_blocks):
+            body = deepcopy(parent['body'])
+            body['contents'].extend([
+                {'role': 'model', 'parts': [{'functionCall': CALL}]},
+                {'role': 'user', 'parts': [{'functionResponse': {
+                    'id': CALL['id'], 'name': CALL['name'], 'response': {'result': result_blocks},
+                }}]},
+            ])
+            req_id = str(uuid4())
+            done = Event()
+            self.owner.finish_tools({
+                'request_id': req_id, 'previous_request_id': parent['request_id'],
+                'api_token_id': 3, 'body': body,
+            }, done)
+            self.assertTrue(done.wait(5))
+            matched = [e for e in control_events if e[0] == req_id]
+            self.assertEqual(len(matched), 1)
+            return matched[0][1], matched[0][2], body
+
+        with patch.object(pdf_render, 'render_pdf_bytes', side_effect=fake_render), \
+                patch.object(tui_supervisor, 'MCP_HOT_WAIT_SECONDS', 5), \
+                patch.object(self.owner, 'emit', on_event), \
+                patch.object(FixtureActor, 'resume_tools', capture_resume):
+            self.owner.submit(parent)
+            self.assertTrue(tool_ready.wait(5))
+
+            # 1. 坏 PDF -> control_error('invalid_gemini_media')，原等待工具轮存活且未写 receipt
+            kind, data, _ = call_finish([{'type': 'document', 'source': {
+                'type': 'base64', 'media_type': 'application/pdf', 'data': corrupt_pdf_b64,
+            }}])
+            self.assertEqual((kind, data.get('code')), ('control_error', 'invalid_gemini_media'))
+            self.assertIsNone(self.owner.jobs[parent['request_id']].receipt)
+
+            # 2. 坏 PNG 图片 -> control_error('invalid_gemini_png')，不误退化 503
+            kind, data, _ = call_finish([{'type': 'image', 'source': {
+                'type': 'base64', 'media_type': 'image/png', 'data': base64.b64encode(b'not-a-png').decode('ascii'),
+            }}])
+            self.assertEqual((kind, data.get('code')), ('control_error', 'invalid_gemini_png'))
+            self.assertIsNone(self.owner.jobs[parent['request_id']].receipt)
+
+            # 3. 缺渲染依赖 -> control_error('agy_pdf_renderer_unavailable')
+            kind, data, _ = call_finish([{'type': 'document', 'source': {
+                'type': 'base64', 'media_type': 'application/pdf', 'data': missing_pdf_b64,
+            }}])
+            self.assertEqual((kind, data.get('code')), ('control_error', 'agy_pdf_renderer_unavailable'))
+            self.assertIsNone(self.owner.jobs[parent['request_id']].receipt)
+
+            # 4. 订正为合法 PDF + 截图 -> tools_finished，随后提交跟随轮成功交付 3 张 steer 图且不含裸 PDF base64
+            kind, _, good_body = call_finish([
+                {'type': 'text', 'text': '工具文本'},
+                {'type': 'document', 'title': 'manual.pdf', 'source': {
+                    'type': 'base64', 'media_type': 'application/pdf', 'data': good_pdf_b64,
+                }},
+                {'type': 'image', 'source': {
+                    'type': 'base64', 'media_type': 'image/png', 'data': png_b64,
+                }},
+            ])
+            self.assertEqual(kind, 'tools_finished')
+            child = self._submission(good_body['contents'], messages=True, tools=True)
+            child.update(previous_tool_attempt=parent['request_id'], previous_tool_revision=self.revision,
+                         credential_snapshot=deepcopy(parent['credential_snapshot']))
+            self.owner.submit(child)
+            while True:
+                ev_kind, req, ev_data = self.events.get(timeout=5)
+                if ev_kind == 'rejected':
+                    self.fail(f'unexpected rejected: {req} {ev_data}')
+                if req == child['request_id'] and ev_kind == 'job_finalized':
+                    self.assertEqual(ev_data.get('status'), 'completed', ev_data)
+                    break
+
+        self.assertEqual(len(delivered_results), 1)
+        item = delivered_results[0][0]
+        self.assertEqual(len(item['_steer_images']), 3)
+        serialized = json.dumps(item['response'], ensure_ascii=False)
+        self.assertNotIn(good_pdf_b64, serialized)
+        self.assertNotIn(png_b64, serialized)
+        self.assertIn('"images": [1, 2]', serialized)
+        self.assertIn('"image": 3', serialized)
+
 
 class SteerAndFallbackTests(TestCase):
     """覆盖超 10KB 工具输出 send-immediately steer 拆分、状态机、转录门禁与降级防线的真实行为单测。"""
@@ -2250,4 +2574,320 @@ class SteerAndFallbackTests(TestCase):
         ]:
             parked_other, elapsed_other, _, _, _, _ = run_case(calls, messages_history=mh)
             self.assertFalse(parked_other, f'{label} 不应命中 30s 短热等窗口, elapsed={elapsed_other:.3f}')
+
+
+class PdfSupportTests(TestCase):
+    """覆盖独立 PDF 渲染器预算/降档/进程组清理，以及忙态 steer 挂图与 _answer 媒体数量核验。"""
+
+    def setUp(self):
+        """建立隔离临时目录。@return 无。"""
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_pdf_render_budget_fallback_framing_and_missing_dependency(self):
+        """核对三档分辨率、超页额截断提示、超字节 72 DPI 降档重试、帧解码与缺 pypdfium2 实跑 -I -B 子进程。@return 无。"""
+        import base64
+        import struct
+        from agy_runtime import pdf_render
+
+        self.assertEqual(pdf_render._select_profile(1), (144, 1568))
+        self.assertEqual(pdf_render._select_profile(10), (144, 1568))
+        self.assertEqual(pdf_render._select_profile(11), (108, 1280))
+        self.assertEqual(pdf_render._select_profile(30), (108, 1280))
+        self.assertEqual(pdf_render._select_profile(31), (96, 1024))
+
+        png_bytes = base64.b64decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+        )
+        # 1. 合法二进制帧解码与超上限拒绝
+        valid_payload = struct.pack('>II', 5, 2) + struct.pack('>I', len(png_bytes)) + png_bytes + struct.pack('>I', len(png_bytes)) + png_bytes
+        self.assertEqual(pdf_render._decode_frames(valid_payload, 10, 4096, '/body/contents'), (5, [png_bytes, png_bytes]))
+        with self.assertRaises(InputError) as over_ctx:
+            pdf_render._decode_frames(valid_payload, 10, len(png_bytes), '/body/contents')
+        self.assertEqual(str(over_ctx.exception), 'pdf_conversion_limit')
+        self.assertEqual(over_ctx.exception.diagnostic_code, 'pdf_output_bytes')
+
+        # 2. PdfBudget 首档超字节时按 72 DPI / 896px 降档重试一次，且共享同一单轮累计截止时间与截断提示
+        seen_calls = []
+
+        def fake_render(raw, *, max_pages, dpi, max_edge, max_output_bytes, until, render_deadline, cancelled, field):
+            seen_calls.append((dpi, max_edge, render_deadline))
+            if dpi == 0:
+                raise InputError('pdf_conversion_limit', field=field, diagnostic_code='pdf_output_bytes')
+            return 130, [png_bytes] * max_pages
+
+        budget = pdf_render.PdfBudget(max_pages=2)
+        with patch.object(pdf_render, 'render_pdf_bytes', side_effect=fake_render):
+            res = budget.render(b'%PDF-1.4\nok', display_name='huge.pdf', field='/body/contents/0/parts/0/inlineData/data')
+        self.assertEqual(len(seen_calls), 2)
+        self.assertEqual((seen_calls[0][0], seen_calls[0][1]), (0, 0))
+        self.assertEqual((seen_calls[1][0], seen_calls[1][1]), (pdf_render.PDF_FALLBACK_DPI, pdf_render.PDF_FALLBACK_MAX_EDGE))
+        # 首档与降档重试必须共用首次冻结的同一 render_deadline，绝不重置计时。
+        self.assertIsNotNone(seen_calls[0][2])
+        self.assertEqual(seen_calls[0][2], seen_calls[1][2])
+        self.assertEqual(budget.clone().deadline, seen_calls[0][2])
+        self.assertEqual(res.total_pages, 130)
+        self.assertEqual(res.rendered_pages, 2)
+        self.assertIn('huge.pdf', res.truncation_note)
+        self.assertIn('130', res.truncation_note)
+        self.assertIn('1–2', res.truncation_note)
+        # 配额耗尽后同轮下一份 PDF 直接抛 pdf_conversion_limit
+        with self.assertRaises(InputError) as exhausted:
+            budget.render(b'%PDF-1.4\nsecond', field='/body/contents/0/parts/1/inlineData/data')
+        self.assertEqual(str(exhausted.exception), 'pdf_conversion_limit')
+
+        # 3. 无 pypdfium2 环境下真实启动 python3 -I -B pdf_render.py，确认返回 agy_pdf_renderer_unavailable
+        try:
+            import pypdfium2  # noqa: F401
+            has_pypdfium2 = True
+        except ImportError:
+            has_pypdfium2 = os.path.isdir(pdf_render.PDF_TRUSTED_SITE)
+        if not has_pypdfium2:
+            with self.assertRaises(InputError) as unavail:
+                pdf_render.render_pdf_bytes(b'%PDF-1.4\nminimal')
+            self.assertEqual(str(unavail.exception), 'agy_pdf_renderer_unavailable')
+
+    def test_pdf_render_killpg_cleans_subprocess_on_cancel_and_timeout(self):
+        """取消事件与单轮累计超时触发时，render_pdf_bytes 均须通过 killpg(SIGKILL) 终止并回收新会话子进程。@return 无。"""
+        import base64
+        import struct
+        import subprocess
+        import sys
+        from agy_runtime import pdf_render
+
+        pid_box = []
+        real_popen = subprocess.Popen
+
+        def slow_popen(cmd, **kwargs):
+            self.assertTrue(kwargs.get('start_new_session'))
+            self.assertNotIn('preexec_fn', kwargs)
+            proc = real_popen(
+                [sys.executable, '-I', '-B', '-c', 'import sys, time; sys.stdin.read(); time.sleep(30)'],
+                stdin=kwargs['stdin'], stdout=kwargs['stdout'], stderr=kwargs['stderr'],
+                start_new_session=True,
+            )
+            pid_box.append(proc.pid)
+            return proc
+
+        # 1. 取消事件即时终止子进程组并抛 request_cancelled
+        cancel = Event()
+        timer = tui_supervisor.threading.Timer(0.15, cancel.set)
+        timer.start()
+        try:
+            with patch.object(pdf_render.subprocess, 'Popen', side_effect=slow_popen):
+                with self.assertRaises(InputError) as ctx:
+                    pdf_render.render_pdf_bytes(b'%PDF-1.4\nslow', cancelled=cancel)
+        finally:
+            timer.cancel()
+        self.assertEqual(str(ctx.exception), 'request_cancelled')
+        self.assertEqual(len(pid_box), 1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid_box[0], 0)
+
+        # 2. 单轮累计超时：PdfBudget 冻结 0.28s 窗口，首份慢 PDF 耗时 0.16s 成功，第二份再耗 0.25s 突破累计窗口被强杀并抛 pdf_conversion_limit。
+        png_bytes = base64.b64decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+        )
+        valid_frame = struct.pack('>III', 1, 1, len(png_bytes)) + png_bytes
+        frame_hex = valid_frame.hex()
+        timeout_pids = []
+
+        def paced_popen(cmd, **kwargs):
+            idx = len(timeout_pids)
+            delay = 0.14 if idx == 0 else 5.0
+            script = (
+                f'import sys, time; sys.stdin.buffer.read(); time.sleep({delay}); '
+                f'sys.stdout.buffer.write(bytes.fromhex({frame_hex!r})); sys.stdout.buffer.flush()'
+            )
+            proc = real_popen(
+                [sys.executable, '-I', '-B', '-c', script],
+                stdin=kwargs['stdin'], stdout=kwargs['stdout'], stderr=kwargs['stderr'],
+                start_new_session=True,
+            )
+            timeout_pids.append(proc.pid)
+            return proc
+
+        budget = pdf_render.PdfBudget(timeout_seconds=0.28)
+        started = time.monotonic()
+        with patch.object(pdf_render.subprocess, 'Popen', side_effect=paced_popen):
+            first = budget.render(b'%PDF-1.4\nfirst', until=time.monotonic() + 10)
+            self.assertEqual(first.rendered_pages, 1)
+            with self.assertRaises(InputError) as timeout_ctx:
+                budget.render(b'%PDF-1.4\nsecond', until=time.monotonic() + 10)
+        elapsed = time.monotonic() - started
+        self.assertEqual(str(timeout_ctx.exception), 'pdf_conversion_limit')
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(len(timeout_pids), 2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(timeout_pids[1], 0)
+
+    def test_busy_steer_attaches_images_verifies_transcript_media_and_forbids_raw_fallback(self):
+        """忙态 steer 挂图先于首片贴图并核验 transcript USER_INPUT.media 数量；贴图失败禁止降级回裸 MCP。@return 无。"""
+        from agy_runtime import tui_caller_tools, tui_history
+
+        png_b64 = (
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+        )
+        steer_img = {'type': 'image', 'mimeType': 'image/png', 'data': png_b64}
+        normalized_tools = interactive.tool_definitions({'tools': [{'functionDeclarations': [TOOL]}]})
+
+        # 1. plan_steer 遇到 _steer_images 必生成 SteerPlan，MCP 侧清理内部字段
+        tool_batch = [{
+            'id': 'c-pdf', 'name': 'Read',
+            'response': {'result': [{'type': 'text', 'text': 'ok'}, {'type': 'document', 'source': {'type': 'attachment', 'images': [1, 2]}}]},
+            '_steer_images': [steer_img, steer_img],
+            '_steer_notes': ['[提示：测试截断]'],
+        }]
+        plan = tui_caller_tools.plan_steer(tool_batch)
+        self.assertIsNotNone(plan)
+        self.assertEqual(len(plan.steer_images), 2)
+        self.assertNotIn('_steer_images', plan.mcp_results[0])
+        self.assertNotIn('_steer_notes', plan.mcp_results[0])
+        self.assertIn('第 1-2 张图片附件', plan.steer_text)
+        self.assertIn('[提示：测试截断]', plan.steer_text)
+
+        # 2. _deliver 阶段二先 attach_images 再写 steer 切片，并设置 attachment_bar_dirty 与 steered_image_counts
+        events_order = []
+
+        class FakeTerm:
+            def __init__(self):
+                self.pending = bytearray()
+                self.prompt_submit_at = None
+                self.prompt_submit_cap = None
+                self.awaiting_paste_echo = False
+                self.before_prompt_write = None
+                self.has_error_card = False
+                self._queued = 0
+                self.projection = SimpleNamespace(busy=lambda: True, queued_count=lambda: self._queued)
+
+            def redraw(self):
+                pass
+
+            def send(self, piece, *, before_write=None, diagnostic=None):
+                events_order.append(('send', piece))
+                self.before_prompt_write = before_write
+                self.pending.extend(piece.encode('utf-8'))
+                self.prompt_submit_at = time.monotonic()
+
+            def advance(self, until, cancelled):
+                if self.before_prompt_write is not None:
+                    cb, self.before_prompt_write = self.before_prompt_write, None
+                    cb()
+                    self.pending.clear()
+                    self.prompt_submit_at = None
+                    self._queued += 1
+                    return False
+                for rf in sorted(caller.folder.glob('reply-*')):
+                    sf = caller.folder / ('sent-' + rf.name[6:])
+                    if not sf.exists():
+                        sf.write_text('', encoding='utf-8')
+                return False
+
+        caller = tui_caller_tools.CallerTools(self.root, normalized_tools)
+        self.addCleanup(caller.close)
+        caller.native_turn_expired = lambda *a, **kw: False
+        c0 = caller.folder / 'call-pdf.json'
+        c0.write_text('{}', encoding='utf-8')
+        caller.batch = {'calls': [{'id': 'c-pdf', 'name': 'Read', 'args': {}}], 'bound': {0: c0}, 'results': None}
+
+        actor = object.__new__(interactive.Conversation)
+        actor.home = self.root
+        actor.work = self.root
+        actor.resume = str(uuid4())
+        actor.after_planner = 1
+        actor.page_reader = None
+        actor.planned_calls = None
+        actor.caller = caller
+        actor.terminal = FakeTerm()
+        actor.steered_prompts = []
+        actor.steered_image_counts = []
+        actor.attachment_bar_dirty = False
+        actor.last_delivery_steered = False
+
+        def fake_attach(imgs, work, term, until, cancelled, *, clear_previous=False):
+            events_order.append(('attach', len(imgs), clear_previous))
+
+        diag = SimpleNamespace(facts={})
+        delivered = Mock()
+        with patch.object(tui_history, 'attach_images', side_effect=fake_attach):
+            actor._deliver(tool_batch, time.monotonic() + 5, Event(), delivered, diagnostic=diag)
+        delivered.assert_called_once()
+        self.assertEqual(events_order[0], ('attach', 2, False))
+        self.assertEqual(events_order[1][0], 'send')
+        self.assertTrue(actor.attachment_bar_dirty)
+        self.assertEqual(actor.steered_image_counts, [2])
+        self.assertEqual(diag.facts.get('tool_steer_images'), 2)
+
+        # 3. 贴图停滞/异常时禁止降级回裸 MCP，直接抛 agy_tui_native_tool_mismatch(native_tool_steer_failed)
+        caller_fail = tui_caller_tools.CallerTools(self.root, normalized_tools)
+        self.addCleanup(caller_fail.close)
+        caller_fail.native_turn_expired = lambda *a, **kw: False
+        cf = caller_fail.folder / 'call-fail.json'
+        cf.write_text('{}', encoding='utf-8')
+        caller_fail.batch = {'calls': [{'id': 'c-pdf', 'name': 'Read', 'args': {}}], 'bound': {0: cf}, 'results': None}
+        actor_fail = object.__new__(interactive.Conversation)
+        actor_fail.home = self.root
+        actor_fail.work = self.root
+        actor_fail.resume = str(uuid4())
+        actor_fail.after_planner = 1
+        actor_fail.page_reader = None
+        actor_fail.planned_calls = None
+        actor_fail.caller = caller_fail
+        actor_fail.terminal = FakeTerm()
+        actor_fail.steered_prompts = []
+        actor_fail.steered_image_counts = []
+        actor_fail.attachment_bar_dirty = False
+        actor_fail.last_delivery_steered = False
+        on_del_fail = Mock()
+        with patch.object(tui_history, 'attach_images', side_effect=tui_history.AttachmentStalled(2, 0)):
+            with self.assertRaises(InputError) as fail_ctx:
+                actor_fail._deliver(tool_batch, time.monotonic() + 5, Event(), on_del_fail)
+        self.assertEqual(str(fail_ctx.exception), 'agy_tui_native_tool_mismatch')
+        self.assertEqual(fail_ctx.exception.diagnostic_code, 'native_tool_steer_failed')
+        on_del_fail.assert_not_called()
+        self.assertFalse(list(caller_fail.folder.glob('reply-*')))
+
+        # 4. _answer 校验 steer USER_INPUT.media 数量与类型，数量一致通过，缺失或数量不符抛 unverified_user_media
+        home = self.root / 'steer-media-home'
+        session = str(uuid4())
+        transcript = home / '.gemini/antigravity-cli/brain' / session / '.system_generated/logs/transcript_full.jsonl'
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        model = 'gemini-3.1-pro-low'
+        base_rows = [
+            {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\n读 PDF\n</USER_REQUEST>\n'},
+            {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE', 'model': model,
+             'content': '', 'tool_calls': [{'name': 'mcp_flowercaller_Read', 'args': {'file_path': '/a.pdf'}}]},
+            {'step_index': 2, 'type': 'GENERIC', 'source': 'MODEL', 'status': 'DONE', 'content': 'ok'},
+        ]
+        good_media = [{'mime_type': 'image/png', 'uri': 'file:///1.png'}, {'mime_type': 'image/png', 'uri': 'file:///2.png'}]
+        transcript.write_text(''.join(json.dumps(r) + '\n' for r in [
+            *base_rows,
+            {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nsteer-pdf\n</USER_REQUEST>\n', 'media': good_media},
+            {'step_index': 4, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE', 'model': model,
+             'content': '已看两页'},
+        ]), encoding='utf-8')
+        _, ans, _, _, prog = interactive._answer(
+            home, session, -1, '读 PDF', model, after_planner=1,
+            steered_prompts=('steer-pdf',), steered_image_counts=(2,),
+        )
+        self.assertEqual(ans['text'], '已看两页')
+        self.assertTrue(prog.steers_confirmed)
+
+        # media 数量不符时必须拒绝
+        transcript.write_text(''.join(json.dumps(r) + '\n' for r in [
+            *base_rows,
+            {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nsteer-pdf\n</USER_REQUEST>\n', 'media': good_media[:1]},
+            {'step_index': 4, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE', 'model': model,
+             'content': '只看到一页'},
+        ]), encoding='utf-8')
+        with self.assertRaises(InputError) as bad_media:
+            interactive._answer(
+                home, session, -1, '读 PDF', model, after_planner=1,
+                steered_prompts=('steer-pdf',), steered_image_counts=(2,),
+            )
+        self.assertEqual(str(bad_media.exception), 'agy_tui_unverified_answer')
+        self.assertEqual(bad_media.exception.diagnostic_code, 'unverified_user_media')
+
 

@@ -1121,7 +1121,8 @@ impl AccountService {
         let capabilities = &account.usage_data["capabilities"];
         let mut known = true;
         for &input in media {
-            let mime = if input == "image/gif" && gif_frames {
+            // PDF 在 V2 内核内统一渲染为 PNG 走视觉附件通道，故按模型的 image/png 视觉能力准入。
+            let mime = if input == "application/pdf" || (input == "image/gif" && gif_frames) {
                 "image/png"
             } else {
                 input
@@ -4603,5 +4604,66 @@ mod eligibility_tests {
         );
 
         server_task.abort();
+    }
+
+    /// PDF 统一按模型 image/png 视觉能力准入（兼容旧 png_inputs，Claude/GPT 视觉模型同样可用）。@return 无。
+    #[test]
+    fn agy_media_support_maps_pdf_to_png_visual_capability() {
+        use std::collections::BTreeSet;
+
+        let make_account = |capabilities: Value| -> Account {
+            let mut account: Account = from_value(json!({
+                "id": 1,
+                "name": "agy-pdf-cap",
+                "email": "pdf@example.invalid",
+                "platform": "antigravity",
+                "status": "active",
+                "device_id": "dev-pdf",
+                "canonical_env": {},
+                "canonical_prompt_env": {},
+                "canonical_process": {},
+                "concurrency": 4,
+                "priority": 50,
+                "created_at": Utc::now(),
+                "updated_at": Utc::now(),
+            }))
+            .unwrap();
+            account.usage_data = json!({"capabilities": capabilities});
+            account
+        };
+        let pdf: BTreeSet<&str> = ["application/pdf"].into_iter().collect();
+
+        // 1. Claude 等模型仅声明 image/png: true（且显式 application/pdf: false）时，仍应放行 PDF。
+        let claude_vision = make_account(json!({
+            "media_inputs": {
+                "claude-sonnet-4-6": {"image/png": true, "application/pdf": false},
+                "text-only-model": {"image/png": false}
+            }
+        }));
+        assert_eq!(
+            AccountService::agy_media_support(&claude_vision, "claude-sonnet-4-6", &pdf, false),
+            Some(true)
+        );
+        assert_eq!(
+            AccountService::agy_media_support(&claude_vision, "text-only-model", &pdf, false),
+            Some(false)
+        );
+        assert!(matches!(
+            AccountService::agy_media_error(&pdf, false),
+            AppError::AgyInput { reason: "AGY_MEDIA_UNSUPPORTED", .. }
+        ));
+
+        // 2. 兼容仅含 png_inputs 的历史能力快照。
+        let legacy_png = make_account(json!({
+            "png_inputs": {"gemini-3-pro": true}
+        }));
+        assert_eq!(
+            AccountService::agy_media_support(&legacy_png, "gemini-3-pro", &pdf, false),
+            Some(true)
+        );
+        assert_eq!(
+            AccountService::agy_media_support(&legacy_png, "unknown-model", &pdf, false),
+            None
+        );
     }
 }

@@ -21,7 +21,8 @@ from uuid import UUID, uuid4
 
 from runtime_files import atomic_json, atomic_text, private_directory
 
-from . import auto_compact, interactive, token_relay, tui_caller_stdio, tui_caller_tools, tui_history, tui_native_history, tui_rejections
+from . import (auto_compact, interactive, pdf_render, token_relay, tui_caller_stdio, tui_caller_tools, tui_history,
+               tui_messages_history, tui_native_history, tui_rejections)
 from .adapter import INTERACTIVE, installed_revision
 from .contract import InputError
 from .credentials import TOKEN_PATH, read_private
@@ -510,10 +511,11 @@ def _valid_restart(point, origin, revision, generation):
         return False
 
 
-def _resume_checkpoint(folder, source, saved, value, history):
+def _resume_checkpoint(folder, source, saved, value, history, *, pdf_budget=None, until=None, cancelled=None):
     """同代停放在原库旁暂存，安装交接仍导入独立工作区。
     @param folder 本轮所属目录。@param source 旧对话库。@param saved 原检查点。
-    @param value 当前私有作业。@param history 本轮已核对前文。@return 待发布的原生坐标或空。
+    @param value 当前私有作业。@param history 本轮已核对前文。@param pdf_budget 可选共享 PDF 预算。
+    @param until 外层单调截止。@param cancelled 取消事件。@return 待发布的原生坐标或空。
     """
     point = saved['restart']
     if (saved.get('agent_system_sha256') != value['agent_system_sha256']
@@ -534,11 +536,17 @@ def _resume_checkpoint(folder, source, saved, value, history):
         workspace = uuid4().hex
         target = folder / 'workspaces' / workspace
         destination = target / 'home/.gemini/antigravity-cli/conversations' / (session + '.db')
+    tail, tail_images = [], []
+    if parked:
+        # 先在写入暂存库或替换原库之前完成尾批 PDF 渲染与媒体校验；InputError 直接透传以保留原检查点。
+        tail, tail_images = tui_history.native_history(
+            history[parked['prefix_count']:],
+            messages=True,
+            pdf_budget=pdf_budget,
+            until=until,
+            cancelled=cancelled,
+        )
     try:
-        tail, tail_images = [], []
-        if parked:
-            # 仅编码已通过 _tool_results 核验的末批，截图随当前轮附件投递。
-            tail, tail_images = tui_history.native_history(history[parked['prefix_count']:], messages=True)
         if not reuse:
             directory = folder
             private_directory(directory)
@@ -632,6 +640,46 @@ def _image_order_note(history_count, current_count):
     if current_count:
         note += f'后 {current_count} 张是本轮用户的图片。'
     return note
+
+
+def _format_pdf_suffix(label_spans, pdf_notes, *, offset=0):
+    """按合并历史/停放尾批后的全局 1-based 附件位置格式化当前轮名称标签与截断提示。
+    @param label_spans 相对 1-based (start, end, displayName) 列表。@param pdf_notes 截断提示列表。
+    @param offset 前置历史或停放尾批图片数。@return 需追加到正文末尾的文本或空串。
+    """
+    parts = []
+    labels = pdf_render.format_media_labels(label_spans, offset=offset)
+    if labels:
+        parts.append('本轮附件名称（按序号）' + json.dumps(labels, ensure_ascii=False))
+    parts.extend(pdf_notes)
+    return ('\n' + '\n'.join(parts)) if parts else ''
+
+
+def _append_pdf_suffix(prompt, label_spans, pdf_notes, value, *, offset=0, tail_note='', check_limit=True):
+    """将按全局偏移格式化后的 PDF 名称与截断提示附加到正文，并在超 192KB 时按逆序撤回可选提示。
+    @param prompt 待追加的正文。@param label_spans 相对名称范围列表。@param pdf_notes 截断提示列表。
+    @param value 当前作业字典。@param offset 前置历史图片数。@param tail_note 额外附件说明。
+    @param check_limit 是否执行 192KB 预算校验。@return 追加后的正文。
+    """
+    pdf_suffix = _format_pdf_suffix(label_spans, pdf_notes, offset=offset)
+    if not pdf_suffix:
+        return prompt
+    prompt = interactive.native_text(prompt + pdf_suffix)
+    rollbacks = value.get('optional_hint_rollbacks')
+    if rollbacks:
+        rollbacks[:] = [(interactive.native_text(text + pdf_suffix), flag) for text, flag in rollbacks]
+        if check_limit:
+            while rollbacks:
+                framed = '<USER_REQUEST>\n' + interactive.editor_prompt(prompt) + tail_note + '\n</USER_REQUEST>\n'
+                if len(framed.encode()) <= tui_history.NATIVE_USER_BYTES:
+                    break
+                prompt, flag = rollbacks.pop()
+                value.pop(flag, None)
+    if check_limit:
+        framed = '<USER_REQUEST>\n' + interactive.editor_prompt(prompt) + tail_note + '\n</USER_REQUEST>\n'
+        if len(framed.encode()) > tui_history.NATIVE_USER_BYTES:
+            raise InputError('agy_tui_input_unsupported', field='/body/contents')
+    return prompt
 
 
 def _try_append_optional_hint(prompt, hint_body, contents_offset, tail_note=''):
@@ -971,7 +1019,8 @@ class TuiSupervisor:
                         current = {'role': 'user', 'parts': [{'text': '根据本轮已提供的工具结果继续完成原任务。'}]}
                     count = 0
             prompt, _ = interactive.text_turn({**plain, 'contents': [current]}, contents_offset=len(contents) - 1,
-                                               parts_offset=count, current_images=value['current_images'])
+                                               parts_offset=count, current_images=value['current_images'],
+                                               defer_labels=True)
             if not cold_receipt and all(interactive.plain_text(part) is not None for part in current['parts']):
                 value['plain_input_key'] = _history_key([current])
                 value['can_fork_plain_input'] = bool(history and value['messages_history'] and not followup)
@@ -996,8 +1045,11 @@ class TuiSupervisor:
                 # 新轮用完整历史定位，避免两次独立的「继续」共用旧文字的待核对回执。
                 value['prompt_sha256'] = _history_key(body['contents'])
             elif prompt is not None:
-                # 无图旧回执继续按原文命中。同一图注或纯附件说明的不同图片使用各自的取消回执。
-                value['prompt_sha256'] = (_digest([prompt, value['current_images']]) if value['current_images']
+                # 无图旧回执继续按原文命中；计算附件防重摘要时排除仅用于报错定位的诊断路径 field，
+                # 防止完整历史与增量重发或换分片重试因下标变化产生不同摘要而绕过待核对回执。
+                media_identity = [{k: v for k, v in item.items() if k != 'field'}
+                                  for item in value['current_images']]
+                value['prompt_sha256'] = (_digest([prompt, media_identity]) if media_identity
                                           else hashlib.sha256(prompt.encode()).hexdigest())
         # 客户端的辅助请求独立展示，后续主轮不会重发它们。原工具回执仍按调用方身份核对。
         auxiliary = _messages_auxiliary(value, prompt, unbound=scope is None)
@@ -1957,6 +2009,9 @@ class TuiSupervisor:
                 self.emit('tools_finished', request_id, previous_request_id=previous)
                 return
             key = _history_key(body['contents'])
+            pending_media = None
+            job_until = None
+            job_cancelled = None
             with self.condition:
                 job = self.jobs.get(previous)
                 if job is None:
@@ -2000,7 +2055,46 @@ class TuiSupervisor:
                     if followup:
                         # 用户文字只在实际 MCP 交付时附加。原结果与完整入站历史各自保留原身份。
                         ordered[-1]['user_followup'] = followup
-                    job.receipt = (key, ordered)
+                    if job.value.get('messages_history') and tui_messages_history.has_tool_result_media(ordered):
+                        # 含图片或 PDF 的工具回包移至条件锁外抽取渲染，失败时绝不污染原等待轮状态。
+                        pending_media = ordered
+                        job_until = job.until
+                        job_cancelled = job.cancelled
+                    else:
+                        job.receipt = (key, ordered)
+            if pending_media is not None:
+                extracted = tui_messages_history.extract_tool_result_media(
+                    pending_media,
+                    until=job_until,
+                    cancelled=job_cancelled,
+                    contents_index=max(0, len(body['contents']) - 1),
+                )
+                with self.condition:
+                    job = self.jobs.get(previous)
+                    if job is None:
+                        saved = self.receipts.get(previous)
+                        if not saved:
+                            raise InputError('previous_tool_turn_missing')
+                        if saved[0] != value['api_token_id']:
+                            raise InputError('tool_completion_failed')
+                        if saved[1] != key or time.monotonic() >= saved[2]:
+                            raise InputError('agy_tui_history_unverified')
+                    elif job.api_token_id != value['api_token_id']:
+                        raise InputError('tool_completion_failed')
+                    elif job.following is not None:
+                        if not job.receipt or job.receipt[0] != key:
+                            raise InputError('agy_tui_session_busy')
+                    elif job.park_requested:
+                        raise InputError('tool_completion_pending')
+                    elif getattr(job, 'closing', False) or job.cancelled.is_set() or time.monotonic() >= job.until:
+                        raise InputError('agy_tui_history_cancelled')
+                    elif not job.calls:
+                        raise InputError('agy_tui_history_unverified')
+                    elif job.receipt:
+                        if job.receipt[0] != key:
+                            raise InputError('gemini_pending_results_mismatch')
+                    else:
+                        job.receipt = (key, extracted)
             self.emit('tools_finished', request_id, previous_request_id=previous)
         except Exception as error:
             self.emit('control_error', request_id,
@@ -3050,11 +3144,45 @@ class TuiSupervisor:
                 except InputError as error:
                     local_rejection = error
                     return
+            # 统一在工作线程、进入停放换库与 _turn 写 active_state 之前展开当前轮 PDF，优先保障当前轮页额；
+            # 名称标签保留相对区间，待历史或停放尾批图片数确定后再统一加偏移拼装，消除混排编号冲突。
+            pdf_budget = pdf_render.PdfBudget()
+            current_label_spans = []
+            current_pdf_notes = []
+            pdf_suffix_applied = False
+            if any(item.get('type') == 'pdf' for item in value['current_images']):
+                try:
+                    expanded, current_label_spans, current_pdf_notes = pdf_render.expand_current_media(
+                        value['current_images'], pdf_budget, until=until, cancelled=cancelled,
+                    )
+                    value['current_images'] = expanded
+                except InputError as error:
+                    if cancelled.is_set():
+                        raise
+                    local_rejection = BeforeSendRejected(error)
+                    return
+            elif value['current_images']:
+                # 当前轮仅含普通具名图片时同样延后按历史/停放前置数量统一加偏移生成名称标签。
+                current_label_spans = [
+                    (index, index, item['displayName'])
+                    for index, item in enumerate(value['current_images'], 1)
+                    if 'displayName' in item
+                ]
             restart = value.pop('restart_from', None)
             restart_raw_prompt = value.pop('restart_raw_prompt', None)
             if restart and history and not mcp_upgrade and getattr(chosen[3], 'NATIVE_HISTORY', False):
                 source, saved = restart
-                recovered = _resume_checkpoint(self.sessions / scope, source, saved, value, history)
+                parked_budget = pdf_budget.clone()
+                try:
+                    recovered = _resume_checkpoint(
+                        self.sessions / scope, source, saved, value, history,
+                        pdf_budget=parked_budget, until=until, cancelled=cancelled,
+                    )
+                except InputError as error:
+                    if cancelled.is_set():
+                        raise
+                    local_rejection = BeforeSendRejected(error)
+                    return
                 if recovered:
                     tail_images = recovered.pop('tail_images', None) or []
                     candidate_prompt = prompt if restart_raw_prompt is None else restart_raw_prompt
@@ -3065,6 +3193,11 @@ class TuiSupervisor:
                     usable = not (tail_images and not getattr(chosen[3], 'CURRENT_IMAGES', False))
                     if usable:
                         try:
+                            parked_pdf_suffix = _format_pdf_suffix(
+                                current_label_spans, current_pdf_notes, offset=len(tail_images),
+                            )
+                            if parked_pdf_suffix:
+                                candidate_prompt = interactive.native_text(candidate_prompt + parked_pdf_suffix)
                             if value.get('reminder') is not None or value.get('client_extension'):
                                 saved_reminder = saved.get('reminder_step')
                                 reinject_reminder = (
@@ -3096,9 +3229,10 @@ class TuiSupervisor:
                                 )
                             if tail_note:
                                 candidate_prompt += tail_note
-                                if len(('<USER_REQUEST>\n' + interactive.editor_prompt(candidate_prompt)
-                                        + '\n</USER_REQUEST>\n').encode()) > tui_history.NATIVE_USER_BYTES:
-                                    usable = False
+                            if (tail_note or parked_pdf_suffix) and len(
+                                    ('<USER_REQUEST>\n' + interactive.editor_prompt(candidate_prompt)
+                                     + '\n</USER_REQUEST>\n').encode()) > tui_history.NATIVE_USER_BYTES:
+                                usable = False
                         except InputError:
                             usable = False
                     staged = recovered.pop('staged_db', None)
@@ -3114,6 +3248,7 @@ class TuiSupervisor:
                                 staged.unlink(missing_ok=True)
                     if usable:
                         prompt = candidate_prompt
+                        pdf_suffix_applied = True
                         if tail_images:
                             value['current_images'] = [*tail_images, *value['current_images']]
                         value['history_reminder'] = ''
@@ -3147,13 +3282,25 @@ class TuiSupervisor:
                             raise InputError('agy_tui_external_history_unsupported')
                         if getattr(chosen[3], 'NATIVE_HISTORY', False):
                             reminder = (value['reminder_index'], value['reminder']) if value['history_reminder'] else None
-                            value['native_history'] = tui_history.native_history(history, messages=value['messages_history'],
-                                                                                 reminder=reminder)
-                            # 历史图片会在 Conversation.ask 中追加附件说明；若合计超 192KB 则按逆序撤回可选提示。
-                            rollbacks = value.pop('optional_hint_rollbacks', None)
+                            value['native_history'] = tui_history.native_history(
+                                history,
+                                messages=value['messages_history'],
+                                reminder=reminder,
+                                pdf_budget=pdf_budget,
+                                until=until,
+                                cancelled=cancelled,
+                            )
+                            # 历史图片会在 Conversation.ask 中前置并追加附件说明；先按历史偏移拼装当前 PDF 名称标签，再执行 192KB 预算守卫。
                             history_images = value['native_history'][1]
+                            tail_note = _image_order_note(len(history_images), len(value['current_images']))
+                            if current_label_spans or current_pdf_notes:
+                                prompt = _append_pdf_suffix(
+                                    prompt, current_label_spans, current_pdf_notes, value,
+                                    offset=len(history_images), tail_note=tail_note,
+                                )
+                                pdf_suffix_applied = True
+                            rollbacks = value.pop('optional_hint_rollbacks', None)
                             if rollbacks and history_images:
-                                tail_note = _image_order_note(len(history_images), len(value['current_images']))
                                 while rollbacks:
                                     framed = ('<USER_REQUEST>\n' + interactive.editor_prompt(prompt)
                                               + tail_note + '\n</USER_REQUEST>\n')
@@ -3162,7 +3309,19 @@ class TuiSupervisor:
                                     prompt, flag = rollbacks.pop()
                                     value.pop(flag, None)
                         else:
-                            archive = tui_history.client_history(history, messages=value['messages_history'])
+                            archive = tui_history.client_history(
+                                history,
+                                messages=value['messages_history'],
+                                pdf_budget=pdf_budget,
+                                until=until,
+                                cancelled=cancelled,
+                            )
+                            if current_label_spans or current_pdf_notes:
+                                prompt = _append_pdf_suffix(
+                                    prompt, current_label_spans, current_pdf_notes, value,
+                                    offset=len(archive.images), check_limit=False,
+                                )
+                                pdf_suffix_applied = True
                             archive.reminder = value['history_reminder']
                             policy = value['body'].get('toolConfig', {}).get('functionCallingConfig', {})
                             reader_allowed = policy.get('mode') != 'NONE' and 'allowedFunctionNames' not in policy
@@ -3188,7 +3347,18 @@ class TuiSupervisor:
                 except InputError as error:
                     if cancelled.is_set():
                         raise
-                    local_rejection = error
+                    if str(error).partition(':')[0] in ('pdf_conversion_limit', 'agy_pdf_renderer_unavailable', 'invalid_gemini_media'):
+                        local_rejection = BeforeSendRejected(error)
+                    else:
+                        local_rejection = error
+                    return
+            if not pdf_suffix_applied and (current_label_spans or current_pdf_notes):
+                try:
+                    prompt = _append_pdf_suffix(prompt, current_label_spans, current_pdf_notes, value, offset=0)
+                except InputError as error:
+                    if cancelled.is_set():
+                        raise
+                    local_rejection = BeforeSendRejected(error)
                     return
             value.pop('history_reminder', None)
             value['prior_history'] = history

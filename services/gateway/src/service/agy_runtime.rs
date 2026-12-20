@@ -475,7 +475,8 @@ impl AgyPool {
                     match kind {
                         "invalid_gemini_png" | "invalid_gemini_media"
                         | "unsupported_gemini_media_type" | "unsupported_gemini_image_type"
-                        | "gif_conversion_limit" | "agy_tui_session_busy" => {
+                        | "gif_conversion_limit" | "pdf_conversion_limit"
+                        | "agy_pdf_renderer_unavailable" | "agy_tui_session_busy" => {
                             return Ok(json!({"input_rejection":code}));
                         }
                         kind if super::gemini::tui_history_conflict(kind) => {
@@ -1601,5 +1602,78 @@ for line in sys.stdin:
         controller.dispatch(finalized.clone(), 128).await.unwrap();
         assert_eq!(pool.active().await, 0);
         assert_eq!(receiver.recv().await.unwrap().0, finalized);
+    }
+
+    /// finish_tools 遇到 PDF 限额、缺渲染依赖与坏媒体控制错误时，原样通过 input_rejection 透传给网关。@return 无。
+    #[tokio::test]
+    async fn finish_tools_passes_through_pdf_rejection_and_unavailable_codes() {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let controller = Arc::new(Controller {
+            identity: "synthetic".into(),
+            module_root: "synthetic".into(),
+            input: Mutex::new(input),
+            child: Mutex::new(child),
+            requests: Mutex::new(HashMap::new()),
+            active: Mutex::new(HashSet::new()),
+            closed: AtomicBool::new(false),
+            tool_handoff: AtomicBool::new(false),
+            tool_history_recovery: AtomicBool::new(false),
+            text_timeout_recovery: AtomicBool::new(false),
+            history_fork: AtomicBool::new(false),
+            shadow_session: AtomicBool::new(false),
+            credential_relay: AtomicBool::new(false),
+            client_cwd_hint: AtomicBool::new(false),
+            client_extensions: AtomicBool::new(false),
+            byte_budget: Arc::new(Semaphore::new(1)),
+        });
+        let pool = AgyPool {
+            state: Mutex::new(PoolState {
+                controller: Some(controller.clone()),
+                ..PoolState::default()
+            }),
+            ..AgyPool::default()
+        };
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        for code in [
+            "pdf_conversion_limit:/body/contents/2/parts/0/functionResponse/response/result/1/source/data",
+            "agy_pdf_renderer_unavailable",
+            "invalid_gemini_media",
+            "invalid_gemini_png",
+        ] {
+            let request_id = Uuid::new_v4().to_string();
+            let completion: AgyToolCompletion = serde_json::from_value(json!({
+                "request": {"account_id": 7, "environment_id": "synthetic", "generation": 1,
+                    "request_id": request_id, "deadline_unix_ms": now_ms() + 5_000, "method": "POST",
+                    "target_url": "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+                    "headers": [], "preserve_header_casing": false},
+                "api_token_id": 7, "previous_request_id": Uuid::new_v4().to_string(),
+                "body": {"contents": []}
+            }))
+            .unwrap();
+            let finishing = pool.finish_tools(completion, deadline());
+            let reply = async {
+                let _ = timeout(Duration::from_secs(1), read_bounded_line(&mut output))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                controller
+                    .dispatch(
+                        json!({"type":"control_error","request_id":request_id,"code":code}),
+                        256,
+                    )
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(finishing, reply);
+            assert_eq!(result.unwrap(), json!({"input_rejection": code}), "{code}");
+        }
     }
 }

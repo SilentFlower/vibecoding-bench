@@ -46,12 +46,13 @@ CORE_EAGER_TOOLS = (
 
 @dataclass(frozen=True)
 class SteerPlan:
-    """描述本批超 10KB 工具回包的 MCP 占位替身与待插队正文计划。"""
+    """描述本批超 10KB 工具回包或含媒体附件回包的 MCP 占位替身与待插队正文/图片计划。"""
 
     mcp_results: list[dict]
     steer_text: str
     replaced_texts: tuple[str, ...]
     steered_indices: frozenset[int]
+    steer_images: tuple[dict, ...] = ()
 
 
 def format_response_text(response):
@@ -98,19 +99,22 @@ def reminder_fits_mcp_without_truncation(result):
 
 
 def plan_steer(results):
-    """对整批工具回填做超 10KB 检测并拆分出 MCP 占位回包与 TUI steer 正文。
-    @param results 有序工具回填列表。@return 全部在安全预算内返回 None，否则返回 SteerPlan。
+    """对整批工具回填做超 10KB 与媒体附件检测，拆分出 MCP 占位回包与 TUI steer 正文/图片。
+    @param results 有序工具回填列表。@return 全部在安全预算内且无附件时返回 None，否则返回 SteerPlan。
     """
-    if not results or all(mcp_reply_bytes(item) <= MCP_OUTPUT_BUDGET for item in results):
+    if not results or all(mcp_reply_bytes(item) <= MCP_OUTPUT_BUDGET and not item.get('_steer_images') for item in results):
         return None
     mcp_results = []
     reminders = []
     outputs = []
     followups = []
     replaced_texts = []
+    steer_images = []
     steered_indices = set()
     for index, item in enumerate(results):
-        if mcp_reply_bytes(item) <= MCP_OUTPUT_BUDGET:
+        item_images = item.get('_steer_images') or ()
+        item_notes = item.get('_steer_notes') or ()
+        if mcp_reply_bytes(item) <= MCP_OUTPUT_BUDGET and not item_images:
             mcp_results.append(item)
             continue
         steered_indices.add(index)
@@ -129,9 +133,20 @@ def plan_steer(results):
             replaced_texts.append(text)
             outputs.append(f"[From the result of {item['name']} (tool call {item['id']}):]\n{text}")
         else:
-            # 工具本身输出在预算内，仅因附带长规则或插话超限时，保留真实工具响应直走 MCP。
+            # 工具本身输出在预算内，仅因附带长规则、插话或媒体附件触发 steer 时，保留干净工具响应直走 MCP。
             mcp_results.append({k: v for k, v in item.items()
-                                if k not in ('system_reminder', 'tool_reminder', 'user_followup')})
+                                if k not in ('system_reminder', 'tool_reminder', 'user_followup',
+                                             '_steer_images', '_steer_notes')})
+        if item_images:
+            start = len(steer_images) + 1
+            steer_images.extend(item_images)
+            end = len(steer_images)
+            span = str(start) if start == end else f'{start}-{end}'
+            attachment_lines = [
+                f"[工具调用 {item['name']} (tool call {item['id']}) 返回的文档/图片已作为本条消息的第 {span} 张图片附件按顺序附上，请结合附件编号查看。]"
+            ]
+            attachment_lines.extend(item_notes)
+            outputs.append('\n'.join(attachment_lines))
         if item.get('system_reminder'):
             reminders.append(item['system_reminder'])
         if item.get('tool_reminder'):
@@ -144,6 +159,7 @@ def plan_steer(results):
         steer_text='\n\n'.join(sections),
         replaced_texts=tuple(replaced_texts),
         steered_indices=frozenset(steered_indices),
+        steer_images=tuple(steer_images),
     )
 
 
