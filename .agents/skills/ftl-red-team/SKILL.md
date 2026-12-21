@@ -1,6 +1,6 @@
 ---
 name: ftl-red-team
-description: "调用物理只读红队 `ftl red-team` 执行写前设计评审或写后 Diff 审查：优先走异步可观测通信流（start/wait/status/send/recover），支持 TUI 围观保活、卡住/快超时自动介入、异构故障同构同模型降级引导与 2 轮硬停损分诊。触发：红队、red team、审一下设计、审一下改动、交叉审查、review diff。"
+description: "调用物理只读红队 `ftl red-team` 执行写前设计评审或写后 Diff 审查：优先走异步可观测通信流（start/list/wait/status/send/recover），支持 TUI 围观保活、卡住/快超时自动介入、异构故障同构同模型降级引导与 2 轮硬停损分诊。触发：红队、red team、审一下设计、审一下改动、交叉审查、review diff。"
 ---
 
 # `ftl-red-team` — 物理只读红队、异步观测通信与两轮硬停损
@@ -51,7 +51,7 @@ ftl red-team wait <jobId> --timeout <sec>
   - 异构未安装或模型/账号故障 → `ftl red-team recover <jobId> --homogenous`（一键切同构同模型独立只读审查，并向用户说明原因）；
   - 双端 CLI 均未安装或均不可用 → 提示用户安装至少一个受支持的 CLI 并运行 `ftl channel doctor` 检查登录与网络，暂停放行。
 
-> **常用运维命令**：`ftl red-team stop <jobId>` 安全终止作业并清理终端；第 2 轮复核可使用 `ftl red-team start --mode diff --resume last --context "Round 1 rejected as intentional: <摘要>" "Review only Round 2 fixes"`。
+> **常用运维命令**：`ftl red-team list`（别名 `ls`，支持 `--active` / `--all` / `--limit`）只读列出当前与历史作业；`ftl red-team stop <jobId>` 安全终止作业并清理终端；第 2 轮复核可使用 `ftl red-team start --mode diff --resume last --context "Round 1 rejected as intentional: <摘要>" "Review only Round 2 fixes"`。
 
 ## 退出码处理（Fail-Closed）
 - `0`：`VERDICT: PASS`（或带 `--allow-revise`；异步 `wait` 运行中心跳/提醒亦返回 `0` 并标注 `STATE`）；

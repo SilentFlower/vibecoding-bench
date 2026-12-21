@@ -39,7 +39,7 @@ description: "手动检查和执行单项目或父目录下多个项目的 flowe
   - **无路径交集**：说明不会覆盖当前未提交业务改动或任务文件，可执行与预演模式一致的 `ftl update --target <target>` 或 `ftl self-update --target <target> --yes`（如只需追平项目版本且项目未领先本机 CLI 时可加 `--project-only`）；
   - **存在真实路径交集、预演失败或归属不明**：仅停下该受影响项目，向用户列明具体冲突路径（虽 `--force` 仍会将魔改受管文件归档至 `.trellis/.legacy-preserved/`，仍严禁在未确认前直接覆盖工作区正在改的文件），其余无冲突独立项目可继续。
 
-### 3. 执行升级与升级后提交
+### 3. 执行升级、升级后治理与统一提交
 ```bash
 # 单项目常规同步或 0.6.x → 1.0 五步事务迁移（异常自动回滚）
 ftl update --target <target>
@@ -50,8 +50,12 @@ ftl self-update --target <target> --yes
 # 批量发现并更新同一根目录下的干净项目
 ftl update-all --root <workspace-root> --yes
 ```
-- **单项目升级后**：按 `ftl-push` 展示本次升级精确变更清单与提交/推送计划，经用户一次确认后按计划执行（默认 `commit + push`，仅需本地提交时按用户指令仅本地 commit）；
-- **批量升级后**：仅在用户明确要求升级且未排除提交时，按所属 Git 仓库精确本地提交已证明属于本次升级的路径，完整保留其余脏改动与活动任务，绝不擅自推送；异常仓库单独列出待处理。
+- **单项目升级后同轮治理与提交**（跨目录升级时全程继承同一 `--target <target>`，绝不误操作当前工作目录）：
+  1. 立即核对输出中的 `spec_health` / `Spec 体检提示`、`unarchived_completed_tasks` / `任务清理提示`（以及本次是否新生成 `.trellis/.legacy-preserved/` 魔改归档）；
+  2. **若存在 Spec 错误或警告** → **同轮直接加载 `ftl-spec` 对 `<target>` 执行 `prune` 模式**（`ftl spec lint --target <target>`）：纯机械病灶（死路径/断链/静态目录树/硬编码行号/无专属条款的 0.6 遗留通用思考模板）直接原地清理；涉及现行有效条款大范围合并或无替代删减时，先列简短「条款去向对照」交用户确认，绝不只留一句“如需清理随时说一声”；
+  3. **若存在已完成未归档任务（`status === "completed"`）** → 顺手执行 `ftl task archive --completed --target <target>` 归档（绝不触碰仍在进行中的未完结任务）；
+  4. 最后按 `ftl-push` 在 `<target>` 仓库将**本次受管升级文件与同轮 Spec 清理 / 已完成任务归档变动**分组展示在同一份精确提交计划中，经用户一次确认后合并执行（默认 `commit + push`，用户要求拆笔或仅本地 commit 时按指令执行）。
+- **批量升级后**：仅在用户明确要求升级且未排除提交时，按所属 Git 仓库精确本地提交已证明属于本次升级的受管路径，完整保留其余脏改动与活动任务，绝不擅自推送，也不在批量无人值守场景跨仓自动修改各业务仓 `.trellis/spec/`；汇总各仓的 Spec 告警与待归档任务供用户按仓处理。
 
 ## 安全红线
 - 升级绝不触碰 `.trellis/spec/`、`.trellis/tasks/` 与用户自建 Skill/Agent；首次 `0.5.x`/`0.6.x` → `1.0` 迁移会将历史 `.trellis/workspace/` 日记安全归档至 `.trellis/.legacy-preserved/`（常规 1.0 升级保留新笔记）；

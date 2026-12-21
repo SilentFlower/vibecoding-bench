@@ -10,7 +10,7 @@ description: "显式触发的单任务挂机与多任务 DAG 自动推进循环�
 ## 核心安全不变量
 
 1. **脏基线隔离**：`ftl loop start` 记录工作区既有未提交改动（含预暂存文件）为 `protectedBaseline`，后续提交采用 `git commit --only` 严格排除受保护文件，且若基线文件发生漂移则拒绝提交；失败任务遗留改动自动晋升保护，绝不污染独立任务。
-2. **Open Questions 前置门禁**：启动前自动扫描队列内各任务 `prd.md` 的 `Open Questions` 段落，存在未决问题时以 `exit 2` 阻断，必须先向用户确认（无阻塞或显式确认后再启动）。
+2. **空 PRD 与 Open Questions 前置门禁**：启动前自动扫描队列内各未完成任务的 `prd.md`：若 `prd.md` 缺失/为空骨架，或 `Open Questions` 存在未决问题，均以 `exit 2` 阻断，必须先补齐/向用户确认（显式豁免分别使用 `--allow-empty-prd` / `--allow-open-questions`）。
 3. **显式 DAG 依赖与局部阻断**：支持 `--depends-on <child:parent>` 及 `task.json` `depends_on` 合并并自动检环；某项任务失败仅将传递下游标为 `blocked`，无依赖的并行任务继续推进。
 4. **单项质量闭环、异步红队与停损规则**：
    - 默认不启用红队硬门禁：高风险任务由主 Agent 走异步 `ftl loop red-team start / wait / send / recover` 并按 `ftl-red-team` 三分类自行分诊（0 条可采纳 P0/P1 直接收口提交，不硬卡）；
@@ -47,6 +47,6 @@ ftl loop status
 ftl loop stop [--reset]
 ```
 
-当 `ftl loop next` 返回 `completed` 或 `finished_with_blocks` 时，汇总已完成 commit 与阻塞原因，交由用户决定后续 `git push`。
+当 `ftl loop next` 返回 `completed` 或 `finished_with_blocks` 时，引擎会自动将本轮已完成任务归档至 `.trellis/tasks/archive/<YYYY-MM>/<id>/` 并做精确本地提交（`chore(task): archive completed loop tasks`，跳过 `.gitignore` 忽略与合并中场景、保留无关暂存/脏改动，失败/超时自动回滚且不阻塞终态收敛）；随后汇总已完成 commit、归档结果与阻塞原因，交由用户决定后续 `git push`。
 
 > **多仓边界**：`ftl loop` 按单个 Git 仓库边界执行脏基线隔离与精确提交；在 Submodule 或“仓库清单 + 脚本”多仓工作区中如需批跑，请针对单个目标子仓分别执行（`--target <子仓路径>`）。

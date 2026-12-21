@@ -22,7 +22,7 @@ description: "按精确文件范围展示提交计划，经用户一次确认后
 
 ### Step 1：发现仓库边界与只读预检
 1. 确定本次改动涉及的 Git 仓库根（父仓根，以及 `.trellis/config.yaml` 中声明的独立 Git / `submodule` 类型 package、`.gitmodules` 子模块或用户指定的子仓，同一 Git root 去重）；**若顶层工作区本身不是 Git 仓库（常见于“仓库清单 + 脚本”多仓聚合目录），跳过顶层 Git 命令，直接仅对各已检出的独立子仓操作**，未检出的声明包自动跳过。
-2. 在每个候选仓库运行只读检查：
+2. 在每个候选仓库运行只读检查（如仓库已接入 `.trellis/`，一并运行 `ftl task current --json` 识别当前活跃任务目录）：
    ```bash
    git status --short --untracked-files=all
    git branch --show-current
@@ -41,7 +41,7 @@ description: "按精确文件范围展示提交计划，经用户一次确认后
 
 ### Step 2：划定精确文件范围与敏感项扫描
 把工作区全部变动分为三类，逐项核对：
-- **本次计划提交（`planned`）**：确实属于当前任务/改动意图的精确文件路径；
+- **本次计划提交（`planned`）**：确实属于当前任务/改动意图的精确文件路径；若当前存在活跃任务目录（`.trellis/tasks/<id>/`）且本轮属于该任务收尾提交（且 `.trellis/` 未被 `.gitignore` 忽略），在计划中**固定写出该精确任务 `<id>`** 及「确认提交时同步执行 `ftl task complete <id>` 归档至 `.trellis/tasks/archive/<YYYY-MM>/<id>/` 并随本次 commit 一并入库」（**未获确认前绝不提前写盘执行 `ftl task complete`**；若是中途阶段性提交则明示保留 `in_progress`、暂不归档）；
 - **原样保留（`retained`）**：用户或并行任务留下的无关 dirty / untracked 文件（绝不纳入暂存区）；
 - **需拦截/清理项**：疑似 `.env`、token/密钥、临时调试文件、意外产物（发现立即提示，绝不静默提交）。
 
@@ -61,8 +61,8 @@ description: "按精确文件范围展示提交计划，经用户一次确认后
   `<type>(<scope>): <简明说明 Why 而非堆砌文件名>`
 ```
 
-### Step 4：执行前复核、精确暂存、提交与推送
-0. **执行前二次状态复核**（尤其多仓衔接或存在并行窗口时）：按序执行每个仓库前，复核当前分支、`HEAD`、计划文件与计划外 `staged` 集合未偏离已确认计划；若多仓计划包含本地生成命令，前置仓完成后运行该命令并立即重验后续仓预计文件与 dirty/retained 基线，出现计划外改动立即停手重新规划。
+### Step 4：执行前复核、任务归档、精确暂存、提交与推送
+0. **执行前二次状态复核与收尾任务归档**：按序执行每个仓库前，复核当前分支、`HEAD`、计划文件与计划外 `staged` 集合未偏离已确认计划；若已确认计划包含收尾任务归档，**先复核 `ftl task current --json` 仍指向已确认的 `<id>`（若另一窗口已切换指针则立即停下重新确认，严禁运行无参裸 `ftl task complete`），确认一致后显式执行 `ftl task complete <id>`**（将 `task.json` 置 `completed`、清理 `.trellis/.current-task` 并移入 `.trellis/tasks/archive/<YYYY-MM>/<id>/`；若归档目标冲突报错则立即中止、不执行提交），随后将归档新路径一并纳入本轮精确暂存（若原 `.trellis/tasks/<id>/` 此前已被 Git 追踪，同时执行 `git add -u -- .trellis/tasks/<id>` 记入删除/重命名；若 `.trellis/` 被 `.gitignore` 忽略则仅磁盘归档，严禁 `git add -f`）。若多仓计划包含本地生成命令，前置仓完成后运行该命令并立即重验后续仓预计文件与 dirty/retained 基线，出现计划外改动立即停手重新规划。
 1. **当工作区无无关预暂存文件时**：
    ```bash
    git add -- <exact-existing-or-modified-files>

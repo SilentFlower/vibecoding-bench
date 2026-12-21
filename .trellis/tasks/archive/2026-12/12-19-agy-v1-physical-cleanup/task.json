@@ -1,0 +1,8 @@
+{
+  "id": "12-19-agy-v1-physical-cleanup",
+  "name": "agy-v1-physical-cleanup",
+  "title": "方案A第二步：物理清理 AGY 1.5.9 制品链、编译层、V1 CRIU 与底层死代码",
+  "status": "completed",
+  "createdAt": "2026-12-19",
+  "completedAt": "2026-12-19"
+}

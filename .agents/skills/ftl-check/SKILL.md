@@ -27,6 +27,7 @@ description: "轻量写后代码质量、活规范符合度、单测与跨层验
 运行 `git status --short --untracked-files=all` 与 `git diff --stat`（多仓 / 独立子仓或顶层非 Git 聚合目录须对各受改动子仓分别检查，勿以为顶层单次 `git status` 已覆盖 `.gitignore` 忽略的子仓），逐项核查：
 - 有无误带入的临时文件、调试 `console.log`/`print`、注释掉的大段废代码；
 - 有无硬编码密钥、Token、本机绝对路径或 `.trellis/.runtime/` 产物；
+- 若当前存在活跃任务目录（`.trellis/.current-task` 指向 `.trellis/tasks/<id>/`），核对 `<task>/prd.md` 不是 `ftl task new` 默认空骨架（若仍为空骨架，在核验报告中标出提醒补齐精炼目标与验收标准，不阻塞无任务目录的日常改动）；
 - 改动范围是否与既定意图一致，是否存在越界修改或顺手夹带无关重构；
 - **主路径 vs 兜底防线分栏审视**：分别核查**主路径正确性**（业务逻辑、接口契约、跨层数据流）与**兜底防线**（fail-closed、异常输入、超时/失败回滚、权限/边界保护）；仅报告有真实可达场景的缺口，**严禁为了“显得更健壮”塞入无实际保护收益的防御性样板代码**；
 - **局部机械事实漂移可顺手最小修正**：若本次 diff 导致源码内部注释或局部文档中的**机械引用/内部常量默认值**（路径、命令名、默认超时/重试值）明显过期且已有当前 diff/测试实证，可只原地替换该事实片段并保留原语言与语气；**严禁借机自动改写公共 API Javadoc/契约、业务语义或解释 Why 的设计理由注释**。
@@ -44,7 +45,7 @@ description: "轻量写后代码质量、活规范符合度、单测与跨层验
 
 ### 4. 风险升级与核验后同轮收尾
 若本次核验发现以下任一信号，主动提醒升级处理而非直接提交：
-- 触发高风险阈值但尚未跑只读红队 → 建议运行 `ftl red-team --mode diff`（活跃 `ftl loop` 中改用 `ftl loop red-team start --mode diff` + `ftl loop red-team wait`）；
+- 本轮改动触发高风险阈值但尚未跑只读红队 → 先补跑 `ftl red-team --mode diff`（活跃 `ftl loop` 中改用 `ftl loop red-team start --mode diff` + `ftl loop red-team wait`）；
 - 连续修复仍反复冒出同类回归 → 切换 `ftl-break-loop` 深挖根因。
 
 > `ftl-full-chain` 仅作用户显式要求 UI + API + DB 真机联调或验收时的按需工具，**绝非必经步骤，不得用来阻断正常提交流程**。
@@ -52,7 +53,7 @@ description: "轻量写后代码质量、活规范符合度、单测与跨层验
 收尾衔接纪律：
 - 若用户明确要求“只检查 / 检查后停止”，输出报告后立即停止；
 - 若发现需修复的问题，统一列出后交用户确认修复范围；确认后连续修复并重检受影响范围，不对每个问题反复追问（**`ftl loop` 例外**：处于活跃 `ftl loop` 中，当前任务明确缺陷直接按修复预算连续修复并重检，超预算走 `ftl loop fail --retry`，不停下等确认）；
-- 若核验通过且无阻断缺口，**同轮直接按 `ftl-spec` 完成自主 Spec 评估**（`no-op` 静默跳过，`written` 原地精炼，仅 `needs-review` 停下问 1 个精准问题），无歧义时普通交互顺手给出 `ftl-push` 提交计划，不再多停一轮等用户回复“继续”（**活跃 `ftl loop` 中改由 `ftl loop commit` 完成精确本地 `commit-only`，绝不走 `ftl-push` 推送**）。
+- 若核验通过、无阻断缺口且无未补跑的红队审查，**同轮直接按 `ftl-spec` 完成自主 Spec 评估**（`no-op` 静默跳过，`written` 原地精炼，仅 `needs-review` 停下问 1 个精准问题），无歧义时普通交互顺手给出 `ftl-push` 提交计划，不再多停一轮等用户回复“继续”（**活跃 `ftl loop` 中改由 `ftl loop commit` 完成精确本地 `commit-only`，绝不走 `ftl-push` 推送**）；若本轮改动触及高风险阈值且尚未跑过 `ftl red-team --mode diff`，不得直接滑入 `ftl-push`，须先补跑红队或待用户明确确认跳过。
 
 ---
 
