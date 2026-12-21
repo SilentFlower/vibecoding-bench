@@ -116,11 +116,15 @@ STEER_GOES_ON = '\n[continued in the next message]'
 STEER_READY_SECONDS = 2.0
 STEER_READY_REDRAW_SECONDS = .8
 STEER_ACK_SECONDS = 5.0
+STEER_BACKEND_ACK_SECONDS = 8.0
 STEER_REDRAW_AFTER_SECONDS = 1.5
 STEER_PASTE_SECONDS = 15.0
 QUEUED_EDIT_CAPTION = 'Press up to edit queued messages'
 STEER_BORDER_RE = re.compile(r'^[─━]{4,}$')
 SENDING_ROW_RE = re.compile(r'^⎿\s+Sending to agent\.\.\.$')
+STEER_SEND_FAILED_LINE = re.compile(
+    rb'[IWEF][0-9]{4} [0-9:.]+ +[0-9]+ [A-Za-z0-9_]+\.go:[0-9]+\] (?:Mid-turn )?SendUserMessage failed: '
+)
 LOG_READ_BYTES = 1024 * 1024
 LOG_LINE_BYTES = 65536
 CLI_ERROR_LOG_MAX_BYTES = 8192
@@ -605,7 +609,7 @@ class ModelInputError(InputError):
         self.public_field = field
 
 
-def _log_cursor(home, projection):
+def _log_cursor(home, projection=None):
     folder = home / TRANSCRIPT.parent / 'log'
     if not folder.is_dir() or folder.resolve() != folder:
         return None
@@ -613,7 +617,8 @@ def _log_cursor(home, projection):
         logs = sorted(folder.glob('cli-*.log'), reverse=True)
         if logs and not logs[0].is_symlink() and logs[0].is_file():
             info = logs[0].stat()
-            old_ids = {row for row in projection._visible_rows() if row.startswith('Error ID: ')}
+            rows = projection._visible_rows() if projection is not None and hasattr(projection, '_visible_rows') else ()
+            old_ids = {row for row in rows if row.startswith('Error ID: ')}
             return logs[0], info.st_dev, info.st_ino, info.st_size, old_ids
     except OSError:
         pass
@@ -1653,6 +1658,68 @@ def _native_error(row, diagnostic):
     return InputError('agy_tui_native_error')
 
 
+def _has_steer_send_failure(cursor):
+    """检查自本轮 steer 发送开始后，原厂日志是否记录了 Mid-turn/SendUserMessage 失败。
+    @param cursor steer 发送前记录的 CLI 日志坐标或空。
+    @return 是否观测到原厂发送失败日志。
+    """
+    if cursor is None:
+        return False
+    return any(STEER_SEND_FAILED_LINE.match(line) for line in _current_log_lines(cursor))
+
+
+def _undelivered_steer_markers(home, session):
+    """读取原厂 messages/undelivered 目录下当前已落盘的排队消息标记文件名集合。
+    @param home 原厂进程 HOME 目录。
+    @param session 原厂会话 UUID。
+    @return 已落盘标记文件名集合；目录尚未创建或路径越界时返回空集合。
+    """
+    if not session:
+        return frozenset()
+    folder = home / TRANSCRIPT / session / '.system_generated/messages/undelivered'
+    try:
+        if folder.is_symlink() or not folder.is_dir() or not folder.resolve().is_relative_to(home.resolve()):
+            return frozenset()
+        return frozenset(entry.name for entry in folder.iterdir() if entry.is_file() and not entry.is_symlink())
+    except OSError:
+        return frozenset()
+
+
+def _transcript_steer_confirmed(home, session, after_planner, expected_chunks):
+    """核对当前工具步之后的转录中是否已按序写入本批预期 steer 分片。
+    @param home 原厂进程 HOME 目录。
+    @param session 原厂会话 UUID。
+    @param after_planner 当前工具批次对应的模型步骤下标。
+    @param expected_chunks 当前已发送的有序 steer 分片元组。
+    @return 是否全部预期分片均已以 USER_EXPLICIT/DONE 写入转录。
+    """
+    if not session or after_planner is None or not expected_chunks:
+        return False
+    transcript = home / TRANSCRIPT / session / '.system_generated/logs/transcript_full.jsonl'
+    try:
+        if transcript.is_symlink() or not transcript.is_file() or not transcript.resolve().is_relative_to(home.resolve()):
+            return False
+        matched = 0
+        with transcript.open('rb') as stream:
+            for line in stream:
+                if not line.endswith(b'\n'):
+                    break
+                row = json.loads(line)
+                step = row.get('step_index')
+                if type(step) is not int or step <= after_planner or row.get('type') != 'USER_INPUT':
+                    continue
+                expected = f'<USER_REQUEST>\n{expected_chunks[matched]}\n</USER_REQUEST>\n'
+                content = row.get('content')
+                if (row.get('source') == 'USER_EXPLICIT' and row.get('status') == 'DONE'
+                        and isinstance(content, str) and content.startswith(expected)):
+                    matched += 1
+                    if matched >= len(expected_chunks):
+                        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return False
+
+
 def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_planner=None, cancel_receipt=False,
             image_count=None, allow_empty_suggestion=False, diagnostic=None, caller=None, published_tool_step=None,
             steered_prompts=(), steered_image_counts=()):
@@ -2383,8 +2450,14 @@ class Conversation:
                 diagnostic.failure(error, watch.cursor(), relay_refused=watch.relay_refused())
             raise
 
+    def _steer_backend_ack_enabled(self):
+        """判断当前会话是否运行真实原厂子进程并须等待后端 FileStore 入队落盘确认。
+        @return 是否启用后端入队屏障。
+        """
+        return bool(self.resume and getattr(self.terminal, 'process', None) is not None)
+
     def _steer_messages(self, chunks, until, cancelled, *, allow_fallback, images=()):
-        """在原厂仍阻塞等待末笔 MCP 回包期间，经 PTY send-immediately 通道有序发送可选附件与分片并逐片核验屏幕排队计数。
+        """在原厂仍阻塞等待末笔 MCP 回包期间，经 PTY send-immediately 通道有序发送可选附件与分片并逐片核验排队与后端落盘。
         @param chunks 已规范化的有序分片元组。@param until 外层请求单调截止。
         @param cancelled 取消事件。@param allow_fallback 为真时允许在尚未向 PTY 写入任何字节前干净降级。
         @param images 可选，随首片发送的忙态图片附件序列。
@@ -2462,9 +2535,19 @@ class Conversation:
                 raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_failed') from None
             except OSError:
                 raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_failed') from None
+        require_backend_ack = self._steer_backend_ack_enabled()
+        seen_undelivered = set()
+        steer_log_cursor = _log_cursor(self.home, projection)
         for index, piece in enumerate(chunks):
             if self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
                 raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
+            # 逐片冻结当前已存在与已计数的 undelivered 标记，确保首片走转录提前确认、
+            # 次片走 undelivered 落盘的混合确认场景不出现累计计数错位或误超时。
+            chunk_baseline = (
+                (_undelivered_steer_markers(self.home, self.resume) | seen_undelivered)
+                if require_backend_ack else frozenset()
+            )
+            chunk_confirmed = False
 
             def mark_wrote():
                 nonlocal wrote_pty
@@ -2483,12 +2566,31 @@ class Conversation:
                     terminal.prompt_submit_cap = None
                     terminal.awaiting_paste_echo = False
                     return False, 'paste_timeout'
+
+            def backend_confirmed():
+                nonlocal chunk_confirmed
+                if chunk_confirmed:
+                    return True
+                if not require_backend_ack:
+                    return False
+                new_markers = _undelivered_steer_markers(self.home, self.resume) - chunk_baseline
+                if new_markers:
+                    seen_undelivered.update(new_markers)
+                    chunk_confirmed = True
+                    return True
+                if _transcript_steer_confirmed(self.home, self.resume, self.after_planner, chunks[:index + 1]):
+                    chunk_confirmed = True
+                    return True
+                return False
+
             ack_started = time.monotonic()
             ack_until = ack_started + STEER_ACK_SECONDS
             ack_redrew = False
-            while projection.queued_count() < index + 1:
+            while projection.queued_count() < index + 1 and not backend_confirmed():
                 if self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
                     raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
+                if _has_steer_send_failure(steer_log_cursor):
+                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_failed')
                 now = time.monotonic()
                 if until is not None and now >= until:
                     raise InputError('request_deadline_exceeded')
@@ -2498,6 +2600,23 @@ class Conversation:
                     request_redraw()
                     ack_redrew = True
                 advance_bounded(ack_until, wrote_pty=True, timeout_code='native_tool_steer_timeout')
+            if require_backend_ack:
+                # TUI 渲染 Sending to agent... 仅表明前端已启动异步 sendImmediateMidTurn 协程；
+                # 必须等后端 FileStore.Save 落盘 messages/undelivered 标记（或该片已写入转录）后再继续，
+                # 防止放行末笔 MCP 后模型步抢跑在 SendUserCascadeMessage 之前导致 native_tool_steer_unconsumed，
+                # 同时避免多片连发被 1.6.1 joinNonBlankInputs 合并成单条 USER_INPUT。
+                backend_until = time.monotonic() + STEER_BACKEND_ACK_SECONDS
+                while not backend_confirmed():
+                    if self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
+                        raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
+                    if _has_steer_send_failure(steer_log_cursor):
+                        raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_failed')
+                    now = time.monotonic()
+                    if until is not None and now >= until:
+                        raise InputError('request_deadline_exceeded')
+                    if now >= backend_until:
+                        raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_timeout')
+                    advance_bounded(backend_until, wrote_pty=True, timeout_code='native_tool_steer_timeout')
         if images:
             self.attachment_bar_dirty = True
         return True, None

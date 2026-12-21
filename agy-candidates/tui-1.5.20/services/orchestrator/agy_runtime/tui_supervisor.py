@@ -421,8 +421,11 @@ def _clone_shadow_checkpoint(shadow):
         session_id = shadow['session']
         brain = shadow['source_root'] / 'home' / interactive.TRANSCRIPT / session_id
         transcript = brain / 'transcript.jsonl'
-        full = brain / '.system_generated/logs/transcript_full.jsonl'
-        if transcript.resolve() != transcript or full.resolve() != full:
+        logs = brain / '.system_generated/logs'
+        compact = logs / 'transcript.jsonl'
+        full = logs / 'transcript_full.jsonl'
+        chunks = logs / 'chunks'
+        if any(path.is_symlink() or path.resolve() != path for path in (transcript, logs, compact, full, chunks)):
             return None, 'clone_error'
         with closing(sqlite3.connect(source_db.as_uri() + '?mode=ro', uri=True, timeout=0)) as src:
             src.execute('BEGIN')
@@ -444,10 +447,11 @@ def _clone_shadow_checkpoint(shadow):
                     copy.flush()
                     os.fsync(copy.fileno())
         backup.chmod(0o600)
-        # 先发布恢复依据再借用原路径。原厂完整转录也参与下一轮历史和步骤核对。
+        # 先发布恢复依据再借用原路径。原厂完整转录与紧凑转录均参与后续回滚核对。
         atomic_json(shadow_dir / 'restore.json', {
             'source_db': str(source_db), 'backup_db': str(backup), 'transcript': str(transcript),
             'transcript_size': transcript.stat().st_size if transcript.exists() else None,
+            'compact_size': compact.stat().st_size if compact.exists() else None,
             'full_size': full.stat().st_size if full.exists() else None})
         return shadow['folder'], None
     except (OSError, ValueError, sqlite3.Error):
@@ -466,19 +470,28 @@ def _recover_shadow_backup(folder):
     database = Path(saved['source_db'])
     backup = directory / 'backup.db'
     transcript = Path(saved['transcript'])
-    full = transcript.parent / '.system_generated/logs/transcript_full.jsonl'
-    # 恢复记录只授权本会话内的文件，不能沿原厂目录里的链接截断外部转录。
-    if any(not path.is_relative_to(folder) or path.resolve() != path for path in (database, backup, transcript, full)):
+    logs = transcript.parent / '.system_generated/logs'
+    compact = logs / 'transcript.jsonl'
+    full = logs / 'transcript_full.jsonl'
+    chunks = logs / 'chunks'
+    # 恢复记录只授权本会话内的文件，不能沿原厂目录里的链接截断外部转录或删除外部目录。
+    if any(not path.is_relative_to(folder) or path.is_symlink() or path.resolve() != path
+           for path in (database, backup, transcript, logs, compact, full, chunks)):
         raise ValueError('影子恢复目录越界')
     if backup.exists():
         _replace_database(backup, database)
-    for path, key in ((transcript, 'transcript_size'), (full, 'full_size')):
+    for path, key in ((transcript, 'transcript_size'), (compact, 'compact_size'), (full, 'full_size')):
         if key in saved and path.exists():
             if saved[key] is None:
                 path.unlink()
             elif path.stat().st_size > saved[key]:
                 # 只截断影子追加的字节，避免原文件已变短时被 os.truncate 补零破坏 JSONL。
                 os.truncate(path, saved[key])
+    # AGY 1.6.1 TranscriptAppender 在 logs/chunks/ 下维护分片镜像；若仅截断主转录而不清理分片，
+    # 下次追加会触发 appendMissingFromChunks 把旧影子步骤复活回主文件，导致后续同文重试连环 502。
+    # 删除分片目录后，1.6.1 下次写入会经 backfillChunksFromOSFile 按已还原的主转录无损重建。
+    if chunks.is_dir():
+        shutil.rmtree(chunks)
     # _paths 每次启动都重写 Agent、权限和 MCP 配置。崩溃遗留的 AT 会阻止下一次发布，须一起收口。
     (database.parent.parent / TOKEN_PATH.name).unlink(missing_ok=True)
     marker.unlink()

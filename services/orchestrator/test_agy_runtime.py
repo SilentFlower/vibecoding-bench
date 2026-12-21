@@ -493,6 +493,26 @@ class AgyRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, 'gemini_pending_results_mismatch'):
             gemini_contract.continuation_results(previous, calls, incoming)
 
+    def test_tool_config_mode_accepts_validated_and_rejects_any(self):
+        """核对 Gemini functionCallingConfig.mode 放行 AUTO/MODE_UNSPECIFIED/VALIDATED，NONE 置空工具，ANY 保持拒绝。@return 无。"""
+        base = {'schema_version': 1, 'type': 'gemini_request', 'request_id': 'req-mode',
+                'model': self.fixed_model[0],
+                'body': {'contents': [{'role': 'user', 'parts': [{'text': '你好'}]}],
+                         'tools': [{'functionDeclarations': [{'name': 'ping', 'description': 'ping',
+                                                              'parameters': {'type': 'OBJECT', 'properties': {}}}]}]}}
+        for mode in ('AUTO', 'MODE_UNSPECIFIED', 'VALIDATED'):
+            raw = copy.deepcopy(base)
+            raw['body']['toolConfig'] = {'functionCallingConfig': {'mode': mode}}
+            decoded = gemini_contract.decode_request(raw, fixed_model=self.fixed_model)
+            self.assertEqual(len(decoded['tools']), 1, mode)
+        raw_none = copy.deepcopy(base)
+        raw_none['body']['toolConfig'] = {'functionCallingConfig': {'mode': 'NONE'}}
+        self.assertEqual(gemini_contract.decode_request(raw_none, fixed_model=self.fixed_model)['tools'], [])
+        raw_any = copy.deepcopy(base)
+        raw_any['body']['toolConfig'] = {'functionCallingConfig': {'mode': 'ANY'}}
+        with self.assertRaisesRegex(InputError, 'unsupported_gemini_tool_mode'):
+            gemini_contract.decode_request(raw_any, fixed_model=self.fixed_model)
+
 
 if __name__ == '__main__':
     unittest.main()

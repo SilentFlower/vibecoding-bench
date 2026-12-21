@@ -414,7 +414,9 @@ def tool_definitions(body):
     checked_fields(policy, {'mode', 'allowedFunctionNames'}, '/body/toolConfig/functionCallingConfig')
     if policy.get('mode') == 'NONE':
         return []
-    if policy.get('mode', 'AUTO') not in ('AUTO', 'MODE_UNSPECIFIED'):
+    # VALIDATED 与 AUTO 同为模型自主决定输出文本或调用工具（仅要求参数按 Schema 约束解码），
+    # V2 已通过严格 MCP inputSchema 与 allowedFunctionNames 过滤对齐该语义；ANY 强制必调工具，继续拒绝。
+    if policy.get('mode', 'AUTO') not in ('AUTO', 'MODE_UNSPECIFIED', 'VALIDATED'):
         raise InputError('unsupported_gemini_tool_mode', field='/body/toolConfig/functionCallingConfig/mode')
     allowed = policy.get('allowedFunctionNames')
     if allowed is not None and (not isinstance(allowed, list) or not all(isinstance(name, str) for name in allowed)):

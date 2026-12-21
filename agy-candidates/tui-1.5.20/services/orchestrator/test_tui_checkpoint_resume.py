@@ -16,7 +16,7 @@ from unittest.mock import DEFAULT, Mock, patch
 from uuid import uuid4
 
 from agy_environment import clear_work_copies
-from agy_runtime import interactive, system_prompt, tui_supervisor
+from agy_runtime import interactive, system_prompt, tui_caller_tools, tui_supervisor
 from agy_runtime.contract import InputError
 from runtime_files import atomic_json
 
@@ -721,6 +721,73 @@ class CheckpointTests(TestCase):
         self.assertFalse(token.exists())
         self.assertFalse(list((main.folder / 'shadow').iterdir()))
         self.assertEqual(self.actors[-1].db, main.db)
+
+    def test_shadow_backup_cleans_161_chunks_compact_transcript_and_rejects_symlinks(self):
+        """AGY 1.6.1 影子恢复须还原紧凑/完整双转录并清空 logs/chunks/，防分片复活旧步骤且严拦符号链接越界。@return 无。"""
+        self._send([QUESTION], messages=True)
+        main = self.actors[-1]
+        self.owner.close()
+        self._start(1)
+        brain = main.home / interactive.TRANSCRIPT / main.resume
+        logs = brain / '.system_generated/logs'
+        compact = logs / 'transcript.jsonl'
+        full = logs / 'transcript_full.jsonl'
+        chunks_full = logs / 'chunks/transcript_full'
+        chunks_compact = logs / 'chunks/transcript'
+        stale_rebuild = logs / 'chunks/.transcript_full.rebuild-123-0'
+        for directory in (chunks_full, chunks_compact, stale_rebuild):
+            directory.mkdir(parents=True, exist_ok=True)
+        compact.write_bytes(b'{"step_index":0,"type":"USER_INPUT"}\n')
+        full.write_bytes(b'{"step_index":0,"type":"USER_INPUT"}\n{"step_index":1,"type":"PLANNER_RESPONSE"}\n')
+        (chunks_full / '00000000.jsonl').write_bytes(full.read_bytes())
+        (chunks_compact / '00000000.jsonl').write_bytes(compact.read_bytes())
+        (stale_rebuild / '00000000.jsonl').write_bytes(b'stale\n')
+        before_db = main.db.read_bytes()
+        before_compact = compact.read_bytes()
+        before_full = full.read_bytes()
+
+        # 1. 影子轮向 DB、紧凑转录、完整转录及 1.6.1 分片目录追加步骤后，恢复须还原双转录并彻底移除 chunks/。
+        shadow = dict(folder=main.folder, source_root=main.folder, source_db=main.db, session=main.resume, step=1)
+        folder, reason = tui_supervisor._clone_shadow_checkpoint(shadow)
+        self.assertEqual((folder, reason), (main.folder, None))
+        main.db.write_bytes(b'shadow-mutated-db')
+        compact.write_bytes(before_compact + b'{"step_index":2,"type":"USER_INPUT"}\n')
+        full.write_bytes(before_full + b'{"step_index":2,"type":"USER_INPUT"}\n')
+        (chunks_full / '00000000.jsonl').write_bytes(full.read_bytes())
+        tui_supervisor._recover_shadow_backup(main.folder)
+        self.assertEqual(main.db.read_bytes(), before_db)
+        self.assertEqual(compact.read_bytes(), before_compact)
+        self.assertEqual(full.read_bytes(), before_full)
+        self.assertFalse((logs / 'chunks').exists())
+        self.assertFalse(list((main.folder / 'shadow').iterdir()))
+
+        # 2. 兼容升级过渡期旧版 restore.json（不含 compact_size）：仍须安全清理 1.6.1 遗留的 logs/chunks/。
+        chunks_full.mkdir(parents=True, exist_ok=True)
+        (chunks_full / '00000000.jsonl').write_bytes(before_full + b'{"step_index":2,"type":"USER_INPUT"}\n')
+        folder, reason = tui_supervisor._clone_shadow_checkpoint(shadow)
+        self.assertEqual((folder, reason), (main.folder, None))
+        marker = main.folder / 'shadow/restore.json'
+        legacy_saved = json.loads(marker.read_text(encoding='utf-8'))
+        legacy_saved.pop('compact_size', None)
+        marker.write_text(json.dumps(legacy_saved), encoding='utf-8')
+        tui_supervisor._recover_shadow_backup(main.folder)
+        self.assertFalse((logs / 'chunks').exists())
+
+        # 3. logs/chunks 指向外部目录的符号链接时，克隆必须拒绝且恢复必须抛越界错误，绝不删外部文件。
+        outside = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        sentinel = outside / 'keep.txt'
+        sentinel.write_text('do-not-delete', encoding='utf-8')
+        (logs / 'chunks').symlink_to(outside, target_is_directory=True)
+        self.assertEqual(tui_supervisor._clone_shadow_checkpoint(shadow), (None, 'clone_error'))
+        (logs / 'chunks').unlink()
+        folder, reason = tui_supervisor._clone_shadow_checkpoint(shadow)
+        self.assertEqual((folder, reason), (main.folder, None))
+        (logs / 'chunks').symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, '影子恢复目录越界'):
+            tui_supervisor._recover_shadow_backup(main.folder)
+        self.assertTrue(sentinel.exists())
+        (logs / 'chunks').unlink()
+        tui_supervisor._recover_shadow_backup(main.folder)
 
     def test_main_preempts_shadow_before_using_workspace(self):
         """单工位主轮打断在途影子，等退出及回滚后从原位置继续。@return 无。"""
@@ -2954,6 +3021,214 @@ class SteerAndFallbackTests(TestCase):
         ]:
             parked_other, elapsed_other, _, _, _, _ = run_case(calls, messages_history=mh)
             self.assertFalse(parked_other, f'{label} 不应命中 30s 短热等窗口, elapsed={elapsed_other:.3f}')
+
+    def test_steer_backend_undelivered_barrier_early_transcript_log_failure_and_timeout(self):
+        """真实原厂子进程模式下，_steer_messages 须等待 messages/undelivered 落盘或转录确认再推进，并在发送失败日志/超时时写前失败。@return 无。"""
+        normalized_tools = interactive.tool_definitions({'tools': [{'functionDeclarations': [TOOL]}]})
+
+        def make_real_like_actor(on_advance):
+            caller = tui_caller_tools.CallerTools(self.root, normalized_tools)
+            self.addCleanup(caller.close)
+            caller.native_turn_expired = lambda *a, **kw: False
+            session = str(uuid4())
+            home = self.root / f'home-{session[:8]}'
+            home.mkdir(parents=True, exist_ok=True)
+            log_dir = home / '.gemini/antigravity-cli/log'
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_file = log_dir / 'cli-20261221.log'
+            log_file.write_bytes(b'I1221 02:22:00.000000 1 store.go:1] old line\n')
+
+            class RealLikeTerm:
+                def __init__(self):
+                    self.process = SimpleNamespace(poll=lambda: None)
+                    self.pending = bytearray()
+                    self.prompt_submit_at = None
+                    self.prompt_submit_cap = None
+                    self.awaiting_paste_echo = False
+                    self.before_prompt_write = None
+                    self.has_error_card = False
+                    self._queued = 0
+                    self.ticks = 0
+                    self.sent_events = []
+                    self.projection = SimpleNamespace(
+                        busy=lambda: True,
+                        queued_count=lambda: self._queued,
+                        _visible_rows=lambda: [],
+                    )
+
+                def redraw(self):
+                    pass
+
+                def send(self, piece, *, before_write=None, diagnostic=None):
+                    self.sent_events.append((self.ticks, piece))
+                    self.before_prompt_write = before_write
+                    self.pending.extend(piece.encode('utf-8'))
+                    self.prompt_submit_at = time.monotonic()
+
+                def advance(self, until, cancelled):
+                    self.ticks += 1
+                    if self.before_prompt_write is not None:
+                        cb, self.before_prompt_write = self.before_prompt_write, None
+                        cb()
+                        self.pending.clear()
+                        self.prompt_submit_at = None
+                        self._queued += 1
+                    on_advance(self, home, session, log_file)
+                    return False
+
+            actor = object.__new__(interactive.Conversation)
+            actor.home = home
+            actor.work = home
+            actor.resume = session
+            actor.after_planner = 1
+            actor.page_reader = None
+            actor.planned_calls = None
+            actor.caller = caller
+            actor.terminal = RealLikeTerm()
+            actor.steered_prompts = []
+            actor.steered_image_counts = []
+            actor.attachment_bar_dirty = False
+            actor.last_delivery_steered = False
+            actor.last_delivery_reminder_steered = False
+            return actor, home, session, log_file
+
+        # 1. 多片 steer：必须忽略基线旧文件、等第 1 片 undelivered 落盘后才粘贴第 2 片，并等第 2 片落盘后才返回。
+        def on_multi_chunk(term, home, session, _log):
+            undel = home / '.gemini/antigravity-cli/brain' / session / '.system_generated/messages/undelivered'
+            undel.mkdir(parents=True, exist_ok=True)
+            if term.ticks == 3:
+                (undel / 'msg-1').write_text('', encoding='utf-8')
+            elif term.ticks == 6:
+                (undel / 'msg-2').write_text('', encoding='utf-8')
+
+        actor1, home1, session1, log1 = make_real_like_actor(on_multi_chunk)
+        # 写入一条早于 steer 的历史失败日志与一个基线旧 undelivered 标记，均不得误触发。
+        with log1.open('ab') as fh:
+            fh.write(b'E1221 02:21:00.000000 1 store.go:1] Mid-turn SendUserMessage failed: stale\n')
+        undel1 = home1 / '.gemini/antigravity-cli/brain' / session1 / '.system_generated/messages/undelivered'
+        undel1.mkdir(parents=True, exist_ok=True)
+        (undel1 / 'pre-existing').write_text('', encoding='utf-8')
+        ok, fb = actor1._steer_messages(('chunk-A', 'chunk-B'), time.monotonic() + 5, Event(), allow_fallback=False)
+        self.assertEqual((ok, fb), (True, None))
+        # 第 1 片在 tick=0 发送，第 2 片必须在 tick>=3（msg-1 落盘）之后才发送，最终在 tick>=6 返回。
+        self.assertEqual(len(actor1.terminal.sent_events), 2)
+        self.assertGreaterEqual(actor1.terminal.sent_events[1][0], 3)
+        self.assertGreaterEqual(actor1.terminal.ticks, 6)
+
+        # 2. 若 undelivered 在轮询间隙已被消费、但 transcript_full.jsonl 已写入 step>after_planner 的对应 USER_INPUT，亦立即放行。
+        def on_early_transcript(term, home, session, _log):
+            if term.ticks == 2:
+                tf = home / '.gemini/antigravity-cli/brain' / session / '.system_generated/logs/transcript_full.jsonl'
+                tf.parent.mkdir(parents=True, exist_ok=True)
+                row = {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+                       'content': '<USER_REQUEST>\nearly-consumed\n</USER_REQUEST>\n'}
+                tf.write_text(json.dumps(row) + '\n', encoding='utf-8')
+
+        actor2, _, _, _ = make_real_like_actor(on_early_transcript)
+        self.assertEqual(
+            actor2._steer_messages(('early-consumed',), time.monotonic() + 5, Event(), allow_fallback=False),
+            (True, None),
+        )
+        self.assertEqual(actor2.terminal.ticks, 2)
+
+        # 3. 后端异步写入期间 CLI 日志记录 Mid-turn SendUserMessage failed: 时，立即 fail-closed 抛 native_tool_steer_failed。
+        def on_send_failed(term, _home, _session, log_file):
+            if term.ticks == 2:
+                with log_file.open('ab') as fh:
+                    fh.write(b'E1221 02:22:39.000000 1 store.go:456] Mid-turn SendUserMessage failed: rpc error\n')
+
+        actor3, _, _, _ = make_real_like_actor(on_send_failed)
+        with self.assertRaises(InputError) as err3:
+            actor3._steer_messages(('will-fail',), time.monotonic() + 5, Event(), allow_fallback=False)
+        self.assertEqual(str(err3.exception), 'agy_tui_native_tool_mismatch')
+        self.assertEqual(err3.exception.diagnostic_code, 'native_tool_steer_failed')
+        self.assertEqual(actor3.terminal.ticks, 2)
+
+        # 4. 既无 undelivered 落盘也无转录确认且超过后端确认窗时，抛 native_tool_steer_timeout（不释放 MCP）。
+        actor4, _, _, _ = make_real_like_actor(lambda *_a: time.sleep(0.01))
+        with patch.object(interactive, 'STEER_BACKEND_ACK_SECONDS', 0.03):
+            with self.assertRaises(InputError) as err4:
+                actor4._steer_messages(('never-persisted',), time.monotonic() + 5, Event(), allow_fallback=False)
+        self.assertEqual(str(err4.exception), 'agy_tui_native_tool_mismatch')
+        self.assertEqual(err4.exception.diagnostic_code, 'native_tool_steer_timeout')
+
+        # 5. 端到端 _deliver 混合确认：首片经转录提前确认、次片经 undelivered 落盘确认，
+        # 末笔 MCP 必须在次片落盘后才写出 reply-* 且 on_delivered 仅触发一次。
+        giant_two_chunks = ('A' * 120_000) + '\n' + ('B' * 120_000)
+        mixed_results = [{'id': 'c-mix', 'name': 'Read', 'response': {'content': giant_two_chunks}}]
+        expected_plan = tui_caller_tools.plan_steer(mixed_results)
+        self.assertIsNotNone(expected_plan)
+        self.assertEqual(len(expected_plan.chunks), 2)
+        reply_seen_tick = []
+
+        def on_mixed_deliver(term, home, session, _log):
+            # 模拟 stdio 确认 sent-*；首次观测到 reply-* 时，第 2 片 undelivered 标记必须已经落盘。
+            undel = home / '.gemini/antigravity-cli/brain' / session / '.system_generated/messages/undelivered'
+            for rf in sorted(actor5.caller.folder.glob('reply-*')):
+                if not reply_seen_tick:
+                    self.assertTrue((undel / 'msg-chunk-2').exists())
+                    reply_seen_tick.append(term.ticks)
+                sf = actor5.caller.folder / ('sent-' + rf.name[6:])
+                if not sf.exists():
+                    sf.write_text('', encoding='utf-8')
+            if term.ticks == 2:
+                # 首片在轮询间隙已被消费，仅经 transcript_full.jsonl 确认（undelivered 为空）。
+                tf = home / '.gemini/antigravity-cli/brain' / session / '.system_generated/logs/transcript_full.jsonl'
+                tf.parent.mkdir(parents=True, exist_ok=True)
+                row = {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+                       'content': f'<USER_REQUEST>\n{expected_plan.chunks[0]}\n</USER_REQUEST>\n'}
+                tf.write_text(json.dumps(row) + '\n', encoding='utf-8')
+            elif term.ticks == 5:
+                # 次片仅通过 messages/undelivered 落盘确认（转录尚无次片）。
+                undel.mkdir(parents=True, exist_ok=True)
+                (undel / 'msg-chunk-2').write_text('', encoding='utf-8')
+
+        actor5, _, _, _ = make_real_like_actor(on_mixed_deliver)
+        cf = actor5.caller.folder / 'call-mix.json'
+        cf.write_text('{}', encoding='utf-8')
+        actor5.caller.batch = {'calls': [{'id': 'c-mix', 'name': 'Read', 'args': {}}], 'bound': {0: cf}, 'results': None}
+        delivered_cb = Mock()
+        diag5 = SimpleNamespace(facts={})
+        actor5._deliver(mixed_results, time.monotonic() + 5, Event(), delivered_cb, diagnostic=diag5)
+        delivered_cb.assert_called_once()
+        self.assertEqual(len(actor5.steered_prompts), 2)
+        self.assertEqual(diag5.facts.get('tool_steer_chunks'), 2)
+        self.assertEqual(len(actor5.terminal.sent_events), 2)
+        self.assertGreaterEqual(actor5.terminal.sent_events[1][0], 2)
+        self.assertTrue(reply_seen_tick)
+        self.assertGreater(reply_seen_tick[0], 5)
+
+    def test_tool_definitions_accepts_validated_mode_and_keeps_any_rejected(self):
+        """Gemini functionCallingConfig.mode=VALIDATED 应按 AUTO 等价放行并支持 allowedFunctionNames，ANY/非法值继续拒绝。@return 无。"""
+        second = {'name': 'Bash', 'description': 'run bash',
+                  'parametersJsonSchema': {'type': 'object', 'properties': {'cmd': {'type': 'string'}}}}
+        base_tools = [{'functionDeclarations': [TOOL, second]}]
+
+        # 1. VALIDATED 全量放行与 allowedFunctionNames 过滤
+        validated_all = tui_caller_tools.tool_definitions({
+            'tools': base_tools,
+            'toolConfig': {'functionCallingConfig': {'mode': 'VALIDATED'}},
+        })
+        self.assertEqual([item['name'] for item in validated_all], ['Read', 'Bash'])
+        validated_filtered = tui_caller_tools.tool_definitions({
+            'tools': base_tools,
+            'toolConfig': {'functionCallingConfig': {'mode': 'VALIDATED', 'allowedFunctionNames': ['Bash']}},
+        })
+        self.assertEqual([item['name'] for item in validated_filtered], ['Bash'])
+
+        # 2. NONE 仍返回空列表；ANY 与非法枚举值继续严格拒绝
+        self.assertEqual(tui_caller_tools.tool_definitions({
+            'tools': base_tools,
+            'toolConfig': {'functionCallingConfig': {'mode': 'NONE'}},
+        }), [])
+        for bad_mode in ('ANY', 'UNKNOWN_MODE'):
+            with self.assertRaises(InputError) as ctx:
+                tui_caller_tools.tool_definitions({
+                    'tools': base_tools,
+                    'toolConfig': {'functionCallingConfig': {'mode': bad_mode}},
+                })
+            self.assertEqual(str(ctx.exception), 'unsupported_gemini_tool_mode')
+            self.assertEqual(ctx.exception.field, '/body/toolConfig/functionCallingConfig/mode')
 
 
 class PdfSupportTests(TestCase):

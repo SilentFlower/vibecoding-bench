@@ -451,7 +451,7 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
         cfg=body['toolConfig'];checked_fields(cfg,{'functionCallingConfig'},'/body/toolConfig')
         fn=cfg.get('functionCallingConfig',{});checked_fields(fn,{'mode'},'/body/toolConfig/functionCallingConfig')
         if fn.get('mode','AUTO')=='NONE':declared=[]
-        elif fn.get('mode','AUTO')!='AUTO':raise InputError('unsupported_gemini_tool_mode')
+        elif fn.get('mode','AUTO') not in ('AUTO','MODE_UNSPECIFIED','VALIDATED'):raise InputError('unsupported_gemini_tool_mode')
     if declared:
         # 现有 new-api 会丢弃历史函数 ID；请求单工具生成可避免同名并发结果错配。
         completion['disableParallelToolCalls']=True
