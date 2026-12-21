@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/orchestrator/backend/account-runtime-v3.md", "reason": "逐项对照 V2 空闲 worker 回收与原子落盘验收矩阵"}
+{"file": ".trellis/spec/gateway/backend/testing-quality.md", "reason": "核对 Rust 宿主回收竞态与回归测试标准"}
+{"file": ".trellis/spec/orchestrator/backend/quality-guidelines.md", "reason": "核对 Python 资源效率测试与锁安全标准"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "跨层竞态防护与历史哈希兼容性复核"}

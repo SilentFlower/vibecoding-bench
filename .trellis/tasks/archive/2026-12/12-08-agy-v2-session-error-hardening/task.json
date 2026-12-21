@@ -1,0 +1,31 @@
+{
+  "id": "agy-v2-session-error-hardening",
+  "name": "agy-v2-session-error-hardening",
+  "title": "根治 AGY V2 会话 409、工具续轮 400 与原生工具/冷导入失败",
+  "description": "基于 hd 线上实测诊断，彻底修复 AGY V2 网关与 1.5.20 监督器中的 409 会话锁死/串台、热工具续轮非超时失败写死 400、text_history 预检误落 failed 引发 409 风暴、冷导入竞态及原生工具失配可观测性。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P1",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-08",
+  "completedAt": "2026-12-08",
+  "closeout": {
+    "status": "pending",
+    "closedAt": null,
+    "blockers": []
+  },
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

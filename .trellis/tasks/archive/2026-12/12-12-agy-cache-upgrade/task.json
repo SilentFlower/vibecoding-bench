@@ -1,0 +1,31 @@
+{
+  "id": "agy-cache-upgrade",
+  "name": "agy-cache-upgrade",
+  "title": "减少 AGY 升级后首轮历史分叉",
+  "description": "",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P0",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-12",
+  "completedAt": "2026-12-12",
+  "closeout": {
+    "status": "pending",
+    "closedAt": null,
+    "blockers": []
+  },
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "12-12-agy-cache-continuity",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

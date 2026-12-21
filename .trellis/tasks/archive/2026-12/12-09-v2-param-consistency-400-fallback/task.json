@@ -1,0 +1,31 @@
+{
+  "id": "v2-param-consistency-400-fallback",
+  "name": "v2-param-consistency-400-fallback",
+  "title": "统一优化 CC V2 与 AGY V2 参数一致性校验并收口 400 出口",
+  "description": "解耦 CC V2 与 AGY V2 的热进程复用校验与请求合法性判定，将历史/工具参数不匹配和找回执失败统一降级为独立工作区冷历史续跑，补充无损 JSON 参数归一化并放宽 AGY V2 执行期四方参数对账，把 400 出口收紧至协议非法/越权/硬上限三类红线。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P1",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-09",
+  "completedAt": "2026-12-09",
+  "closeout": {
+    "status": "pending",
+    "closedAt": null,
+    "blockers": []
+  },
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

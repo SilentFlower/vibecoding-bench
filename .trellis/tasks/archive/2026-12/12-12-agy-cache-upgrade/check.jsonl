@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/gateway/backend/index.md", "reason": "AGY 请求识别、会话绑定和回执合同。按索引读取 service-architecture.md 第 2715-2736 行。"}
+{"file": ".trellis/spec/orchestrator/backend/index.md", "reason": "AGY V2 监督器、工作区和恢复规则。按索引读取 account-runtime-v3.md 第 3441-3451 行。"}
+{"file": ".trellis/spec/orchestrator/backend/agy-node-migration.md", "reason": "受管更新与节点交接边界"}
+{"file": ".trellis/spec/platform/deploy/index.md", "reason": "更新、验证及回滚约束。按索引读取 platform-online-update.md 第 297-313,441-462 行。"}
+{"file": ".trellis/spec/gateway/backend/testing-quality.md", "reason": "离线测试与隐私边界"}
+{"file": ".trellis/spec/orchestrator/backend/quality-guidelines.md", "reason": "编排器测试和质量约束"}

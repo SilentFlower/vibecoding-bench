@@ -1,0 +1,31 @@
+{
+  "id": "agy-python-worker-resource-optimization",
+  "name": "agy-python-worker-resource-optimization",
+  "title": "对齐 CC V2 优化 AGY 协调的 Python Workers 内存回收与资源效率",
+  "description": "对齐 CC V2 的 Python worker 资源与内存优化（71dee2340 / KernelMux._reap），为 AGY 发送器与 1.5.20 Python 监督器补齐高 RSS 完全空闲监督器安全回收、锁外关闭空闲 CLI、终态与工具等待期大请求正文/历史引用及时释放、流式低峰编码写盘及专项资源效率回归测试。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P1",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-09",
+  "completedAt": "2026-12-09",
+  "closeout": {
+    "status": "pending",
+    "closedAt": null,
+    "blockers": []
+  },
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

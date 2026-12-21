@@ -1,0 +1,31 @@
+{
+  "id": "agy-cache-compaction",
+  "name": "agy-cache-compaction",
+  "title": "核对 AGY 压缩后重复历史导入与缓存统计",
+  "description": "",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P1",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-12",
+  "completedAt": "2026-12-12",
+  "closeout": {
+    "status": "pending",
+    "closedAt": null,
+    "blockers": []
+  },
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "12-12-agy-cache-continuity",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

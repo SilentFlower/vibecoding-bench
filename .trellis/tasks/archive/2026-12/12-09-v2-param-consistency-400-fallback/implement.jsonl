@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/gateway/backend/index.md", "reason": "网关后端规范入口与开发前检查清单"}
+{"file": ".trellis/spec/gateway/backend/service-architecture.md", "reason": "CC V2 与 AGY V2 会话、工具续轮、分叉及错误投影合同"}
+{"file": ".trellis/spec/orchestrator/backend/index.md", "reason": "编排与运行时后端规范入口"}
+{"file": ".trellis/spec/orchestrator/backend/account-runtime-v3.md", "reason": "V3 账号运行时、CC V2 与 AGY 1.5.20 内核及登记包合同"}
+{"file": ".trellis/spec/orchestrator/backend/error-handling.md", "reason": "运行时错误处理与状态码投影规范"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "跨网关 Rust 与内核 Python 的契约一致性指南"}

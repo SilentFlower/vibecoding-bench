@@ -1,0 +1,31 @@
+{
+  "id": "agy-subagent-prompt-setting",
+  "name": "agy-subagent-prompt-setting",
+  "title": "为 AGY 账号增加「减少子代理调用」账号级开关与提示位置",
+  "description": "对齐 CC 账号的 claude_subagent_prompt 与 AGY 现有的 agy_progress_prompt，为 AGY 账号新增账号级「减少子代理调用」开关与提示位置（off / system / user_reminder），打通双库迁移、管理 API、Accounts.vue 界面按钮、网关能力协商与 AGY 1.5.20 V1/V2 内核注入及登记包同步。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P1",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-09",
+  "completedAt": "2026-12-09",
+  "closeout": {
+    "status": "pending",
+    "closedAt": null,
+    "blockers": []
+  },
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

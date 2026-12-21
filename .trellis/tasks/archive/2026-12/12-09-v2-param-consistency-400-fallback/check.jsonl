@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/gateway/backend/service-architecture.md", "reason": "核对热续轮降级、防重边界与 400 出口收口合同"}
+{"file": ".trellis/spec/gateway/backend/testing-quality.md", "reason": "核对网关 Rust 单元测试与回归覆盖标准"}
+{"file": ".trellis/spec/orchestrator/backend/account-runtime-v3.md", "reason": "核对运行时与 AGY 1.5.20 制品登记包校验合同"}
+{"file": ".trellis/spec/orchestrator/backend/quality-guidelines.md", "reason": "核对 Python 内核与测试质量标准"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "跨层一致性与安全红线复核"}

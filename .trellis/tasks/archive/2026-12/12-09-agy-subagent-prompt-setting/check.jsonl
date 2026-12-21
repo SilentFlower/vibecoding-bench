@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/gateway/backend/settings-database.md", "reason": "核对双库迁移与字段约束一致性"}
+{"file": ".trellis/spec/gateway/backend/testing-quality.md", "reason": "核对网关 Rust 单元与迁移测试覆盖"}
+{"file": ".trellis/spec/orchestrator/backend/account-runtime-v3.md", "reason": "核对 AGY 1.5.20 登记包摘要与能力降级合同"}
+{"file": ".trellis/spec/web/frontend/frontend-guidelines.md", "reason": "核对前端组件状态与构建质量"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "跨前后端与 AGY 内核协议契约复核"}

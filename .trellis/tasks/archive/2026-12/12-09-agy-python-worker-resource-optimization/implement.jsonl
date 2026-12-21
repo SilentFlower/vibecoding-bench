@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/gateway/backend/index.md", "reason": "网关与发送器 Rust 规范入口"}
+{"file": ".trellis/spec/gateway/backend/service-architecture.md", "reason": "AGY 发送器与监督器生命周期及协议合同"}
+{"file": ".trellis/spec/orchestrator/backend/index.md", "reason": "编排与运行时后端规范入口"}
+{"file": ".trellis/spec/orchestrator/backend/account-runtime-v3.md", "reason": "对齐 CC V2 空闲 worker 回收与临时历史生命周期合同"}
+{"file": ".trellis/spec/orchestrator/backend/error-handling.md", "reason": "运行时异常处理与并发关闭安全规范"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "跨 Rust 宿主与 Python 监督器竞态与状态边界指南"}
