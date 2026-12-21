@@ -2238,10 +2238,21 @@ impl<'a> ToolBatch<'a> {
 
     fn matches_signatures(&self, expected: &[Option<String>]) -> bool {
         self.calls.len() == expected.len()
-            && self
-                .signature_keys()
+            && self.contents[self.model_index]["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|part| part.get("functionCall").is_some())
                 .zip(expected)
-                .all(|(actual, known)| actual.is_none() || actual.as_ref() == known.as_ref())
+                .all(|(part, known)| match part.get("thoughtSignature") {
+                    None => true,
+                    Some(value) => {
+                        // 原生调用无签名时，允许 Gemini 中转/客户端（如 new-api、pi）注入的已知绕过占位签名。
+                        (known.is_none()
+                            && value.as_str().is_some_and(is_gemini_bypass_signature))
+                            || Some(receipts::digest(value)) == *known
+                    }
+                })
     }
 
     fn pair(&self, calls: &[Value]) -> Option<Vec<usize>> {
@@ -2614,6 +2625,115 @@ fn messages_prefix_parts(rows: &[Value]) -> impl Iterator<Item = (bool, &Value)>
     })
 }
 
+/// 识别 Gemini 中转/客户端（如 `new-api`、`pi`）在原调用无签名时注入的占位绕过签名。
+/// @param value 入站 `thoughtSignature` 原文。@return 属于已知占位签名时为真。
+fn is_gemini_bypass_signature(value: &str) -> bool {
+    matches!(
+        value,
+        "context_engineering_is_the_way_to_go" | "skip_thought_signature_validator"
+    )
+}
+
+/// 判断持久化回执是否归属无会话绑定的匿名首轮工具链。
+/// @param scope 回执中记录的 `scope` 字段。@return 不含会话后缀时为真。
+fn is_unbound_receipt_scope(scope: &str) -> bool {
+    scope.is_empty() || scope == "tui:" || scope == TUI_PARKED_SCOPE
+}
+
+/// 比较 Gemini 入口的历史前缀单行，兼容缺省 `"role":"user"` 以及中转注入的占位签名和被剥离的历史调用 ID。
+/// @param actual 本次入站前缀行。@param expected 原工具轮记录的前缀行。@return 语义等价时为真。
+fn gemini_prefix_turn_matches(actual: &Value, expected: &Value) -> bool {
+    if json_matches(actual, expected, false) {
+        return true;
+    }
+    let (Some(actual_obj), Some(expected_obj)) = (actual.as_object(), expected.as_object()) else {
+        return false;
+    };
+    let actual_role = actual_obj
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("user");
+    let expected_role = expected_obj
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("user");
+    if actual_role != expected_role {
+        return false;
+    }
+    if actual_obj
+        .keys()
+        .any(|key| key != "role" && key != "parts" && expected_obj.get(key) != actual_obj.get(key))
+        || expected_obj
+            .keys()
+            .any(|key| key != "role" && key != "parts" && actual_obj.get(key) != expected_obj.get(key))
+    {
+        return false;
+    }
+    let (Some(actual_parts), Some(expected_parts)) = (
+        actual_obj.get("parts").and_then(Value::as_array),
+        expected_obj.get("parts").and_then(Value::as_array),
+    ) else {
+        return false;
+    };
+    if actual_parts.len() != expected_parts.len() {
+        return false;
+    }
+    actual_parts
+        .iter()
+        .zip(expected_parts)
+        .all(|(actual_part, expected_part)| {
+            if json_matches(actual_part, expected_part, false) {
+                return true;
+            }
+            let (Some(a_obj), Some(e_obj)) = (actual_part.as_object(), expected_part.as_object())
+            else {
+                return false;
+            };
+            // 检查除中转注入或移除的已知占位 thoughtSignature 外，键集合双向一致（P0-1）。
+            let is_bypass_sig = |key: &str, val: &Value| {
+                actual_role == "model"
+                    && key == "thoughtSignature"
+                    && val.as_str().is_some_and(is_gemini_bypass_signature)
+            };
+            let a_keys_ok = a_obj
+                .iter()
+                .all(|(key, val)| e_obj.contains_key(key) || is_bypass_sig(key, val));
+            let e_keys_ok = e_obj
+                .iter()
+                .all(|(key, val)| a_obj.contains_key(key) || is_bypass_sig(key, val));
+            if !a_keys_ok || !e_keys_ok {
+                return false;
+            }
+            e_obj.iter().all(|(key, e_val)| {
+                if is_bypass_sig(key, e_val) {
+                    return a_obj
+                        .get(key)
+                        .is_none_or(|a_val| a_val.as_str().is_some_and(is_gemini_bypass_signature));
+                }
+                let Some(a_val) = a_obj.get(key) else {
+                    return false;
+                };
+                if json_matches(a_val, e_val, false) {
+                    return true;
+                }
+                // 早期历史轮中的 functionCall/functionResponse 可能在后续回传中被中转剥离 id。
+                if matches!(key.as_str(), "functionCall" | "functionResponse")
+                    && let (Some(a_call), Some(e_call)) = (a_val.as_object(), e_val.as_object())
+                    && !a_call.contains_key("id")
+                    && e_call.contains_key("id")
+                {
+                    return a_call.len() + 1 == e_call.len()
+                        && a_call.iter().all(|(k, v)| {
+                            e_call
+                                .get(k)
+                                .is_some_and(|ev| json_matches(v, ev, false))
+                        });
+                }
+                false
+            })
+        })
+}
+
 fn match_tool_turn(
     turn: &ToolTurn,
     model: &str,
@@ -2636,6 +2756,16 @@ fn match_tool_turn(
         if expected.next().is_some() {
             return None;
         }
+    } else if turn.tui_revision.is_some() && matches!(protocol, ResponseProtocol::Gemini) {
+        if batch.prefix().len() != old.len()
+            || !batch
+                .prefix()
+                .iter()
+                .zip(old)
+                .all(|(actual, expected)| gemini_prefix_turn_matches(actual, expected))
+        {
+            return None;
+        }
     } else if batch.prefix().len() != old.len()
         || !batch
             .prefix()
@@ -2654,6 +2784,11 @@ fn match_tool_turn(
             .any(|(part, original)| {
                 part.get("thoughtSignature").is_some()
                     && part["thoughtSignature"].as_str() != original.as_deref()
+                    && !(matches!(protocol, ResponseProtocol::Gemini)
+                        && original.is_none()
+                        && part["thoughtSignature"]
+                            .as_str()
+                            .is_some_and(is_gemini_bypass_signature))
             })
     {
         return None;
@@ -2669,7 +2804,7 @@ fn match_tool_turn(
                     Some(id) == expected.get("id")
                         && (turn.tui_revision.is_none() || json_matches(args, original, true))
                 }
-                None => json_matches(args, original, false),
+                None => json_matches(args, original, turn.tui_revision.is_some()),
             }
     }) {
         return None;
@@ -2678,11 +2813,12 @@ fn match_tool_turn(
 }
 
 /// 将已验证的原生 ID 和签名补入历史。@param turn 原归属。@param batch 客户端批次。
-/// @param indices 按结果顺序给出的调用槽。@return 需要修正时返回原生历史。
+/// @param indices 按结果顺序给出的调用槽。@param protocol 当前入口协议。@return 需要修正时返回原生历史。
 fn runtime_tool_contents(
     turn: &ToolTurn,
     batch: &ToolBatch<'_>,
     indices: &[usize],
+    protocol: ResponseProtocol,
 ) -> Option<Value> {
     let start = batch.model_index;
     let empty = json!({});
@@ -2698,8 +2834,10 @@ fn runtime_tool_contents(
         .zip(indices.iter().copied())
         .filter_map(|(&(content_index, part_index, response), call_index)| {
             let call = &turn.calls[call_index];
-            let missing_id =
-                response.get("id").is_some() && batch.calls[call_index].get("id").is_none();
+            // new-api 等中转会同时剥离 functionCall.id 与 functionResponse.id；
+            // 只要原调用带原生 id 且入站任一侧缺失 id，就必须补齐双侧以满足监督器 _tool_results 校验。
+            let missing_id = call.get("id").is_some()
+                && (batch.calls[call_index].get("id").is_none() || response.get("id").is_none());
             (turn.history_closed.is_some()
                 || missing_id
                 || args_changed(call_index)
@@ -2707,15 +2845,37 @@ fn runtime_tool_contents(
                 .then_some((content_index - start - 1, part_index, call_index))
         })
         .collect();
+    let strip_bypass_signature = matches!(protocol, ResponseProtocol::Gemini)
+        && batch.contents[start]["parts"].as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .filter(|part| part.get("functionCall").is_some())
+                .zip(&turn.call_signatures)
+                .any(|(part, original)| {
+                    original.is_none()
+                        && part
+                            .get("thoughtSignature")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_gemini_bypass_signature)
+                })
+        });
+    let prefix_changed = matches!(protocol, ResponseProtocol::Gemini)
+        && turn
+            .contents
+            .as_array()
+            .is_some_and(|old| old != batch.prefix());
     if corrections.is_empty()
         && turn.runtime_contents.is_none()
         && !turn.call_signatures.iter().any(Option::is_some)
+        && !strip_bypass_signature
+        && !prefix_changed
     {
         return None;
     }
-    // 上游消息可以重新分行。修正调用 ID 时使用本次分行，保留随轮补充的下标。
+    // Messages 入口可能合并相邻用户行，保留本次分行以便后续下标对齐；
+    // Gemini 入口不合并用户行，沿用原轮实际提交给监督器的前缀，避免中转补全缺省 role 或占位签名触发前缀失配。
     let mut runtime = turn.runtime_contents.clone().unwrap_or_else(|| {
-        if turn.tui_revision.is_some() {
+        if turn.tui_revision.is_some() && matches!(protocol, ResponseProtocol::Messages) {
             Value::Array(batch.prefix().to_vec())
         } else {
             turn.contents.clone()
@@ -2731,6 +2891,15 @@ fn runtime_tool_contents(
     for (part, signature) in calls.iter_mut().zip(&turn.call_signatures) {
         if let Some(signature) = signature {
             part["thoughtSignature"] = json!(signature);
+        } else if matches!(protocol, ResponseProtocol::Gemini)
+            && part
+                .get("thoughtSignature")
+                .and_then(Value::as_str)
+                .is_some_and(is_gemini_bypass_signature)
+            && let Some(fields) = part.as_object_mut()
+        {
+            // 原调用无签名时剥离客户端/中转注入的占位签名，保证监督器 _history_key([model]) 精确命中。
+            fields.shift_remove("thoughtSignature");
         }
     }
     for (user_index, part_index, call_index) in corrections {
@@ -2765,6 +2934,36 @@ impl GeminiService {
         deadline: Instant,
         cutover: Option<InferenceCutover>,
     ) -> Result<Option<Continuation>, AppError> {
+        self.continuation_with_scope(
+            token,
+            model,
+            body,
+            system_context,
+            explicit_session,
+            protocol,
+            user_followup,
+            request_id,
+            deadline,
+            cutover,
+            false,
+        )
+        .await
+    }
+
+    async fn continuation_with_scope(
+        self: &Arc<Self>,
+        token: &ApiToken,
+        model: &str,
+        body: &Value,
+        system_context: &[messages::TurnSystemContext],
+        mut explicit_session: Option<&str>,
+        protocol: ResponseProtocol,
+        user_followup: bool,
+        request_id: &str,
+        deadline: Instant,
+        cutover: Option<InferenceCutover>,
+        allow_unbound_origin: bool,
+    ) -> Result<Option<Continuation>, AppError> {
         let Some(batch) = ToolBatch::read(body)? else {
             return Ok(None);
         };
@@ -2778,6 +2977,16 @@ impl GeminiService {
         let eligible = |account_id| {
             !blocked.contains(&account_id) && (allowed.is_empty() || allowed.contains(&account_id))
         };
+        // 无显式会话头的匿名首轮工具链以无会话 scope="tui:" 登记；第 2 轮已具备多轮派生会话键，
+        // 命中该匿名首轮回执时沿无会话作用域收口原热链，不跨显式会话头认领。
+        if allow_unbound_origin
+            && let Some(entry) = receipt.as_ref()
+            && entry.token == token.id
+            && eligible(entry.account)
+            && is_unbound_receipt_scope(&entry.scope)
+        {
+            explicit_session = None;
+        }
         // 客户端把上次分开的用户消息合并回贴时，按已核对的原调用 ID 与完整分片接回热进程。
         // 否则唯一的发送名额仍被原工具轮占用，独立历史只能等待原轮停放。
         if matches!(protocol, ResponseProtocol::Messages)
@@ -2800,15 +3009,46 @@ impl GeminiService {
         {
             key.exact = entry.key.clone();
         }
+        // Gemini 无 ID 中转（如 new-api）按 prefix_key 命中带 ID 登记的原 V2 回执时，
+        // 提前在 edited_history 之前归并到原批次主键，走热认领或停放检查点恢复而非误入冷分叉。
+        if matches!(protocol, ResponseProtocol::Gemini)
+            && batch.calls.iter().any(|call| call.get("id").is_none())
+            && let Some(entry) = receipt.as_ref()
+            && entry.key != key.exact
+            && entry.shape == key.shape
+            && matches!(entry.phase.as_str(), "waiting" | "ready")
+            && entry.scope.starts_with("tui:")
+            && entry.token == token.id
+            && eligible(entry.account)
+            && entry.scope == receipt_scope(&entry.scope, explicit_session)
+            && batch.matches_signatures(&entry.signatures)
+            && {
+                let registry = self.registry();
+                match registry.turns.get(&entry.source) {
+                    Some(turn) => {
+                        turn.tui_revision.is_some()
+                            && match_tool_turn(turn, model, &batch, protocol).is_some()
+                    }
+                    // 跨网关并发或停放/重启后本地无内存热轮：本条回执已通过唯一 prefix_key、
+                    // token、eligible、scope、shape 与 signatures 全量核验，归并原主键走原批次 DB CAS 互斥，
+                    // 防止无热轮网关另起 history_fork 导致跨网关双发（P0-1）。
+                    None => true,
+                }
+            }
+        {
+            key.exact = entry.key.clone();
+        }
         if receipt.is_none() && batch.calls.iter().any(|call| call.get("id").is_none()) {
-            // 旧无 ID 中转按原生参数摘要登记。等价值换了表示时，仍可用已授权的唯一活跃批次定位。
+            // 旧无 ID 中转按原生参数摘要登记。等价值换了表示（如补全默认 role 或注入占位签名）时，
+            // 仍可用已授权的唯一活跃批次定位。
             let original = {
                 let registry = self.registry();
                 let mut candidates = registry.turns.values().filter(|turn| {
                     turn.tui_revision.is_some()
                         && turn.token_id == token.id
                         && eligible(turn.account.id)
-                        && turn.session_scope.as_deref() == explicit_session
+                        && (turn.session_scope.as_deref() == explicit_session
+                            || allow_unbound_origin && turn.session_scope.is_none())
                         && !turn.physical_closed
                         && turn.deadline > Instant::now()
                         && match_tool_turn(turn, model, &batch, protocol).is_some()
@@ -2817,16 +3057,22 @@ impl GeminiService {
                 (candidates.next().is_none())
                     .then(|| {
                         original.and_then(|turn| {
-                            turn.contents
-                                .as_array()
-                                .map(|prefix| BatchKey::new(token.id, model, prefix, &turn.calls))
+                            turn.contents.as_array().map(|prefix| {
+                                (
+                                    BatchKey::new(token.id, model, prefix, &turn.calls),
+                                    turn.session_scope.is_none(),
+                                )
+                            })
                         })
                     })
                     .flatten()
             };
-            if let Some(original) = original
+            if let Some((original, unbound_turn)) = original
                 && let Some(found) = self.receipts.find(&original).await?
             {
+                if allow_unbound_origin && unbound_turn {
+                    explicit_session = None;
+                }
                 key = original;
                 receipt = Some(found);
             }
@@ -3167,8 +3413,7 @@ impl GeminiService {
             validate_receipt(entry)?;
         }
         if let Some(entry) = receipt.as_ref().filter(|entry| {
-            matches!(protocol, ResponseProtocol::Messages)
-                && explicit_session.is_some()
+            explicit_session.is_some()
                 && entry.key == key.exact
                 && entry.phase == "waiting"
                 && entry.scope.starts_with("tui:")
@@ -3329,7 +3574,7 @@ impl GeminiService {
                         cutover,
                     )?;
                     let runtime_contents =
-                        runtime_tool_contents(turn, &batch, indices).map(Arc::new);
+                        runtime_tool_contents(turn, &batch, indices, protocol).map(Arc::new);
                     turn.claimed = true;
                     turn.retained = true;
                     let result = (
@@ -4069,6 +4314,39 @@ pub async fn generate(
         .await
 }
 
+/// 将 Gemini 旧式客户端（含 `new-api`/部分 SDK）发送的合法 `role: "function"` 工具结果条目归一化为 `role: "user"`。
+/// 仅当 `parts` 非空且全部为纯 `functionResponse` 对象时改写；不在此提前补齐缺省 `role`，
+/// 以保留升级前存量省略 `role` 回执的 `legacy_prefix` 查找能力（新回执由 `BatchKey` 规范化 `prefix_key` 统一）。
+/// @param body 已解析的入站 Gemini JSON 正文。@return 无。
+fn normalize_gemini_function_roles(body: &mut Value) {
+    let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for content in contents {
+        let Some(obj) = content.as_object_mut() else {
+            continue;
+        };
+        if obj.get("role").and_then(Value::as_str) != Some("function") {
+            continue;
+        }
+        let all_function_responses = obj
+            .get("parts")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                !parts.is_empty()
+                    && parts.iter().all(|part| {
+                        part.as_object().is_some_and(|fields| {
+                            fields.len() == 1
+                                && fields.get("functionResponse").is_some_and(Value::is_object)
+                        })
+                    })
+            });
+        if all_function_responses {
+            obj.insert("role".to_owned(), json!("user"));
+        }
+    }
+}
+
 async fn generate_inner(
     state: AppState,
     action: String,
@@ -4094,10 +4372,12 @@ async fn generate_inner(
         .await
         .map_err(|_| invalid("Gemini正文超过上限"))?;
     diagnostics::remember_ingress_body(&raw);
-    let body: Value = serde_json::from_slice(&raw).map_err(|_| invalid("Gemini正文必须为JSON"))?;
+    let mut body: Value =
+        serde_json::from_slice(&raw).map_err(|_| invalid("Gemini正文必须为JSON"))?;
     if !body.is_object() || !body["contents"].is_array() {
         return Err(invalid("Gemini contents无效"));
     }
+    normalize_gemini_function_roles(&mut body);
     let session = RequestSession::gemini(token.id, &parts.headers, model, &body);
     execute(
         state.gemini_svc,
@@ -4279,10 +4559,14 @@ async fn execute(
     diagnostics::error_stage("account_selection");
     // 原工具轮按原截止完成。新一轮模型生成使用本次 HTTP 的时间预算。
     let mut deadline = started + Duration::from_secs(AGY_REQUEST_SECONDS as u64);
-    let explicit_session = session.original().and(session.key());
+    // 搜索重放严格仅限显式会话头；常规 V2 会话/工具/检查点统一使用 effective_session（显式头优先，
+    // 无显式头时仅多轮 Gemini 启用含首轮模型回复的派生历史会话，匿名首轮保持 None 防串用）。
+    let explicit_header_session = session.original().and(session.key());
+    let effective_session = session.agy_effective_session();
+    let allow_unbound_origin = explicit_header_session.is_none() && effective_session.is_some();
     let search_binding = search
         .as_ref()
-        .map(|search| service.claim_search(&token, model, explicit_session, &search.query))
+        .map(|search| service.claim_search(&token, model, explicit_header_session, &search.query))
         .transpose()?
         .flatten();
     let mut search_receipts = if let Some(binding) = &search_binding {
@@ -4317,17 +4601,18 @@ async fn execute(
         Ok(None)
     } else {
         service
-            .continuation(
+            .continuation_with_scope(
                 &token,
                 model,
                 &body,
                 &system_context,
-                explicit_session,
+                effective_session,
                 protocol,
                 user_followup,
                 &http_request_id,
                 deadline,
                 cutover.clone(),
+                allow_unbound_origin,
             )
             .await
     };
@@ -4349,6 +4634,17 @@ async fn execute(
         }
         None => (None, None),
     };
+    // 匿名首轮开出的工具链以无会话 scope="tui:" 登记；命中该链时本轮继续沿 None 收口，
+    // 保证发往监督器的会话与原热进程作用域一致，工具链结束后下一轮自然切入多轮派生会话。
+    let unbound_tool_origin = allow_unbound_origin
+        && (tool_turn
+            .as_ref()
+            .is_some_and(|(_, _, claim)| is_unbound_receipt_scope(&claim.receipt.scope))
+            || history.as_ref().is_some_and(|(_, _, receipt)| {
+                receipt
+                    .as_ref()
+                    .is_some_and(|entry| is_unbound_receipt_scope(&entry.scope))
+            }));
     let (session, auxiliary) = if tool_turn.is_none() && history.is_none() && search.is_none() {
         service
             .unbind_messages_side_query(token.id, &body, protocol, session, auxiliary)
@@ -4356,16 +4652,26 @@ async fn execute(
     } else {
         (session, auxiliary)
     };
-    let explicit_session = session.original().and(session.key());
+    let explicit_session = if unbound_tool_origin {
+        None
+    } else {
+        session.agy_effective_session()
+    };
     let user_followup = user_followup && auxiliary != MessagesAuxiliary::SideQuery;
 
+    let gemini_plain_followup = matches!(protocol, ResponseProtocol::Gemini)
+        && body["contents"]
+            .as_array()
+            .is_some_and(|contents| contents.len() > 1)
+        && !has_trailing_tool_result(&body);
     let text_history = if history.is_none()
         && tool_turn.is_none()
-        && user_followup
         && search.is_none()
-        && matches!(protocol, ResponseProtocol::Messages)
         && let Some(session) = explicit_session
-        && messages_history_followup(&body)
+        && (user_followup
+            && matches!(protocol, ResponseProtocol::Messages)
+            && messages_history_followup(&body)
+            || gemini_plain_followup)
         && ToolBatch::read(&body)?.is_none()
     {
         let identity = ReplayKey::new(token.id, model, &body)?.digest();
@@ -4517,7 +4823,7 @@ async fn execute(
                         claim.retire_missing_source().await;
                         drop(claim);
                         match service
-                            .continuation(
+                            .continuation_with_scope(
                                 &token,
                                 model,
                                 &body,
@@ -4528,6 +4834,7 @@ async fn execute(
                                 &http_request_id,
                                 deadline,
                                 cutover.clone(),
+                                allow_unbound_origin && !unbound_tool_origin,
                             )
                             .await?
                         {
@@ -4588,7 +4895,7 @@ async fn execute(
                     token: &token,
                     models: &model_names,
                     media: &media,
-                    session_key: session.key(),
+                    session_key: explicit_session.or_else(|| session.key()),
                     preferred_session_key: shadow_session,
                     receipt_account,
                     streaming,
@@ -4608,8 +4915,10 @@ async fn execute(
                 let resolved = &model_names[model_index];
                 let claim = if let Some((key, body_key, receipt)) = &history
                     && (!portable_history || key.followup.is_some())
-                    // 无原工具回执的首次导入直到取到真实绑定才知道是否使用 V2 扩展。
-                    && !(receipt.is_none() && account.agy_v2_preserve_client_context)
+                    // 无原工具回执的首次导入直到取到真实绑定才知道是否使用 V2 Messages 扩展正文键。
+                    && !(receipt.is_none()
+                        && account.agy_v2_preserve_client_context
+                        && matches!(protocol, ResponseProtocol::Messages))
                 {
                     let native =
                         AccountService::agy_model(&account, resolved).ok_or(AppError::NotFound)?;
@@ -4887,6 +5196,7 @@ async fn execute(
             let mut selected = receipt.clone();
             let mut identity = body_key.clone();
             if transport.is_agy_tui()
+                && matches!(protocol, ResponseProtocol::Messages)
                 && current.agy_v2_preserve_client_context
                 && selected.as_ref().is_none_or(|entry| {
                     key.history_fork.is_some()
@@ -5001,18 +5311,22 @@ async fn execute(
             && let Some((key, identity)) = &text_history
         {
             let session_key = explicit_session.expect("文本历史绑定到公开会话");
-            let effective = current.agy_v2_preserve_client_context.then(|| {
-                let digest = extension_body_key(
-                    &body,
-                    &system_context,
-                    None,
-                    Some(current.agy_client_extensions),
-                );
-                (
-                    BatchKey::text_history(token.id, model, session_key, &digest),
-                    digest,
-                )
-            });
+            // 仅 Messages 走排除顶层 systemInstruction 的 extension_body_key；
+            // Gemini 入口始终使用含 systemInstruction 的完整 ReplayKey（守住 P1-6）。
+            let effective = (matches!(protocol, ResponseProtocol::Messages)
+                && current.agy_v2_preserve_client_context)
+                .then(|| {
+                    let digest = extension_body_key(
+                        &body,
+                        &system_context,
+                        None,
+                        Some(current.agy_client_extensions),
+                    );
+                    (
+                        BatchKey::text_history(token.id, model, session_key, &digest),
+                        digest,
+                    )
+                });
             let (key, identity) = effective
                 .as_ref()
                 .map_or((key, identity), |(k, id)| (k, id));
@@ -5207,13 +5521,14 @@ async fn execute(
             Ok(result) => result?,
             Err(_) => return Err(AppError::AdmissionLimited { retry_after: 1 }),
         };
-        // 首字超时从准备与准入完成、真正开始上游派发前起算，防止节点同步或排队等待耗尽 120s 预算。
+        // 首字超时从准备与准入完成、真正开始上游派发前起算，防止节点同步或排队等待耗尽首字预算。
         let first_output_deadline = agy_first_output_deadline(
             Instant::now(),
             send_deadline,
             streaming,
             search.is_some(),
             transport.is_agy_tui(),
+            auxiliary,
         );
         break PreparedGeneration {
             account: current,
@@ -5831,6 +6146,7 @@ fn response_ready(frame: &Value, protocol: ResponseProtocol) -> bool {
 /// @param streaming 是否为流式响应。
 /// @param search 是否为独立联网搜索。
 /// @param is_agy_tui 是否使用 AGY V2 后端。
+/// @param auxiliary Messages 辅助请求类型；`/compact` 压缩流放宽至 240s 对齐非流式预算。
 /// @return 需要首帧超时保护时的单调截止，否则返回 `None`。
 fn agy_first_output_deadline(
     attempt_started: Instant,
@@ -5838,9 +6154,15 @@ fn agy_first_output_deadline(
     streaming: bool,
     search: bool,
     is_agy_tui: bool,
+    auxiliary: MessagesAuxiliary,
 ) -> Option<Instant> {
-    (streaming && !search && is_agy_tui)
-        .then(|| send_deadline.min(attempt_started + AGY_TUI_FIRST_OUTPUT_TIMEOUT))
+    let timeout = if auxiliary == MessagesAuxiliary::Compaction {
+        // 大上下文/带图 /compact 在流式思考阶段常超过 120s，放宽至 240s 对齐非流式压缩预算，避免无谓重算。
+        AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT
+    } else {
+        AGY_TUI_FIRST_OUTPUT_TIMEOUT
+    };
+    (streaming && !search && is_agy_tui).then(|| send_deadline.min(attempt_started + timeout))
 }
 
 fn agy_first_output_timeout() -> AppError {
@@ -13147,7 +13469,37 @@ fn first_output_deadline_starts_after_preparation_wait() {
     let attempt_started = started + Duration::from_secs(87);
     let long_send_deadline = started + Duration::from_secs(1800);
     assert_eq!(
-        agy_first_output_deadline(attempt_started, long_send_deadline, true, false, true),
+        agy_first_output_deadline(
+            attempt_started,
+            long_send_deadline,
+            true,
+            false,
+            true,
+            MessagesAuxiliary::None,
+        ),
+        Some(attempt_started + AGY_TUI_FIRST_OUTPUT_TIMEOUT)
+    );
+    // /compact 压缩流在长思考阶段放宽至 240s 对齐非流式压缩预算，其余辅助类型保持 120s。
+    assert_eq!(
+        agy_first_output_deadline(
+            attempt_started,
+            long_send_deadline,
+            true,
+            false,
+            true,
+            MessagesAuxiliary::Compaction,
+        ),
+        Some(attempt_started + AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT)
+    );
+    assert_eq!(
+        agy_first_output_deadline(
+            attempt_started,
+            long_send_deadline,
+            true,
+            false,
+            true,
+            MessagesAuxiliary::AwaySummary,
+        ),
         Some(attempt_started + AGY_TUI_FIRST_OUTPUT_TIMEOUT)
     );
     // 即便准备等待超过 120 秒（仍在 240 秒总准备预算内），真正派发时仍给足 120 秒首字预算。
@@ -13155,25 +13507,71 @@ fn first_output_deadline_starts_after_preparation_wait() {
     let request_deadline = started + Duration::from_secs(AGY_REQUEST_SECONDS as u64);
     assert!(request_deadline.min(long_send_deadline) > slow_attempt_started);
     assert_eq!(
-        agy_first_output_deadline(slow_attempt_started, long_send_deadline, true, false, true),
+        agy_first_output_deadline(
+            slow_attempt_started,
+            long_send_deadline,
+            true,
+            false,
+            true,
+            MessagesAuxiliary::None,
+        ),
         Some(slow_attempt_started + AGY_TUI_FIRST_OUTPUT_TIMEOUT)
     );
-    // 非长流总生成截止更短时，首字截止不超过总生成截止。
+    // 非长流总生成截止更短时，首字截止（含 /compact）不超过总生成截止。
     let short_send_deadline = attempt_started + Duration::from_secs(40);
     assert_eq!(
-        agy_first_output_deadline(attempt_started, short_send_deadline, true, false, true),
+        agy_first_output_deadline(
+            attempt_started,
+            short_send_deadline,
+            true,
+            false,
+            true,
+            MessagesAuxiliary::None,
+        ),
         Some(short_send_deadline)
     );
     assert_eq!(
-        agy_first_output_deadline(attempt_started, long_send_deadline, false, false, true),
+        agy_first_output_deadline(
+            attempt_started,
+            short_send_deadline,
+            true,
+            false,
+            true,
+            MessagesAuxiliary::Compaction,
+        ),
+        Some(short_send_deadline)
+    );
+    assert_eq!(
+        agy_first_output_deadline(
+            attempt_started,
+            long_send_deadline,
+            false,
+            false,
+            true,
+            MessagesAuxiliary::Compaction,
+        ),
         None
     );
     assert_eq!(
-        agy_first_output_deadline(attempt_started, long_send_deadline, true, true, true),
+        agy_first_output_deadline(
+            attempt_started,
+            long_send_deadline,
+            true,
+            true,
+            true,
+            MessagesAuxiliary::None,
+        ),
         None
     );
     assert_eq!(
-        agy_first_output_deadline(attempt_started, long_send_deadline, true, false, false),
+        agy_first_output_deadline(
+            attempt_started,
+            long_send_deadline,
+            true,
+            false,
+            false,
+            MessagesAuxiliary::Compaction,
+        ),
         None
     );
 }
@@ -16295,6 +16693,44 @@ fn merge_messages_user_rows(wire_body: &mut Value) {
     }
 }
 
+/// 在 V2 第四档（`native_with_extensions`）下保留 Gemini 原生入口的 `systemInstruction`。
+/// 将顶层系统文本以 `<system-reminder>` 追加到首条非工具结果用户消息末尾并移除顶层 `systemInstruction`，
+/// 既保留 AGY 原生默认系统段与缓存前缀稳定，又避免静默丢失客户端系统提示词。
+/// @param body 即将派发的 Gemini 正文副本。@return 实际写入客户端系统词提醒时返回 `true`。
+fn preserve_gemini_system_instruction(body: &mut Value) -> Result<bool, AppError> {
+    let mut present = false;
+    if let Some(target_index) = system_reminder_target(body) {
+        let system_text = body["systemInstruction"]["parts"]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        if !system_text.trim().is_empty()
+            && let Some(target) = body["contents"]
+                .get_mut(target_index)
+                .and_then(Value::as_object_mut)
+        {
+            // 补齐 Gemini 缺省用户角色，确保后续历史校验与监督器角色规则一致。
+            target.entry("role").or_insert_with(|| json!("user"));
+            if let Some(parts) = target.get_mut("parts").and_then(Value::as_array_mut) {
+                parts.push(json!({
+                    "text": format!("\n\n<system-reminder>\n{system_text}\n</system-reminder>")
+                }));
+                present = true;
+            }
+        }
+    }
+    body.as_object_mut()
+        .ok_or_else(|| AppError::BadGateway("AGY 待投递正文无效".into()))?
+        .shift_remove("systemInstruction");
+    Ok(present)
+}
+
 /// 修改发送副本，工具匹配继续使用原始归一化历史。
 /// @param wire_body 已校验的正文副本。@param policy 本次冻结的系统词策略。
 /// @param system_context 转换自 Messages 系统角色的内容范围。
@@ -16305,13 +16741,16 @@ fn agy_model_body(
     system_context: &[messages::TurnSystemContext],
     merge_users: bool,
 ) -> Result<Value, AppError> {
-    if let Some(options) = policy.client_extensions
-        && merge_users
-    {
-        (
-            policy.client_extensions_present,
-            policy.client_extension_offset,
-        ) = messages::preserve_client_extensions(&mut wire_body, system_context, options)?;
+    if let Some(options) = policy.client_extensions {
+        if merge_users {
+            (
+                policy.client_extensions_present,
+                policy.client_extension_offset,
+            ) = messages::preserve_client_extensions(&mut wire_body, system_context, options)?;
+        } else {
+            policy.client_extensions_present = preserve_gemini_system_instruction(&mut wire_body)?;
+            policy.client_extension_offset = None;
+        }
     } else if policy.use_native_defaults {
         messages::omit_system_prompt(&mut wire_body, system_context)?;
     } else if let Some(index) = policy.user_reminder_index
@@ -16636,6 +17075,1617 @@ fn messages_client_extension_context_distinguishes_top_level_and_turns() {
     }
 }
 
+/// 核对 Gemini 原生入口在第四档（`native_with_extensions`）下保留 `systemInstruction` 为首轮 `<system-reminder>`、
+/// 多轮缓存前缀字节一致、`ignore`/`user_reminder`/`independent` 各自回归正常，且修改 `systemInstruction` 必改变 `body_key`（P1-6）。
+/// @return 无。
+#[cfg(test)]
+#[test]
+fn gemini_native_with_extensions_preserves_system_instruction_and_keeps_full_body_key() {
+    let turn1 = json!({
+        "systemInstruction": {"parts": [{"text": "你是严谨的架构师"}, {"text": "只输出中文"}]},
+        "contents": [{"parts": [{"text": "帮我分析架构"}]}]
+    });
+    let turn2 = json!({
+        "systemInstruction": {"parts": [{"text": "你是严谨的架构师"}, {"text": "只输出中文"}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": "帮我分析架构"}]},
+            {"role": "model", "parts": [{"text": "首轮答复"}]},
+            {"role": "user", "parts": [{"text": "继续第二轮"}]}
+        ]
+    });
+
+    // 第四档：移除顶层 systemInstruction，注入到首条普通用户消息末尾并补齐 role="user"，多轮 contents[0] 字节一致。
+    let mut policy1 = AgySystemPromptPolicy::default();
+    policy1.use_native_defaults = true;
+    policy1.client_extensions = Some(AgyClientExtensions::default());
+    let wire1 = agy_model_body(turn1.clone(), &mut policy1, &[], false).unwrap();
+    assert!(wire1.get("systemInstruction").is_none());
+    assert!(policy1.client_extensions_present);
+    assert_eq!(policy1.client_extension_offset, None);
+    assert_eq!(wire1["contents"][0]["role"], "user");
+    assert_eq!(
+        wire1["contents"][0]["parts"][1]["text"],
+        "\n\n<system-reminder>\n你是严谨的架构师\n只输出中文\n</system-reminder>"
+    );
+
+    let mut policy2 = AgySystemPromptPolicy::default();
+    policy2.use_native_defaults = true;
+    policy2.client_extensions = Some(AgyClientExtensions::default());
+    let wire2 = agy_model_body(turn2.clone(), &mut policy2, &[], false).unwrap();
+    assert!(wire2.get("systemInstruction").is_none());
+    assert!(policy2.client_extensions_present);
+    assert_eq!(policy2.client_extension_offset, None);
+    assert_eq!(wire1["contents"][0], wire2["contents"][0]);
+
+    // ignore 档位继续省略顶层 systemInstruction 且不注入提醒。
+    let mut ignore_policy = AgySystemPromptPolicy::default();
+    ignore_policy.use_native_defaults = true;
+    let wire_ignore = agy_model_body(turn1.clone(), &mut ignore_policy, &[], false).unwrap();
+    assert!(wire_ignore.get("systemInstruction").is_none());
+    assert_eq!(wire_ignore["contents"][0]["parts"].as_array().unwrap().len(), 1);
+
+    // independent 与 user_reminder 档位保持顶层 systemInstruction 供下游按各自策略处理。
+    let mut indep_policy = AgySystemPromptPolicy::default();
+    let wire_indep = agy_model_body(turn1.clone(), &mut indep_policy, &[], false).unwrap();
+    assert_eq!(wire_indep["systemInstruction"], turn1["systemInstruction"]);
+    let mut reminder_policy = AgySystemPromptPolicy::default();
+    reminder_policy.user_reminder_index = system_reminder_target(&turn1);
+    let wire_reminder = agy_model_body(turn1.clone(), &mut reminder_policy, &[], false).unwrap();
+    assert_eq!(wire_reminder["systemInstruction"], turn1["systemInstruction"]);
+    assert_eq!(wire_reminder["contents"][0]["role"], "user");
+
+    // P1-6：Gemini 入口修改 systemInstruction 时，完整 body_key 必须变化，绝不误命中旧回执。
+    let tool_body_a = json!({
+        "systemInstruction": {"parts": [{"text": "系统词 A"}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": "hi"}]},
+            {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "Read", "args": {}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "Read", "response": {"ok": true}}}]}
+        ]
+    });
+    let mut tool_body_b = tool_body_a.clone();
+    tool_body_b["systemInstruction"]["parts"][0]["text"] = json!("系统词 B");
+    let key_a = ToolBatch::read(&tool_body_a)
+        .unwrap()
+        .unwrap()
+        .body_key(1, "gemini-4-neon", &tool_body_a)
+        .unwrap();
+    let key_b = ToolBatch::read(&tool_body_b)
+        .unwrap()
+        .unwrap()
+        .body_key(1, "gemini-4-neon", &tool_body_b)
+        .unwrap();
+    assert_ne!(key_a, key_b);
+}
+
+/// 核对 Gemini 入口 `role: "function"` 单一权威归一化：纯 `functionResponse` 转为 `"user"` 并可正常配对，
+/// 混合文本/空分片或 `role: "model"` 放 `functionResponse` 继续 400 拒绝（P1-5）。
+/// @return 无。
+#[cfg(test)]
+#[test]
+fn gemini_role_function_ingress_normalization_and_invalid_rejection() {
+    let mut valid = json!({
+        "contents": [
+            {"parts": [{"text": "请查询"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"k": "v"}}}]},
+            {"role": "function", "parts": [{"functionResponse": {"name": "lookup", "response": {"ok": true}}}]}
+        ]
+    });
+    normalize_gemini_function_roles(&mut valid);
+    // 省略 role 的条目保留原貌供升级前存量回执 legacy_prefix 查找；合法 role="function" 归一为 "user"。
+    assert!(valid["contents"][0].get("role").is_none());
+    assert_eq!(valid["contents"][2]["role"], "user");
+    let batch = ToolBatch::read(&valid).unwrap().unwrap();
+    assert_eq!(batch.responses.len(), 1);
+    assert!(batch.pair(&batch.calls).is_some());
+
+    // 混合文本与 functionResponse 的非法 role="function" 不应被归一化，ToolBatch::read 必须 400 拒绝。
+    let mut mixed = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "请查询"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {}}}]},
+            {"role": "function", "parts": [
+                {"functionResponse": {"name": "lookup", "response": {"ok": true}}},
+                {"text": "非法混合文本"}
+            ]}
+        ]
+    });
+    normalize_gemini_function_roles(&mut mixed);
+    assert_eq!(mixed["contents"][2]["role"], "function");
+    assert!(ToolBatch::read(&mixed).is_err());
+
+    // 空 parts 的 role="function" 与错位的 role="model" 放 functionResponse 均保持拒绝。
+    let mut empty = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "请查询"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {}}}]},
+            {"role": "function", "parts": []}
+        ]
+    });
+    normalize_gemini_function_roles(&mut empty);
+    assert_eq!(empty["contents"][2]["role"], "function");
+    assert!(ToolBatch::read(&empty).is_err());
+
+    let mut wrong_model = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "请查询"}]},
+            {"role": "model", "parts": [{"functionResponse": {"name": "lookup", "response": {"ok": true}}}]}
+        ]
+    });
+    normalize_gemini_function_roles(&mut wrong_model);
+    assert_eq!(wrong_model["contents"][1]["role"], "model");
+    // 错位在 model 行上的 functionResponse 不会被误归一化为 user，也不得被识别为合法工具批次（后续由 V2 运行时 400 拒绝）。
+    assert!(ToolBatch::read(&wrong_model).unwrap().is_none());
+}
+
+/// 核对 Gemini 工具续轮在无 ID 中转 + 占位绕过签名下直接走原批次热认领（非冷分叉，P1-1）、
+/// 补齐双侧原生 ID 并剥离占位签名、原真签名不放宽（P2-1）、停放后无 ID 恢复走原停放回执、
+/// 以及无显式头首轮匿名工具链在多轮派生作用域下正确收口且不被显式会话跨界认领（P1-2）。
+/// @return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn gemini_continuation_idless_bypass_signature_hot_claim_parked_resume_and_unbound_origin() {
+    let session = "c1d2e3f4a5b6c1d2e3f4a5b6c1d2e3f4a5b6c1d2e3f4a5b6c1d2e3f4a5b6c1d2";
+    let model = "gemini-synthetic";
+    let deadline = Instant::now() + Duration::from_secs(120);
+
+    // 1. 显式会话热续轮：带原生 ID 登记的 V2 工具轮，客户端剥离双侧 ID + 注入两种占位签名 + 补齐缺省 role="user"。
+    for bypass_sig in [
+        "context_engineering_is_the_way_to_go",
+        "skip_thought_signature_validator",
+    ] {
+        let (service, token, mut turn, _) = side_query_tool_turn_fixture().await;
+        turn.contents = json!([{"parts": [{"text": "请读取资料"}]}]);
+        turn.calls = vec![json!({"id": "call_native_1", "name": "WebFetch", "args": {"url": "https://example.test"}})];
+        turn.call_signatures = vec![None];
+        turn.strict_signatures = true;
+        turn.tui_revision = Some("r".repeat(64));
+        turn.session_scope = Some(session.into());
+        let source_id = format!("src-hot-{bypass_sig}");
+        let orig_key = BatchKey::new(
+            token.id,
+            model,
+            turn.contents.as_array().unwrap(),
+            &turn.calls,
+        );
+        let orig_receipt = Receipt::new(
+            &orig_key,
+            turn.account.id,
+            tool_scope(true, Some(session)),
+            Some(&source_id),
+            vec![None],
+        );
+        assert!(service.receipts.insert(&orig_key, &orig_receipt).await.unwrap());
+        service.registry().turns.insert(source_id.clone(), turn);
+
+        let proxied_backfill = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "请读取资料"}]},
+                {"role": "model", "parts": [{
+                    "functionCall": {"name": "WebFetch", "args": {"url": "https://example.test"}},
+                    "thoughtSignature": bypass_sig
+                }]},
+                {"role": "user", "parts": [{
+                    "functionResponse": {"name": "WebFetch", "response": {"result": "ok"}}
+                }]}
+            ]
+        });
+        let Some(Continuation::Generate(_, _, claim)) = service
+            .continuation(
+                &token,
+                model,
+                &proxied_backfill,
+                &[],
+                Some(session),
+                ResponseProtocol::Gemini,
+                false,
+                "req-proxied-hot",
+                deadline,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("无 ID + 占位签名 ({bypass_sig}) 应直接走原批次热认领 Continuation::Generate，不得退化为冷分叉");
+        };
+        assert_eq!(claim.receipt.key, orig_key.exact);
+        assert!(!claim.history_only);
+        assert!(!claim.independent_history);
+        let runtime = claim
+            .runtime_contents
+            .as_deref()
+            .expect("无 ID 与占位签名必须构造 runtime_contents");
+        assert_eq!(runtime[0], json!({"parts": [{"text": "请读取资料"}]}));
+        assert_eq!(runtime[1]["parts"][0]["functionCall"]["id"], "call_native_1");
+        assert!(runtime[1]["parts"][0].get("thoughtSignature").is_none());
+        assert_eq!(runtime[2]["parts"][0]["functionResponse"]["id"], "call_native_1");
+        // 客户端原始正文保持原貌供后续前缀匹配。
+        assert!(proxied_backfill["contents"][1]["parts"][0]["functionCall"].get("id").is_none());
+        assert_eq!(
+            proxied_backfill["contents"][1]["parts"][0]["thoughtSignature"],
+            bypass_sig
+        );
+    }
+
+    // 2. P2-1：原调用存在真实签名时，占位签名不得放行（保留 strict_signatures 语义）。
+    {
+        let (service, token, mut turn, _) = side_query_tool_turn_fixture().await;
+        turn.calls = vec![json!({"id": "call_signed", "name": "WebFetch", "args": {}})];
+        turn.call_signatures = vec![Some("cmVhbC1zaWc=".into())];
+        turn.strict_signatures = true;
+        turn.tui_revision = Some("r".repeat(64));
+        turn.session_scope = Some(session.into());
+        let orig_key = BatchKey::new(
+            token.id,
+            model,
+            turn.contents.as_array().unwrap(),
+            &turn.calls,
+        );
+        let sig_digest = Some(receipts::digest(&json!("cmVhbC1zaWc=")));
+        let orig_receipt = Receipt::new(
+            &orig_key,
+            turn.account.id,
+            tool_scope(true, Some(session)),
+            Some("src-signed"),
+            vec![sig_digest],
+        );
+        assert!(service.receipts.insert(&orig_key, &orig_receipt).await.unwrap());
+        service.registry().turns.insert("src-signed".into(), turn);
+
+        let fake_bypass = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "请读取资料"}]},
+                {"role": "model", "parts": [{
+                    "functionCall": {"name": "WebFetch", "args": {}},
+                    "thoughtSignature": "context_engineering_is_the_way_to_go"
+                }]},
+                {"role": "user", "parts": [{
+                    "functionResponse": {"name": "WebFetch", "response": {"result": "ok"}}
+                }]}
+            ]
+        });
+        let outcome = service
+            .continuation(
+                &token,
+                model,
+                &fake_bypass,
+                &[],
+                Some(session),
+                ResponseProtocol::Gemini,
+                false,
+                "req-signed-bypass",
+                deadline,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !matches!(outcome, Some(Continuation::Generate(..))),
+            "原调用带真实签名时绝不能被占位签名热认领"
+        );
+    }
+
+    // 3. 停放并释放内存热轮后，无 ID + 占位签名回来仍归并原主键走停放检查点恢复（非冷分叉）。
+    {
+        let (service, token, turn, _) = side_query_tool_turn_fixture().await;
+        let orig_key = BatchKey::new(
+            token.id,
+            model,
+            turn.contents.as_array().unwrap(),
+            &turn.calls,
+        );
+        let parked_scope = receipt_scope(TUI_PARKED_SCOPE, Some(session));
+        let mut parked_receipt = Receipt::new(
+            &orig_key,
+            turn.account.id,
+            tool_scope(true, Some(session)),
+            Some("src-parked-gone"),
+            vec![None],
+        );
+        parked_receipt.scope = parked_scope.clone();
+        parked_receipt.phase = "ready".into();
+        parked_receipt.source_closed = true;
+        assert!(service.receipts.insert(&orig_key, &parked_receipt).await.unwrap());
+        assert!(
+            service
+                .receipts
+                .source_parked(
+                    &orig_key.exact,
+                    "src-parked-gone",
+                    &parked_scope,
+                    &parked_scope
+                )
+                .await
+                .unwrap()
+        );
+
+        let idless_resume = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "请读取资料"}]},
+                {"role": "model", "parts": [{
+                    "functionCall": {"name": "WebFetch", "args": {}},
+                    "thoughtSignature": "context_engineering_is_the_way_to_go"
+                }]},
+                {"role": "user", "parts": [{
+                    "functionResponse": {"name": "WebFetch", "response": {"result": "parked-ok"}}
+                }]}
+            ]
+        });
+        let Some(Continuation::History(resumed_key, _, Some(resumed_receipt))) = service
+            .continuation(
+                &token,
+                model,
+                &idless_resume,
+                &[],
+                Some(session),
+                ResponseProtocol::Gemini,
+                false,
+                "req-idless-parked",
+                deadline,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("停放且内存已释放时，无 ID + 占位签名应归并到原停放回执走 Continuation::History");
+        };
+        assert_eq!(resumed_key.exact, orig_key.exact);
+        assert!(resumed_key.history_fork.is_none());
+        assert_eq!(resumed_receipt.scope, parked_scope);
+    }
+
+    // 4. P1-2：匿名首轮工具链（scope="tui:"）允许无显式头多轮派生作用域（allow_unbound_origin=true）接回，
+    //    但显式会话头（allow_unbound_origin=false）绝不跨界认领匿名回执。
+    {
+        let (service, token, mut turn, _) = side_query_tool_turn_fixture().await;
+        turn.tui_revision = Some("r".repeat(64));
+        turn.session_scope = None;
+        let orig_key = BatchKey::new(
+            token.id,
+            model,
+            turn.contents.as_array().unwrap(),
+            &turn.calls,
+        );
+        let orig_receipt = Receipt::new(
+            &orig_key,
+            turn.account.id,
+            tool_scope(true, None),
+            Some("src-anon"),
+            vec![None],
+        );
+        assert!(service.receipts.insert(&orig_key, &orig_receipt).await.unwrap());
+        service.registry().turns.insert("src-anon".into(), turn);
+
+        let idless_backfill = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "请读取资料"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "WebFetch", "args": {}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "WebFetch", "response": {"result": "ok"}}}]}
+            ]
+        });
+        // 显式会话头（allow_unbound_origin=false）不得跨界认领匿名首轮回执。
+        assert!(
+            service
+                .continuation_with_scope(
+                    &token,
+                    model,
+                    &idless_backfill,
+                    &[],
+                    Some(session),
+                    ResponseProtocol::Gemini,
+                    false,
+                    "req-explicit-cross",
+                    deadline,
+                    None,
+                    false,
+                )
+                .await
+                .is_err()
+        );
+        // 无显式头派生会话（allow_unbound_origin=true）沿匿名首轮热链正常认领并保持无会话 scope。
+        let Some(Continuation::Generate(_, _, claim)) = service
+            .continuation_with_scope(
+                &token,
+                model,
+                &idless_backfill,
+                &[],
+                Some(session),
+                ResponseProtocol::Gemini,
+                false,
+                "req-derived-unbound",
+                deadline,
+                None,
+                true,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("无显式头第 2 轮应沿匿名首轮热链完成 Continuation::Generate");
+        };
+        assert_eq!(claim.receipt.key, orig_key.exact);
+        assert!(is_unbound_receipt_scope(&claim.receipt.scope));
+    }
+
+    // 5. P0-1：跨网关并发收到相同无 ID 回填（DB 仍为 waiting），持有热轮的网关 A 与无热轮的网关 B
+    //    必须全部归并到原主键 orig_key.exact 并走原批次 DB CAS 互斥，绝不允许网关 B 另开 history_fork 双发。
+    {
+        use sqlx::any::{AnyPoolOptions, install_default_drivers};
+        use crate::store::{account_store::AccountStore, db};
+
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::migrate(&pool, "sqlite").await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts(id,name,email,platform,status,token,device_id)
+             VALUES(18,'fixture','fixture@example.test','antigravity','active','','')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let account = AccountStore::new(pool.clone(), "sqlite".into())
+            .get_by_id(18)
+            .await
+            .unwrap();
+        let gateway_a = Arc::new(GeminiService::new(pool.clone()));
+        let gateway_b = Arc::new(GeminiService::new(pool.clone()));
+        let token = ApiToken {
+            id: 10,
+            name: "fixture".into(),
+            token: "fixture".into(),
+            allowed_accounts: String::new(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        // P0-1 扩展：前序模型轮原含占位签名，下一批回传时中转移除上一批占位签名，
+        // 持有热轮的网关 A 与无热轮的网关 B 仍须双向等价归并至同一原主键并受 DB CAS 互斥。
+        let prefix = json!([
+            {"role": "user", "parts": [{"text": "请读取资料"}]},
+            {"role": "model", "parts": [{
+                "functionCall": {"id": "call_prev_0", "name": "WebFetch", "args": {"u": "https://prev.test"}},
+                "thoughtSignature": "context_engineering_is_the_way_to_go"
+            }]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "call_prev_0", "name": "WebFetch", "response": {"ok": true}}}]}
+        ]);
+        let calls = vec![json!({"id": "call_gw_1", "name": "WebFetch", "args": {"u": "https://a.test"}})];
+        let orig_key = BatchKey::new(token.id, model, prefix.as_array().unwrap(), &calls);
+        let orig_receipt = Receipt::new(
+            &orig_key,
+            account.id,
+            tool_scope(true, Some(session)),
+            Some("src-gw-a"),
+            vec![None],
+        );
+        assert!(gateway_a.receipts.insert(&orig_key, &orig_receipt).await.unwrap());
+        let (_, _, mut turn, _) = side_query_tool_turn_fixture().await;
+        turn.account = account.clone();
+        turn.contents = prefix;
+        turn.calls = calls;
+        turn.call_signatures = vec![None];
+        turn.tui_revision = Some("r".repeat(64));
+        turn.session_scope = Some(session.into());
+        gateway_a.registry().turns.insert("src-gw-a".into(), turn);
+
+        let idless_backfill = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "请读取资料"}]},
+                {"role": "model", "parts": [{
+                    "functionCall": {"name": "WebFetch", "args": {"u": "https://prev.test"}}
+                }]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "WebFetch", "response": {"ok": true}}}]},
+                {"role": "model", "parts": [{
+                    "functionCall": {"name": "WebFetch", "args": {"u": "https://a.test"}},
+                    "thoughtSignature": "context_engineering_is_the_way_to_go"
+                }]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "WebFetch", "response": {"ok": true}}}]}
+            ]
+        });
+        let Some(Continuation::Generate(_, _, mut claim_a)) = gateway_a
+            .continuation(
+                &token,
+                model,
+                &idless_backfill,
+                &[],
+                Some(session),
+                ResponseProtocol::Gemini,
+                false,
+                "req-gw-a",
+                deadline,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("持有热轮的网关 A 应命中 Continuation::Generate");
+        };
+        let Some(Continuation::History(key_b, body_key_b, Some(receipt_b))) = gateway_b
+            .continuation(
+                &token,
+                model,
+                &idless_backfill,
+                &[],
+                Some(session),
+                ResponseProtocol::Gemini,
+                false,
+                "req-gw-b",
+                deadline,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("缺少本地热轮的网关 B 应归并至原主键进入 Continuation::History，而非另起分支");
+        };
+        assert_eq!(key_b.exact, orig_key.exact);
+        assert!(key_b.history_fork.is_none());
+        assert_eq!(receipt_b.key, orig_key.exact);
+        let Continuation::Generate(_, _, mut claim_b) = gateway_b
+            .begin_history(
+                &key_b,
+                body_key_b,
+                Some(receipt_b),
+                &token,
+                &account,
+                model,
+                &AgyModelId::Number(36),
+                ResponseProtocol::Gemini,
+                Some(session),
+                "req-gw-b",
+                deadline,
+                None,
+                &idless_backfill,
+                &[],
+            )
+            .unwrap()
+        else {
+            panic!("网关 B 准备竞争原回执 CAS");
+        };
+        // 模拟两台网关同时竞争原批次主键的发送权，仅允许唯一赢家提交成功。
+        claim_a.begin_submission("attempt-a", deadline).await.unwrap();
+        assert!(
+            claim_b.begin_submission("attempt-b", deadline).await.is_err(),
+            "跨网关竞争同一无 ID 批次时，第二台网关不得取得第二份发送权"
+        );
+    }
+
+    // 6. P0-2：首轮省略 role，热轮完成并释放后，客户端补齐 role="user" 且剥离 ID 重发，
+    //    必须经规范化 prefix_key 命中原 success 回执并返回过期/冲突，绝不绕过原回执二次生成。
+    {
+        let (service, token, turn, _) = side_query_tool_turn_fixture().await;
+        let omitted_role_prefix = json!([{"parts": [{"text": "请读取资料"}]}]);
+        let calls = vec![json!({"id": "call_released_1", "name": "WebFetch", "args": {"p": 1}}) ];
+        let orig_key = BatchKey::new(
+            token.id,
+            model,
+            omitted_role_prefix.as_array().unwrap(),
+            &calls,
+        );
+        let orig_receipt = Receipt::new(
+            &orig_key,
+            turn.account.id,
+            tool_scope(true, Some(session)),
+            Some("src-released"),
+            vec![None],
+        );
+        assert!(service.receipts.insert(&orig_key, &orig_receipt).await.unwrap());
+        let replay_backfill = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "请读取资料"}]},
+                {"role": "model", "parts": [{
+                    "functionCall": {"name": "WebFetch", "args": {"p": 1}},
+                    "thoughtSignature": "context_engineering_is_the_way_to_go"
+                }]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "WebFetch", "response": {"ok": true}}}]}
+            ]
+        });
+        let replay_body_key = ToolBatch::read(&replay_backfill)
+            .unwrap()
+            .unwrap()
+            .body_key(token.id, model, &replay_backfill)
+            .unwrap();
+        assert!(
+            service
+                .receipts
+                .start_sending(
+                    &orig_receipt,
+                    None,
+                    "attempt-done",
+                    &replay_body_key,
+                    &tool_scope(true, Some(session)),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            service
+                .receipts
+                .transition(&orig_key.exact, "attempt-done", "sending", "success")
+                .await
+                .unwrap()
+        );
+        // 内存热轮与重放缓存均已清空，客户端重发带显式 role="user" 且无 ID 的相同正文。
+        let retry_outcome = service
+            .continuation(
+                &token,
+                model,
+                &replay_backfill,
+                &[],
+                Some(session),
+                ResponseProtocol::Gemini,
+                false,
+                "req-released-retry",
+                deadline,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(retry_outcome, Err(AppError::AgyToolResponseExpired)),
+            "热轮释放后重发同文无 ID 回填必须命中原 success 回执返回 AgyToolResponseExpired"
+        );
+    }
+
+    // 7. P0-2 升级兼容：使用升级前未规范化（省略 role）的原始 prefix_key 手工写入存量 sending 回执，
+    //    验证升级后客户端原样省略 role 且无 ID 重试时，经 legacy_prefix 精准命中存量 sending 回执，不另开新分支。
+    {
+        use sqlx::any::{AnyPoolOptions, install_default_drivers};
+        use crate::store::db;
+
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::migrate(&pool, "sqlite").await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts(id,name,email,platform,status,token,device_id)
+             VALUES(18,'fixture','fixture@example.test','antigravity','active','','')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = Arc::new(GeminiService::new(pool.clone()));
+        let token = ApiToken {
+            id: 10,
+            name: "fixture".into(),
+            token: "fixture".into(),
+            allowed_accounts: String::new(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let raw_omitted = json!([{"parts": [{"text": "升级前省略角色"}]}]);
+        let calls = vec![json!({"id": "call_pre_upgrade", "name": "WebFetch", "args": {"k": 1}}) ];
+        let raw_prefix_vec: Vec<_> = raw_omitted
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(replay::SortedJson)
+            .collect();
+        let raw_args = vec![(&calls[0]["name"], replay::SortedJson(&calls[0]["args"]))];
+        let old_raw_prefix_key = receipts::digest((model, &raw_prefix_vec, &raw_args));
+        let old_shape = receipts::digest(&vec![&calls[0]["name"]]);
+        let old_batch_key = "pre-upgrade-batch-key";
+        let mut retry_body = json!({
+            "contents": [
+                {"parts": [{"text": "升级前省略角色"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "WebFetch", "args": {"k": 1}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "WebFetch", "response": {"ok": true}}}]}
+            ]
+        });
+        normalize_gemini_function_roles(&mut retry_body);
+        let retry_body_key = ToolBatch::read(&retry_body)
+            .unwrap()
+            .unwrap()
+            .body_key(token.id, model, &retry_body)
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO agy_tool_receipts
+             (batch_key, token_id, call_key, prefix_key, call_shape, account_id, session_scope,
+              source_id, source_closed, attempt_id, body_key, phase, recovered, signature_keys, expires_ms)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
+        )
+        .bind(old_batch_key)
+        .bind(token.id)
+        .bind("old-call-key")
+        .bind(&old_raw_prefix_key)
+        .bind(&old_shape)
+        .bind(18_i64)
+        .bind(tool_scope(true, Some(session)))
+        .bind("src-pre-upgrade")
+        .bind(0_i32)
+        .bind("attempt-pre-upgrade")
+        .bind(&retry_body_key)
+        .bind("sending")
+        .bind(0_i32)
+        .bind("[null]")
+        .bind(runtime_transport::now_ms() as i64 + 600_000)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let outcome = service
+            .continuation(
+                &token,
+                model,
+                &retry_body,
+                &[],
+                Some(session),
+                ResponseProtocol::Gemini,
+                false,
+                "req-post-upgrade-retry",
+                deadline,
+                None,
+            )
+            .await;
+        // 必须命中存量 sending 回执并按终端冲突拒绝，绝不能漏查并另起独立历史发送权。
+        assert!(
+            matches!(
+                outcome,
+                Err(AppError::AgyToolContinuationTerminal { ref request_id, .. })
+                    if request_id == "attempt-pre-upgrade"
+            ),
+            "升级后省略 role 的无 ID 重试必须通过 legacy_prefix 命中存量 sending 回执并互斥拦截"
+        );
+    }
+}
+
+/// 核对 Gemini 协议完整停放竞态派发闭环（带真实 `claim` 的 `drive()` 消费 `agy_tui_tool_parking` 并通过
+/// `adopt_parked_source()` 接管后仅单次恢复派发，P2-1）与 `text_history` 单飞互斥分叉（A 在途时 B 与 B 重试
+/// 仅触发一次分叉上游生成、第二次直接重读，P0-3）。
+/// @return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn gemini_adopt_parked_source_and_text_fork_allowed_on_occupied() {
+    use axum::{Router, extract::Json, routing::post};
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use tokio::net::TcpListener;
+
+    use crate::store::{
+        account_store::AccountStore, db, memory::MemoryStore, settings_store::SettingsStore,
+    };
+
+    let session = "e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6";
+    let model = "gemini-synthetic";
+    let deadline = Instant::now() + Duration::from_secs(120);
+
+    // 1. P2-1：带真实 claim 的 Gemini drive() 消费 agy_tui_tool_parking 发送前拒绝，
+    //    经 adopt_parked_source() 接管停放证明并自动重发 1 次恢复请求成功交付。
+    {
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::migrate(&pool, "sqlite").await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts(id,name,email,platform,status,token,device_id,concurrency)
+             VALUES(18,'fixture','fixture@example.test','antigravity','active','','',4)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let accounts = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+        let account = accounts.get_by_id(18).await.unwrap();
+        let account_svc = Arc::new(AccountService::new(
+            accounts,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SettingsStore::new(pool.clone())),
+        ));
+        let service = Arc::new(GeminiService::new(pool.clone()));
+        let token = ApiToken {
+            id: 10,
+            name: "fixture".into(),
+            token: "fixture".into(),
+            allowed_accounts: String::new(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let revision = "c".repeat(64);
+        let calls_count = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls_count.clone();
+        let revision_srv = revision.clone();
+        let app = Router::new().route(
+            "/internal/agy/generate",
+            post(move |Json(req): Json<Value>| {
+                let calls = calls_srv.clone();
+                let revision = revision_srv.clone();
+                async move {
+                    let n = calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    let req_id = req["request"]["request_id"]
+                        .as_str()
+                        .unwrap_or("req")
+                        .to_owned();
+                    let env_base = |kind: &str| {
+                        json!({
+                            "protocol": "agy-account-supervisor",
+                            "schema_version": 1,
+                            "type": kind,
+                            "request_id": req_id,
+                            "account_id": 18,
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "source_sha256": AGY_CANDIDATE_SHA256,
+                            "adapter_revision": revision,
+                            "credential_generation": 3,
+                            "environment_id": "fixture-env",
+                            "environment_generation": 6,
+                        })
+                    };
+                    if n == 0 {
+                        let mut rej = env_base("rejected");
+                        rej["code"] = json!("agy_tui_tool_parking");
+                        rej["before_send"] = json!(true);
+                        return axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .body(axum::body::Body::from(format!(
+                                "{}\n",
+                                serde_json::to_string(&rej).unwrap()
+                            )))
+                            .unwrap();
+                    }
+                    // 接管停放后的恢复派发不得再携 previous_tool_attempt，且保持原停放会话恢复。
+                    assert!(req.get("previous_tool_attempt").is_none());
+                    let frame = json!({
+                        "candidates": [{
+                            "content": {"role": "model", "parts": [{"text": "停放竞态接管恢复成功"}]},
+                            "finishReason": "STOP"
+                        }]
+                    });
+                    let encoded = STANDARD.encode(serde_json::to_vec(&frame).unwrap());
+                    let mut resp = env_base("native_event");
+                    resp["event"] = json!({
+                        "type": "gemini_response",
+                        "data": {"data_base64": encoded},
+                    });
+                    let mut completed = env_base("native_event");
+                    completed["event"] = json!({"type": "completed"});
+                    let mut done = env_base("job_finalized");
+                    done["status"] = json!("completed");
+                    let payload = format!(
+                        "{}\n{}\n{}\n",
+                        serde_json::to_string(&resp).unwrap(),
+                        serde_json::to_string(&completed).unwrap(),
+                        serde_json::to_string(&done).unwrap()
+                    );
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .body(axum::body::Body::from(payload))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+            18,
+            format!("http://{addr}"),
+            "fixture-env".into(),
+            6,
+            false,
+        ));
+        let prefix = json!([{"role": "user", "parts": [{"text": "请读取资料"}]}]);
+        let call = json!({"id": "fetch", "name": "WebFetch", "args": {}});
+        let backfill = json!({
+            "contents": [
+                prefix[0],
+                {"role": "model", "parts": [{"functionCall": call}]},
+                {"role": "user", "parts": [{"functionResponse": {
+                    "id": "fetch", "name": "WebFetch", "response": {"result": "合成资料"}
+                }}]}
+            ]
+        });
+        let batch = ToolBatch::read(&backfill).unwrap().unwrap();
+        let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+        let active_scope = tool_scope(true, Some(session));
+        let parked_scope = receipt_scope(TUI_PARKED_SCOPE, Some(session));
+        let pending = Receipt::new(
+            &key,
+            account.id,
+            active_scope.clone(),
+            Some("src-gemini-adopt"),
+            vec![None],
+        );
+        assert!(service.receipts.insert(&key, &pending).await.unwrap());
+        let snapshot = AgyAccessSnapshot {
+            account_id: 18,
+            credential_generation: 3,
+            access_token: "token".into(),
+            expires_at: runtime_transport::now_ms() as i64 + 300_000,
+            email: account.email.clone(),
+        };
+        let (tx_closed, rx_closed) = watch::channel(false);
+        let (_, _, mut turn, _) = side_query_tool_turn_fixture().await;
+        turn.account = account.clone();
+        turn.transport = transport.clone();
+        turn.tui_revision = Some(revision.clone());
+        turn.tui_snapshot = Some(snapshot.clone());
+        turn.session_scope = Some(session.into());
+        turn.history_closed = Some(rx_closed);
+        service.registry().turns.insert("src-gemini-adopt".into(), turn);
+
+        let Some(Continuation::Generate(_, _, mut claim)) = service
+            .continuation(
+                &token,
+                model,
+                &backfill,
+                &[],
+                Some(session),
+                ResponseProtocol::Gemini,
+                false,
+                "req-gemini-adopt-drive",
+                deadline,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("Gemini 工具轮应命中 Continuation::Generate");
+        };
+        let first_attempt = "attempt-gemini-adopt-1".to_owned();
+        claim.begin_submission(&first_attempt, deadline).await.unwrap();
+        let receipts_bg = service.receipts.clone();
+        let service_bg = service.clone();
+        let exact_bg = key.exact.clone();
+        let parked_scope_bg = parked_scope.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = receipts_bg
+                .source_parked(&exact_bg, "src-gemini-adopt", &active_scope, &parked_scope_bg)
+                .await;
+            if let Some(turn) = service_bg.registry().turns.get_mut("src-gemini-adopt") {
+                turn.mode = AgyToolContinuationMode::History;
+                turn.parked_batch = Some(exact_bg);
+                turn.physical_closed = true;
+            }
+            tx_closed.send_replace(true);
+        });
+        let admission = acquire_admission(&account_svc, &account, deadline)
+            .await
+            .unwrap();
+        let scheduling = account_svc.begin_agy_scheduling(None, model, false);
+        scheduling.selected(&account, None);
+        let upstream = transport
+            .send_agy(
+                &first_attempt,
+                token.id,
+                snapshot.clone(),
+                model,
+                AgyModelId::Number(36),
+                backfill.clone(),
+                AgySystemPromptPolicy::default(),
+                deadline,
+                false,
+                false,
+                false,
+                false,
+                AgyOperation::Generate,
+                Some(AgySession::Main(session)),
+                Some(("prev-attempt", Some(revision.as_str()))),
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let (tx_out, mut rx_out) = mpsc::channel(4);
+        let mut output = GeminiOutput {
+            primary: Some(tx_out),
+            replay: Some(claim.replay.clone()),
+            protocol: ResponseProtocol::Gemini,
+            first_output_deadline: None,
+            delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+            first_output_ready: false,
+        };
+        drive(
+            upstream,
+            service.clone(),
+            "http-gemini-adopt-drive",
+            first_attempt,
+            Utc::now(),
+            None,
+            None,
+            false,
+            false,
+            false,
+            None,
+            token.id,
+            account,
+            RoutedModel {
+                requested: model.into(),
+                resolved: model.into(),
+            },
+            backfill.clone(),
+            Vec::new(),
+            None,
+            deadline,
+            admission,
+            transport,
+            account_svc,
+            snapshot,
+            None,
+            AgyModelId::Number(36),
+            AgySystemPromptPolicy::default(),
+            false,
+            false,
+            scheduling,
+            None,
+            ResponseProtocol::Gemini,
+            Some(session.into()),
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some(("prev-attempt", revision.as_str())),
+            None,
+            Some(&mut claim),
+            &mut output,
+            stops::VisibleStops::new(&backfill).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls_count.load(AtomicOrdering::SeqCst), 2);
+        assert!(claim.used_history);
+        assert_eq!(claim.receipt.scope, parked_scope);
+        let delivered = rx_out.recv().await.unwrap().unwrap();
+        assert_eq!(
+            delivered["candidates"][0]["content"]["parts"][0]["text"],
+            "停放竞态接管恢复成功"
+        );
+        server.abort();
+    }
+
+    // 2. P0-3 & P1-1：Gemini 多轮纯文本经 text_history 独占回执消费 agy_tui_session_busy + tui_history_fork_allowed=true，
+    //    并发同文重试 B2 直接命中 Continuation::Replay，上游严格只发生一次分叉成功生成。
+    {
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::migrate(&pool, "sqlite").await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts(id,name,email,platform,status,token,device_id,concurrency)
+             VALUES(18,'fixture','fixture@example.test','antigravity','active','','',4)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let accounts = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+        let account = accounts.get_by_id(18).await.unwrap();
+        let account_svc = Arc::new(AccountService::new(
+            accounts,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SettingsStore::new(pool.clone())),
+        ));
+        let service = Arc::new(GeminiService::new(pool.clone()));
+        let token = ApiToken {
+            id: 10,
+            name: "fixture".into(),
+            token: "fixture".into(),
+            allowed_accounts: String::new(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let revision = "b".repeat(64);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let revision_srv = revision.clone();
+        let app = Router::new().route(
+            "/internal/agy/generate",
+            post(move |Json(req): Json<Value>| {
+                let calls = calls_srv.clone();
+                let revision = revision_srv.clone();
+                async move {
+                    let n = calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    let req_id = req["request"]["request_id"]
+                        .as_str()
+                        .unwrap_or("req")
+                        .to_owned();
+                    let env_base = |kind: &str| {
+                        json!({
+                            "protocol": "agy-account-supervisor",
+                            "schema_version": 1,
+                            "type": kind,
+                            "request_id": req_id,
+                            "account_id": 18,
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "source_sha256": AGY_CANDIDATE_SHA256,
+                            "adapter_revision": revision,
+                            "credential_generation": 3,
+                            "environment_id": "fixture-env",
+                            "environment_generation": 6,
+                        })
+                    };
+                    if n == 0 {
+                        let mut rej = env_base("rejected");
+                        rej["code"] = json!("agy_tui_session_busy");
+                        rej["before_send"] = json!(true);
+                        rej["tui_history_fork_allowed"] = json!(true);
+                        return axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .body(axum::body::Body::from(format!(
+                                "{}\n",
+                                serde_json::to_string(&rej).unwrap()
+                            )))
+                            .unwrap();
+                    }
+                    assert_eq!(req["tui_history_fork"], json!(true));
+                    let frame = json!({
+                        "candidates": [{
+                            "content": {"role": "model", "parts": [{"text": "分叉续答成功"}]},
+                            "finishReason": "STOP"
+                        }]
+                    });
+                    let encoded = STANDARD.encode(serde_json::to_vec(&frame).unwrap());
+                    let mut resp = env_base("native_event");
+                    resp["event"] = json!({
+                        "type": "gemini_response",
+                        "data": {"data_base64": encoded},
+                    });
+                    let mut completed = env_base("native_event");
+                    completed["event"] = json!({"type": "completed"});
+                    let mut done = env_base("job_finalized");
+                    done["status"] = json!("completed");
+                    let payload = format!(
+                        "{}\n{}\n{}\n",
+                        serde_json::to_string(&resp).unwrap(),
+                        serde_json::to_string(&completed).unwrap(),
+                        serde_json::to_string(&done).unwrap()
+                    );
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .body(axum::body::Body::from(payload))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+            18,
+            format!("http://{addr}"),
+            "fixture-env".into(),
+            6,
+            false,
+        ));
+        let body = json!({
+            "systemInstruction": {"parts": [{"text": "系统词"}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "首轮问题"}]},
+                {"role": "model", "parts": [{"text": "首轮回答"}]},
+                {"role": "user", "parts": [{"text": "独立的新追问"}]}
+            ]
+        });
+        let identity = ReplayKey::new(token.id, model, &body).unwrap().digest();
+        let text_key = BatchKey::text_history(token.id, model, session, &identity);
+        let Continuation::History(text_key, _, text_receipt) = service
+            .text_history_replay(&text_key, &identity, &token, session, deadline)
+            .await
+            .unwrap()
+        else {
+            panic!("首次 B 应进入 text_history 认领");
+        };
+        let Continuation::Generate(_, _, mut claim) = service
+            .begin_history(
+                &text_key,
+                identity.clone(),
+                text_receipt,
+                &token,
+                &account,
+                model,
+                &AgyModelId::Number(36),
+                ResponseProtocol::Gemini,
+                Some(session),
+                "http-gemini-fork-b1",
+                deadline,
+                None,
+                &body,
+                &[],
+            )
+            .unwrap()
+        else {
+            panic!("首次 B 应取得 text_history 独占发送权");
+        };
+        let first_attempt = "attempt-gemini-fork-1".to_owned();
+        claim.begin_submission(&first_attempt, deadline).await.unwrap();
+
+        // 并发同文重试 B2 必须直接命中 Continuation::Replay，绝不再触发第二次上游分叉生成（P0-3）。
+        let duplicate = service
+            .text_history_replay(&text_key, &identity, &token, session, deadline)
+            .await
+            .unwrap();
+        let Continuation::Replay(shared_replay) = duplicate else {
+            panic!("同文 B 重试必须命中 Continuation::Replay 复用单飞结果");
+        };
+        assert!(Arc::ptr_eq(&shared_replay, &claim.replay));
+
+        let snapshot = AgyAccessSnapshot {
+            account_id: 18,
+            credential_generation: 3,
+            access_token: "token".into(),
+            expires_at: runtime_transport::now_ms() as i64 + 300_000,
+            email: account.email.clone(),
+        };
+        let admission = acquire_admission(&account_svc, &account, deadline)
+            .await
+            .unwrap();
+        let scheduling = account_svc.begin_agy_scheduling(None, model, false);
+        scheduling.selected(&account, None);
+        let upstream = transport
+            .send_agy(
+                &first_attempt,
+                token.id,
+                snapshot.clone(),
+                model,
+                AgyModelId::Number(36),
+                body.clone(),
+                AgySystemPromptPolicy::default(),
+                deadline,
+                false,
+                false,
+                false,
+                false,
+                AgyOperation::Generate,
+                Some(AgySession::Main(session)),
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut output = GeminiOutput {
+            primary: Some(tx),
+            replay: Some(claim.replay.clone()),
+            protocol: ResponseProtocol::Gemini,
+            first_output_deadline: None,
+            delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+            first_output_ready: false,
+        };
+        drive(
+            upstream,
+            service.clone(),
+            "http-gemini-fork-b1",
+            first_attempt,
+            Utc::now(),
+            None,
+            None,
+            false,
+            false,
+            false,
+            None,
+            token.id,
+            account,
+            RoutedModel {
+                requested: model.into(),
+                resolved: model.into(),
+            },
+            body.clone(),
+            Vec::new(),
+            None,
+            deadline,
+            admission,
+            transport,
+            account_svc,
+            snapshot,
+            None,
+            AgyModelId::Number(36),
+            AgySystemPromptPolicy::default(),
+            false,
+            false,
+            scheduling,
+            None,
+            ResponseProtocol::Gemini,
+            Some(session.into()),
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            Some(&mut claim),
+            &mut output,
+            stops::VisibleStops::new(&body).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+        let delivered = rx.recv().await.unwrap().unwrap();
+        assert_eq!(
+            delivered["candidates"][0]["content"]["parts"][0]["text"],
+            "分叉续答成功"
+        );
+        server.abort();
+    }
+}
+
+/// 核对 Gemini 原生入口通过真实 HTTP 流驱动 `drive()` 时支持 `can_park_tui` 自动停放、
+/// 持久化 `TUI_PARKED_SCOPE` 且不写入 `receipt.client_extensions`（P1-3 & P1-6），
+/// 且 `tools_finished` 暂存后遭遇停放竞态由 `adopt_parked_source()` 正常接管。
+/// @return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn gemini_drive_auto_park_sets_parked_scope_without_client_extensions() {
+    use axum::{Router, routing::get};
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use tokio::net::TcpListener;
+
+    use crate::store::{
+        account_store::AccountStore, db, memory::MemoryStore, settings_store::SettingsStore,
+    };
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    sqlx::query(
+        "INSERT INTO accounts(id,name,email,platform,status,token,device_id,concurrency,agy_v2_preserve_client_context)
+         VALUES(18,'fixture','fixture@example.test','antigravity','active','','',4,1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let accounts = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+    let account = accounts.get_by_id(18).await.unwrap();
+    let account_svc = Arc::new(AccountService::new(
+        accounts,
+        Arc::new(MemoryStore::new()),
+        Arc::new(SettingsStore::new(pool.clone())),
+    ));
+    let service = Arc::new(GeminiService::new(pool.clone()));
+
+    let revision = "a".repeat(64);
+    let session_uuid = Uuid::new_v4();
+    let worker_uuid = Uuid::new_v4();
+    let attempt = "attempt-gemini-park";
+    let call_id = "call-gemini-park-1";
+    let revision_srv = revision.clone();
+    let app = Router::new().route(
+        "/stream",
+        get(move || {
+            let revision = revision_srv.clone();
+            async move {
+                let envelope = |kind: &str| {
+                    json!({
+                        "type": kind,
+                        "request_id": attempt,
+                        "account_id": 18,
+                        "backend": "agy_tui",
+                        "protocol_version": 2,
+                        "source_sha256": AGY_CANDIDATE_SHA256,
+                        "adapter_revision": revision,
+                        "credential_generation": 3,
+                        "environment_id": "fixture-env",
+                        "environment_generation": 6,
+                    })
+                };
+                let frame = json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [{
+                                "functionCall": {
+                                    "id": call_id,
+                                    "name": "Read",
+                                    "args": {"path": "sample.txt"}
+                                }
+                            }]
+                        }
+                    }]
+                });
+                let encoded = STANDARD.encode(serde_json::to_vec(&frame).unwrap());
+                let mut accepted = envelope("native_event");
+                accepted["event"] = json!({
+                    "type": "request_accepted",
+                    "native_cascade_id": session_uuid.to_string(),
+                    "worker_id": worker_uuid.to_string(),
+                    "system_prompt_policy": {
+                        "schema_version": 1,
+                        "enabled": false,
+                        "rule_version": "new-api-homoglyph-v1",
+                        "rule_sha256": "0".repeat(64),
+                        "source": "cortex_native_default",
+                        "changed": false,
+                        "replaced_codepoints": 0,
+                        "system_codepoints": 0,
+                    },
+                });
+                let mut tool_frame = envelope("native_event");
+                tool_frame["event"] = json!({
+                    "type": "gemini_response",
+                    "native_cascade_id": session_uuid.to_string(),
+                    "worker_id": worker_uuid.to_string(),
+                    "data": {"data_base64": encoded},
+                });
+                let mut completed = envelope("native_event");
+                completed["event"] = json!({
+                    "type": "completed",
+                    "native_tool_pending": true,
+                    "native_tui_tool_wait": true,
+                    "native_tui_tool_can_park": true,
+                    "native_cascade_id": session_uuid.to_string(),
+                    "worker_id": worker_uuid.to_string(),
+                    "tool_wait_expires_at_ms": runtime_transport::now_ms() + 300_000,
+                });
+                let mut finalized = envelope("job_finalized");
+                finalized["status"] = json!("completed");
+                finalized["history_closed"] = json!({
+                    "request_id": attempt,
+                    "native_cascade_id": session_uuid.to_string(),
+                    "worker_id": worker_uuid.to_string(),
+                });
+                let payload = format!(
+                    "{}\n{}\n{}\n{}\n",
+                    serde_json::to_string(&accepted).unwrap(),
+                    serde_json::to_string(&tool_frame).unwrap(),
+                    serde_json::to_string(&completed).unwrap(),
+                    serde_json::to_string(&finalized).unwrap()
+                );
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .body(axum::body::Body::from(payload))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let token = ApiToken {
+        id: 10,
+        name: "fixture".into(),
+        token: "fixture".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-4-neon";
+    let session = "d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5";
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        18,
+        format!("http://{addr}"),
+        "fixture-env".into(),
+        6,
+        false,
+    ));
+    let upstream = reqwest::Client::new()
+        .get(format!("http://{addr}/stream"))
+        .send()
+        .await
+        .unwrap();
+    let body = json!({
+        "systemInstruction": {"parts": [{"text": "保留的系统指令"}]},
+        "contents": [{"role": "user", "parts": [{"text": "请读取"}]}]
+    });
+    let mut policy = AgySystemPromptPolicy::default();
+    policy.use_native_defaults = true;
+    policy.client_extensions = Some(AgyClientExtensions::default());
+    let admission = acquire_admission(&account_svc, &account, deadline)
+        .await
+        .unwrap();
+    let snapshot = AgyAccessSnapshot {
+        account_id: 18,
+        credential_generation: 3,
+        access_token: "token".into(),
+        expires_at: runtime_transport::now_ms() as i64 + 300_000,
+        email: account.email.clone(),
+    };
+    let mut output = GeminiOutput {
+        primary: None,
+        replay: None,
+        protocol: ResponseProtocol::Gemini,
+        first_output_deadline: None,
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+        first_output_ready: false,
+    };
+    drive(
+        upstream,
+        service.clone(),
+        "http-gemini-park",
+        attempt.into(),
+        Utc::now(),
+        None,
+        None,
+        false,
+        false,
+        false,
+        None,
+        token.id,
+        account.clone(),
+        RoutedModel {
+            requested: model.into(),
+            resolved: model.into(),
+        },
+        body.clone(),
+        Vec::new(),
+        None,
+        deadline,
+        admission,
+        transport,
+        account_svc.clone(),
+        snapshot,
+        None,
+        AgyModelId::Number(36),
+        policy,
+        false,
+        false,
+        account_svc.begin_agy_scheduling(None, model, false),
+        None,
+        ResponseProtocol::Gemini,
+        Some(session.into()),
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+        None,
+        None,
+        &mut output,
+        stops::VisibleStops::new(&body).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let call = json!({"id": call_id, "name": "Read", "args": {"path": "sample.txt"}});
+    let key = BatchKey::new(token.id, model, body["contents"].as_array().unwrap(), &[call]);
+    let saved = service.receipts.find(&key).await.unwrap().unwrap();
+    // P1-3：Gemini 工具轮应具备 can_park_tui 能力并落盘为 TUI_PARKED_SCOPE。
+    assert_eq!(saved.scope, receipt_scope(TUI_PARKED_SCOPE, Some(session)));
+    assert_eq!(saved.phase, "ready");
+    assert!(saved.source_closed);
+    // P1-6：Gemini 新回执不得写入 client_extensions，确保后续校验沿用含 systemInstruction 的完整 body_key。
+    assert!(saved.client_extensions.is_none());
+
+    server.abort();
+}
+
 /// 核对八种选择、客户端主动压缩后的历史、用户原文、工具数据和原生 Gemini 的边界。@return 无。
 #[cfg(test)]
 #[test]
@@ -16707,7 +18757,21 @@ fn client_extension_switches_apply_only_to_generated_messages() {
         let gemini = json!({"systemInstruction":{"parts":[{"text":"TOP_ONLY"}]},
             "contents":[{"role":"user","parts":[{"text":attribution},{"text":mixed}]}]});
         let native = agy_model_body(gemini.clone(), &mut policy, &[], false).unwrap();
-        assert_eq!(native["contents"], gemini["contents"]);
+        // Messages 的 4 项客户端扩展筛选开关不得误删 Gemini 原生用户的既有分片；
+        // 同时第四档对 Gemini 原生入口将顶层 systemInstruction 保留为首条用户消息的 <system-reminder>。
+        assert!(native.get("systemInstruction").is_none());
+        assert_eq!(
+            native["contents"][0]["parts"][0],
+            gemini["contents"][0]["parts"][0]
+        );
+        assert_eq!(
+            native["contents"][0]["parts"][1],
+            gemini["contents"][0]["parts"][1]
+        );
+        assert_eq!(
+            native["contents"][0]["parts"][2]["text"],
+            "\n\n<system-reminder>\nTOP_ONLY\n</system-reminder>"
+        );
     }
 }
 
@@ -17418,9 +19482,7 @@ async fn drive(
             .is_some_and(|contents| contents.len() > 1)
         && !has_trailing_tool_result(&body);
     let paired_tools = paired_tool_history(&body);
-    let paired_history = explicit_session.is_some()
-        && matches!(protocol, ResponseProtocol::Messages)
-        && paired_tools;
+    let paired_history = explicit_session.is_some() && paired_tools;
     let mut complete_history = paired_history
         && claim
             .as_ref()
@@ -17868,7 +19930,6 @@ async fn drive(
                             || paired_tools && claim.is_some()
                             // 空闲超回执 TTL 或多轮图文会话的原 .db 已缺失且确认发送前拒绝，直接冷导入自愈。
                             || explicit_session.is_some()
-                                && matches!(protocol, ResponseProtocol::Messages)
                                 && code == "agy_tui_session_missing"
                                 && body["contents"]
                                     .as_array()
@@ -18391,7 +20452,6 @@ async fn drive(
                         && tui_tool_parking_offered(native, &calls, native_agent);
                     let can_park_tui = offered_park_tui || tui_call_owner.is_some()
                         && tui && search.is_none() && explicit_session.is_some()
-                        && matches!(protocol, ResponseProtocol::Messages)
                         && native["native_tui_tool_can_park"] == true;
                     let reserve_history = || service.reserve_history(&body["contents"], client_contents.as_ref(), pending_tool_bytes);
                     // 断线停放只为提前归还工位，历史容量不足时仍按 Claim 交付并保留重读。
@@ -18475,7 +20535,7 @@ async fn drive(
                         tool_scope(tui, explicit_session.as_deref())
                     };
                     let mut receipt = Receipt::new(&key, account.id, scope, Some(request_id), signatures);
-                    if tui {
+                    if tui && matches!(protocol, ResponseProtocol::Messages) {
                         receipt.client_extensions = system_prompt_policy.client_extensions;
                     }
                     if !service.receipts.insert(&key, &receipt).await? {

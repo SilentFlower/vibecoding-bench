@@ -493,25 +493,72 @@ class AgyRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, 'gemini_pending_results_mismatch'):
             gemini_contract.continuation_results(previous, calls, incoming)
 
-    def test_tool_config_mode_accepts_validated_and_rejects_any(self):
-        """核对 Gemini functionCallingConfig.mode 放行 AUTO/MODE_UNSPECIFIED/VALIDATED，NONE 置空工具，ANY 保持拒绝。@return 无。"""
+    def test_tool_config_mode_accepts_validated_and_any_with_allowed_names(self):
+        """核对 Gemini functionCallingConfig.mode 放行 AUTO/MODE_UNSPECIFIED/VALIDATED/ANY 与 allowedFunctionNames，NONE 置空工具，未知枚举继续拒绝。@return 无。"""
         base = {'schema_version': 1, 'type': 'gemini_request', 'request_id': 'req-mode',
                 'model': self.fixed_model[0],
                 'body': {'contents': [{'role': 'user', 'parts': [{'text': '你好'}]}],
-                         'tools': [{'functionDeclarations': [{'name': 'ping', 'description': 'ping',
-                                                              'parameters': {'type': 'OBJECT', 'properties': {}}}]}]}}
-        for mode in ('AUTO', 'MODE_UNSPECIFIED', 'VALIDATED'):
+                         'tools': [{'functionDeclarations': [
+                             {'name': 'ping', 'description': 'ping',
+                              'parameters': {'type': 'OBJECT', 'properties': {}}},
+                             {'name': 'pong', 'description': 'pong',
+                              'parameters': None},
+                         ]}]}}
+        for mode in ('AUTO', 'MODE_UNSPECIFIED', 'VALIDATED', 'ANY'):
             raw = copy.deepcopy(base)
             raw['body']['toolConfig'] = {'functionCallingConfig': {'mode': mode}}
             decoded = gemini_contract.decode_request(raw, fixed_model=self.fixed_model)
-            self.assertEqual(len(decoded['tools']), 1, mode)
+            self.assertEqual([t['name'] for t in decoded['tools']], ['ping', 'pong'], mode)
+            if mode == 'ANY':
+                self.assertIn({'field': 'toolConfig.functionCallingConfig.mode', 'policy': 'downgraded_any_to_auto'},
+                              decoded['compatibility_notes'])
+        raw_filtered = copy.deepcopy(base)
+        raw_filtered['body']['toolConfig'] = {'functionCallingConfig': {'mode': 'ANY', 'allowedFunctionNames': ['pong']}}
+        decoded_filtered = gemini_contract.decode_request(raw_filtered, fixed_model=self.fixed_model)
+        self.assertEqual([t['name'] for t in decoded_filtered['tools']], ['pong'])
+        self.assertEqual(decoded_filtered['tools'][0]['input_schema'], {'type': 'object', 'properties': {}})
+        raw_bad_allowed = copy.deepcopy(base)
+        raw_bad_allowed['body']['toolConfig'] = {'functionCallingConfig': {'mode': 'ANY', 'allowedFunctionNames': ['missing']}}
+        with self.assertRaisesRegex(InputError, 'unsupported_gemini_tool_mode'):
+            gemini_contract.decode_request(raw_bad_allowed, fixed_model=self.fixed_model)
         raw_none = copy.deepcopy(base)
         raw_none['body']['toolConfig'] = {'functionCallingConfig': {'mode': 'NONE'}}
         self.assertEqual(gemini_contract.decode_request(raw_none, fixed_model=self.fixed_model)['tools'], [])
-        raw_any = copy.deepcopy(base)
-        raw_any['body']['toolConfig'] = {'functionCallingConfig': {'mode': 'ANY'}}
+        raw_unknown = copy.deepcopy(base)
+        raw_unknown['body']['toolConfig'] = {'functionCallingConfig': {'mode': 'UNKNOWN_MODE'}}
         with self.assertRaisesRegex(InputError, 'unsupported_gemini_tool_mode'):
-            gemini_contract.decode_request(raw_any, fixed_model=self.fixed_model)
+            gemini_contract.decode_request(raw_unknown, fixed_model=self.fixed_model)
+
+    def test_definitions_normalizes_null_parameters_and_ignores_builtin_tools(self):
+        """核对 parameters/parametersJsonSchema=null 归一化与服务端内置工具白名单忽略，拒绝非法值与未知工具键。@return 无。"""
+        raw = {'schema_version': 1, 'type': 'gemini_request', 'request_id': 'req-builtins',
+               'model': self.fixed_model[0],
+               'body': {'contents': [{'role': 'user', 'parts': [{'text': '你好'}]}],
+                        'tools': [
+                            {'googleSearch': {}},
+                            {'urlContext': {}, 'codeExecution': {}, 'functionDeclarations': [
+                                {'name': 'no_params', 'description': 'd', 'parameters': None},
+                                {'name': 'no_json_schema', 'description': 'd', 'parametersJsonSchema': None},
+                            ]},
+                            {'google_search': {}, 'googleSearchRetrieval': {}, 'url_context': {}, 'code_execution': {}},
+                        ]}}
+        decoded = gemini_contract.decode_request(raw, fixed_model=self.fixed_model)
+        self.assertEqual([t['name'] for t in decoded['tools']], ['no_params', 'no_json_schema'])
+        for item in decoded['tools']:
+            self.assertEqual(item['input_schema'], {'type': 'object', 'properties': {}})
+        ignored = {note['field'] for note in decoded['compatibility_notes'] if note.get('policy') == 'ignored_builtin_tool'}
+        self.assertEqual(ignored, {
+            'tools.googleSearch', 'tools.google_search', 'tools.googleSearchRetrieval',
+            'tools.urlContext', 'tools.url_context', 'tools.codeExecution', 'tools.code_execution',
+        })
+        bad_value = copy.deepcopy(raw)
+        bad_value['body']['tools'] = [{'googleSearch': True}]
+        with self.assertRaisesRegex(InputError, 'invalid_gemini_object'):
+            gemini_contract.decode_request(bad_value, fixed_model=self.fixed_model)
+        unknown_tool = copy.deepcopy(raw)
+        unknown_tool['body']['tools'] = [{'unknownServerTool': {}}]
+        with self.assertRaisesRegex(InputError, 'unsupported_gemini_field'):
+            gemini_contract.decode_request(unknown_tool, fixed_model=self.fixed_model)
 
 
 if __name__ == '__main__':

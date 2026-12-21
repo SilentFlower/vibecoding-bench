@@ -406,25 +406,31 @@ def plan_steer(results):
     )
 
 
-def tool_definitions(body):
-    """生成当前轮唯一可见的 MCP 声明。@param body 调用方 Gemini 输入。@return 标准 MCP 列表。"""
+def tool_definitions(body, notices=None):
+    """生成当前轮唯一可见的 MCP 声明。@param body 调用方 Gemini 输入。
+    @param notices 可选兼容性说明列表，用于向 request_accepted.parameter_policy 透传降级记录。
+    @return 标准 MCP 列表。
+    """
     config = body.get('toolConfig', {})
     checked_fields(config, {'functionCallingConfig'}, '/body/toolConfig')
     policy = config.get('functionCallingConfig', {})
     checked_fields(policy, {'mode', 'allowedFunctionNames'}, '/body/toolConfig/functionCallingConfig')
-    if policy.get('mode') == 'NONE':
+    mode = policy.get('mode', 'AUTO')
+    if mode == 'NONE':
         return []
-    # VALIDATED 与 AUTO 同为模型自主决定输出文本或调用工具（仅要求参数按 Schema 约束解码），
-    # V2 已通过严格 MCP inputSchema 与 allowedFunctionNames 过滤对齐该语义；ANY 强制必调工具，继续拒绝。
-    if policy.get('mode', 'AUTO') not in ('AUTO', 'MODE_UNSPECIFIED', 'VALIDATED'):
+    # VALIDATED 与 AUTO 同为模型自主决定输出文本或调用工具（仅要求参数按 Schema 约束解码）；
+    # ANY 在 AGY V2 底层降级为 AUTO +（若有）allowedFunctionNames 过滤，解除客户端 400 阻塞。
+    if mode not in ('AUTO', 'MODE_UNSPECIFIED', 'VALIDATED', 'ANY'):
         raise InputError('unsupported_gemini_tool_mode', field='/body/toolConfig/functionCallingConfig/mode')
+    if mode == 'ANY' and notices is not None:
+        notices.append({'field': 'toolConfig.functionCallingConfig.mode', 'policy': 'downgraded_any_to_auto'})
     allowed = policy.get('allowedFunctionNames')
     if allowed is not None and (not isinstance(allowed, list) or not all(isinstance(name, str) for name in allowed)):
         raise InputError('unsupported_gemini_tool_mode', field='/body/toolConfig/functionCallingConfig/allowedFunctionNames')
     if allowed == []:
         return []
     names = set(allowed) if allowed is not None else None
-    items = definitions(body, [], names)
+    items = definitions(body, [], names, notices=notices)
     if names is not None and names != {item['name'] for item in items}:
         raise InputError('unsupported_gemini_tool_mode', field='/body/toolConfig/functionCallingConfig/allowedFunctionNames')
     # 普通 Gemini Schema 沿现有适配的类型映射。显式 JSON Schema 本身就是 MCP 输入格式。

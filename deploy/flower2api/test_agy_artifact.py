@@ -1554,7 +1554,7 @@ with tempfile.TemporaryDirectory() as folder:
               for category in ('HARASSMENT', 'HATE_SPEECH', 'SEXUALLY_EXPLICIT', 'DANGEROUS_CONTENT')]
     codes = run(submission(24, tool), submission(25, {'safetySettings': safety}),
         submission(26, {'contents': [row, row, {'parts': [{'inlineData': {'data': 'synthetic-inline'}}]}]}),
-        submission(27, {'toolConfig': {'functionCallingConfig': {'mode': 'ANY'}}}),
+        submission(27, {'toolConfig': {'functionCallingConfig': {'mode': 'UNKNOWN_MODE'}}}),
         # 只剩原厂会丢弃的转义序列和控制字符时，等同空问题。
         submission(28, {'contents': [{'parts': [{'text': '\x1b[2m\x07\t\u200b\r'}]}]}),
         submission(29, {'tools': [{'functionDeclarations': [{'name': 'not a standard tool'}]}]}),
@@ -4319,8 +4319,19 @@ with tempfile.TemporaryDirectory() as folder:
                                       'expires_at': later, 'email': 'agent@example.invalid'}
             try:
                 assert tool_wait_expiry(240, 'd9' * 32) == later
+                # 带会话作用域的 Gemini（messages_history=False）同样可停放并随受管刷新延续；无会话匿名轮才不可停放。
                 tool_waiting.clear()
-                unparkable = submit(244, bash_input, session='db' * 32, tools=bash_tools, generation=3,
+                scoped_gemini = submit(245, bash_input, session='dc' * 32, tools=bash_tools, generation=3,
+                                       messages_history=False)
+                assert tool_waiting.wait(3)
+                scoped_gemini_pending = [item['event'] for item in events if item.get('request_id') == scoped_gemini
+                                         and item.get('event', {}).get('native_tool_pending')][-1]
+                assert scoped_gemini_pending['native_tui_tool_can_park'] is True
+                assert scoped_gemini_pending['tool_wait_expires_at_ms'] == later
+                assert owner.cancel(scoped_gemini, 3)
+                assert settle(scoped_gemini)[-1]['status'] == 'cancelled'
+                tool_waiting.clear()
+                unparkable = submit(244, bash_input, session=None, tools=bash_tools, generation=3,
                                     messages_history=False)
                 assert tool_waiting.wait(3)
                 unparkable_pending = [item['event'] for item in events if item.get('request_id') == unparkable
@@ -5543,8 +5554,8 @@ from agy_runtime import tui_supervisor
 assert tui_supervisor.MCP_HOT_WAIT_SECONDS == 150
 
 
-def run_hot_wait(*, messages_history=True, hot_wait=0.06, tool_wait=3600, expire_offset_sec=600,
-                 actor_dies_early=False, number=701):
+def run_hot_wait(*, messages_history=True, scoped=True, tool_name='Bash', hot_wait=0.06, tool_wait=3600,
+                 expire_offset_sec=600, actor_dies_early=False, number=701):
     with tempfile.TemporaryDirectory() as root_dir:
         root = Path(root_dir)
         owner = tui_supervisor.TuiSupervisor.__new__(tui_supervisor.TuiSupervisor)
@@ -5575,8 +5586,8 @@ def run_hot_wait(*, messages_history=True, hot_wait=0.06, tool_wait=3600, expire
 
         req_id = str(UUID(int=number))
         cancelled = Event()
-        tools = [{'name': 'Bash', 'description': '执行命令', 'inputSchema': {'type': 'object'}}]
-        call = {'id': 'call-1', 'name': 'Bash', 'args': {'command': 'sleep 200'}}
+        tools = [{'name': tool_name, 'description': '执行工具', 'inputSchema': {'type': 'object'}}]
+        call = {'id': 'call-1', 'name': tool_name, 'args': {'command': 'sleep 200'}}
         contents = [{'role': 'user', 'parts': [{'text': '运行耗时命令'}]}]
         expires_at = int((time.time() + expire_offset_sec) * 1000)
         value = {
@@ -5597,8 +5608,9 @@ def run_hot_wait(*, messages_history=True, hot_wait=0.06, tool_wait=3600, expire
             'prompt_sha256': 'f' * 64, 'plain_input_key': None,
             'requested_safety_settings': [], 'auto_compact_override': '',
         }
-        scope = f'{number:064x}'
-        owner.attached.add(scope)
+        scope = f'{number:064x}' if scoped else None
+        if scope:
+            owner.attached.add(scope)
         owner.jobs[req_id] = tui_supervisor.TurnJob(3, cancelled, value, time.monotonic() + 30, scope, owner.revision,
                                                     checkpoint_scope=scope)
         created = []
@@ -5649,31 +5661,36 @@ def run_hot_wait(*, messages_history=True, hot_wait=0.06, tool_wait=3600, expire
             owner._execute(value, '运行耗时命令', time.monotonic() + 30, scope, cancelled,
                            (None, 'builtin', owner.revision, ToolModule(), None))
         elapsed = time.monotonic() - started
-        state_file = owner.sessions / scope / 'session.json'
-        state = json.loads(state_file.read_text()) if state_file.is_file() else None
+        state_file = (owner.sessions / scope / 'session.json') if scope else None
+        state = json.loads(state_file.read_text()) if state_file and state_file.is_file() else None
         return state, events, created[0], elapsed, expires_at
 
 
-# 1. 正向：可停放轮次到达 MCP_HOT_WAIT_SECONDS 上限时主动停放，安全关闭热进程并落盘 parked_tool，TTL 保持原 1 小时/快照口径。
-state, events, actor, elapsed, expires_at = run_hot_wait(messages_history=True, hot_wait=0.06, tool_wait=3600, number=701)
-assert actor.closed is True
-assert elapsed < 1.5, elapsed
-pending = next(item['event'] for item in events if item['type'] == 'native_event' and item['event'].get('native_tool_pending'))
-assert pending['tool_wait_expires_at_ms'] == expires_at
-assert state is not None and state['phase'] == 'empty' and 'parked_tool' in state
-assert state['parked_tool']['calls'] == [{'id': 'call-1', 'name': 'Bash', 'args': {'command': 'sleep 200'}}]
-assert state['parked_tool']['expires_at_ms'] == expires_at
-finalized = next(item for item in events if item['type'] == 'job_finalized')
-assert finalized['status'] == 'completed' and finalized['history_closed']['request_id'] == str(UUID(int=701))
-assert finalized['tui_diagnostic']['tool_park_reason'] == 'hot_wait'
+# 1. 正向：Messages 与带会话作用域的 Gemini 可停放轮次到达 MCP_HOT_WAIT_SECONDS 上限时均主动停放并落盘 parked_tool。
+for messages_flag, number in ((True, 701), (False, 705)):
+    state, events, actor, elapsed, expires_at = run_hot_wait(messages_history=messages_flag, hot_wait=0.06, tool_wait=3600, number=number)
+    assert actor.closed is True
+    assert elapsed < 1.5, elapsed
+    pending = next(item['event'] for item in events if item['type'] == 'native_event' and item['event'].get('native_tool_pending'))
+    assert pending['tool_wait_expires_at_ms'] == expires_at
+    assert state is not None and state['phase'] == 'empty' and 'parked_tool' in state
+    assert state['parked_tool']['calls'] == [{'id': 'call-1', 'name': 'Bash', 'args': {'command': 'sleep 200'}}]
+    assert state['parked_tool']['expires_at_ms'] == expires_at
+    finalized = next(item for item in events if item['type'] == 'job_finalized')
+    assert finalized['status'] == 'completed' and finalized['history_closed']['request_id'] == str(UUID(int=number))
+    assert finalized['tui_diagnostic']['tool_park_reason'] == 'hot_wait'
 
-# 2. 反向：不可停放轮次（messages_history=False）到热等上限后直接按 tool_completion_failed 收口并关闭热进程，不落盘 parked_tool。
-state2, events2, actor2, elapsed2, _ = run_hot_wait(messages_history=False, hot_wait=0.06, tool_wait=3600, number=702)
-assert actor2.closed is True
-assert elapsed2 < 1.5, elapsed2
-assert state2 is None or 'parked_tool' not in state2
-assert any(item['type'] == 'native_event' and item['event'].get('code') == 'tool_completion_failed' for item in events2)
-assert next(item for item in events2 if item['type'] == 'job_finalized')['status'] == 'error'
+# 2. 反向：不可停放轮次（无会话作用域或含 WebSearch 原生搜索）到热等上限后直接按 tool_completion_failed 收口并关闭热进程，不落盘 parked_tool。
+for case_kwargs in (
+    {'messages_history': False, 'scoped': False, 'number': 702},
+    {'messages_history': True, 'tool_name': 'WebSearch', 'number': 706},
+):
+    state2, events2, actor2, elapsed2, _ = run_hot_wait(hot_wait=0.06, tool_wait=3600, **case_kwargs)
+    assert actor2.closed is True
+    assert elapsed2 < 1.5, elapsed2
+    assert state2 is None or 'parked_tool' not in state2
+    assert any(item['type'] == 'native_event' and item['event'].get('code') == 'tool_completion_failed' for item in events2)
+    assert next(item for item in events2 if item['type'] == 'job_finalized')['status'] == 'error'
 
 # 3. 兼容：TOOL_WAIT_SECONDS 低于 MCP_HOT_WAIT_SECONDS（既有超时单测场景）时原工具轮自身到期，不误触发主动停放。
 state3, events3, actor3, elapsed3, _ = run_hot_wait(messages_history=True, hot_wait=150, tool_wait=0.06, number=703)

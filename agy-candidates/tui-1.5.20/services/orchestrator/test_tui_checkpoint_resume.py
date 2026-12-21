@@ -336,6 +336,123 @@ class CheckpointTests(TestCase):
                 self.assertEqual(original.folder.parent.name == 'workspaces', bool(history))
                 self.assertFalse(list(original.db.parent.glob('*.tmp')))
 
+    def test_gemini_non_messages_parked_tool_resumes_with_business_json_and_idless_bypass_sig(self):
+        """核对 Gemini 原生入口（messages_history=False）工具轮支持 150s 自动停放、停放恢复不误解析业务 JSON result、且兼容无 ID + 占位签名恢复及跨代升级。@return 无。"""
+        for mode in ('direct', 'idless_bypass', 'upgrade'):
+            with self.subTest(mode=mode):
+                self.session = uuid4().hex * 2
+                head = [{'role': 'user', 'parts': [{'text': '读取'}]}]
+                parked_result = self._send(head, messages=False, tools=True)
+                self.assertEqual(parked_result['tool_park_reason'], 'hot_wait')
+                original = self.actors[-1]
+
+                # 构造含 Claude 媒体相似结构但属于 Gemini 业务数据的 response.result，
+                # 验证 _resume_checkpoint 使用 messages=False 不会误当 Claude 媒体块抛错。
+                gemini_reply = {
+                    'role': 'user',
+                    'parts': [{
+                        'functionResponse': {
+                            'id': CALL['id'],
+                            'name': CALL['name'],
+                            'response': {
+                                'result': [
+                                    {
+                                        'type': 'image',
+                                        'source': {
+                                            'type': 'base64',
+                                            'media_type': 'application/octet-stream',
+                                            'data': 'not-a-claude-media-block',
+                                        },
+                                    },
+                                ],
+                            },
+                        },
+                    }],
+                }
+                model_call = {'functionCall': deepcopy(CALL)}
+                if mode == 'idless_bypass':
+                    del model_call['functionCall']['id']
+                    model_call['thoughtSignature'] = 'context_engineering_is_the_way_to_go'
+                    del gemini_reply['parts'][0]['functionResponse']['id']
+                pending = [*head, {'role': 'model', 'parts': [model_call]}, gemini_reply]
+
+                if mode == 'upgrade':
+                    self._upgrade()
+                resumed = self._send(pending, messages=False, tools=True)
+                expected_reason = 'upgrade_tool' if mode == 'upgrade' else 'parked_tool'
+                self.assertEqual(resumed.get('checkpoint_resume'), expected_reason, resumed)
+                self.assertIsNone(self.actors[-1].seed)
+                if mode != 'upgrade':
+                    self.assertEqual(self.actors[-1].db, original.db)
+                with closing(sqlite3.connect(self.actors[-1].db)) as db:
+                    steps = db.execute('SELECT step_type,status,step_payload FROM steps ORDER BY idx').fetchall()
+                self.assertEqual([row[0] for row in steps], [14, 15, 14, 15])
+                self.assertTrue(any(b'not-a-claude-media-block' in row[2] for row in steps))
+                # 确认停放恢复后防重依然生效，重复重放同一回填必须被拒。
+                with self.assertRaises(InputError):
+                    self._send(pending, messages=False, tools=True)
+
+        # P1-2 & Round2 P1-1：同时覆盖主工作区与 history_fork=True 分叉工作区中的连续无 ID 工具轮停放重启恢复。
+        for forked_workspace in (False, True):
+            with self.subTest(forked_workspace=forked_workspace):
+                self.session = uuid4().hex * 2
+                prior_call_with_id = {'id': 'call-prior-1', 'name': 'Read', 'args': {'path': 'a.txt'}}
+                prior_reply_with_id = {'id': 'call-prior-1', 'name': 'Read', 'response': {'text': 'first'}}
+                chained_head = [
+                    {'role': 'user', 'parts': [{'text': '先读 a 再读 b'}]},
+                    {'role': 'model', 'parts': [{'functionCall': prior_call_with_id}]},
+                    {'role': 'user', 'parts': [{'functionResponse': prior_reply_with_id}]},
+                    {'role': 'model', 'parts': [{'text': '已读取 a'}]},
+                    {'role': 'user', 'parts': [{'text': '读取'}]},
+                ]
+                parked_chain = self._send(chained_head, messages=False, tools=True, fork=forked_workspace)
+                self.assertEqual(parked_chain['tool_park_reason'], 'hot_wait')
+                original_chain = self.actors[-1]
+                # 重启后网关无内存 runtime_contents：剥离第 1 批与第 2 批全部 id 并注入占位签名，
+                # 验证 _history_workspace 通过 gemini_park_key 路由回原分叉工作区并命中 parked_tool 检查点。
+                restarted_pending = [
+                    {'parts': [{'text': '先读 a 再读 b'}]},
+                    {'role': 'model', 'parts': [{
+                        'functionCall': {'name': 'Read', 'args': {'path': 'a.txt'}},
+                        'thoughtSignature': 'context_engineering_is_the_way_to_go',
+                    }]},
+                    {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'first'}}}]},
+                    {'role': 'model', 'parts': [{'text': '已读取 a'}]},
+                    {'role': 'user', 'parts': [{'text': '读取'}]},
+                    {'role': 'model', 'parts': [{
+                        'functionCall': {'name': CALL['name'], 'args': deepcopy(CALL['args'])},
+                        'thoughtSignature': 'skip_thought_signature_validator',
+                    }]},
+                    {'role': 'user', 'parts': [{'functionResponse': {'name': CALL['name'], 'response': {'text': 'second'}}}]},
+                ]
+                resumed_chain = self._send(restarted_pending, messages=False, tools=True)
+                self.assertEqual(resumed_chain.get('checkpoint_resume'), 'parked_tool', resumed_chain)
+                self.assertEqual(self.actors[-1].db, original_chain.db)
+                self.assertIsNone(self.actors[-1].seed)
+
+        # P2-1：V2 实际入口对 mode='ANY' 与内置工具忽略应经 request_accepted.parameter_policy 透传降级诊断。
+        self.session = uuid4().hex * 2
+        raw_compat = self._submission([QUESTION], messages=False)
+        raw_compat['body'] = {
+            'contents': [QUESTION],
+            'tools': [{'googleSearch': {}}, {'functionDeclarations': [TOOL]}],
+            'toolConfig': {'functionCallingConfig': {'mode': 'ANY', 'allowedFunctionNames': ['Read']}},
+        }
+        compat_id = raw_compat['request_id']
+        self.owner.submit(raw_compat)
+        accepted_policies = []
+        while True:
+            kind, req, data = self.events.get(timeout=5)
+            if req != compat_id:
+                continue
+            if kind == 'native_event' and data.get('event', {}).get('type') == 'request_accepted':
+                accepted_policies.extend(data['event'].get('parameter_policy', []))
+            if kind == 'job_finalized':
+                self.assertEqual(data.get('status'), 'completed', data)
+                break
+        self.assertIn({'field': 'toolConfig.functionCallingConfig.mode', 'policy': 'downgraded_any_to_auto'}, accepted_policies)
+        self.assertIn({'field': 'tools.googleSearch', 'policy': 'ignored_builtin_tool'}, accepted_policies)
+
     def test_unusable_parked_copy_preserves_original(self):
         """恢复副本附图能力不足时，冷导入保留原目录、原计划及附属文件。@return 无。"""
         pending = deepcopy(self._park([QUESTION, ANSWER]))
@@ -3198,37 +3315,61 @@ class SteerAndFallbackTests(TestCase):
         self.assertTrue(reply_seen_tick)
         self.assertGreater(reply_seen_tick[0], 5)
 
-    def test_tool_definitions_accepts_validated_mode_and_keeps_any_rejected(self):
-        """Gemini functionCallingConfig.mode=VALIDATED 应按 AUTO 等价放行并支持 allowedFunctionNames，ANY/非法值继续拒绝。@return 无。"""
+    def test_tool_definitions_accepts_validated_and_any_with_builtin_and_null_schema_compat(self):
+        """Gemini functionCallingConfig.mode=VALIDATED/ANY 应按 AUTO 等价放行并支持 allowedFunctionNames，同时兼容 null schema 与内置工具白名单忽略，未知枚举/工具继续拒绝。@return 无。"""
         second = {'name': 'Bash', 'description': 'run bash',
                   'parametersJsonSchema': {'type': 'object', 'properties': {'cmd': {'type': 'string'}}}}
-        base_tools = [{'functionDeclarations': [TOOL, second]}]
+        null_param_tool = {'name': 'Ping', 'description': 'ping', 'parameters': None}
+        null_json_tool = {'name': 'Pong', 'description': 'pong', 'parametersJsonSchema': None}
+        base_tools = [
+            {'googleSearch': {}},
+            {'urlContext': {}, 'codeExecution': {}, 'functionDeclarations': [TOOL, second, null_param_tool, null_json_tool]},
+            {'google_search': {}, 'googleSearchRetrieval': {}, 'url_context': {}, 'code_execution': {}},
+        ]
 
-        # 1. VALIDATED 全量放行与 allowedFunctionNames 过滤
-        validated_all = tui_caller_tools.tool_definitions({
-            'tools': base_tools,
-            'toolConfig': {'functionCallingConfig': {'mode': 'VALIDATED'}},
-        })
-        self.assertEqual([item['name'] for item in validated_all], ['Read', 'Bash'])
-        validated_filtered = tui_caller_tools.tool_definitions({
-            'tools': base_tools,
-            'toolConfig': {'functionCallingConfig': {'mode': 'VALIDATED', 'allowedFunctionNames': ['Bash']}},
-        })
-        self.assertEqual([item['name'] for item in validated_filtered], ['Bash'])
+        # 1. VALIDATED 与 ANY 均支持全量放行、null schema 归一化及 allowedFunctionNames 过滤
+        for mode in ('VALIDATED', 'ANY'):
+            all_items = tui_caller_tools.tool_definitions({
+                'tools': base_tools,
+                'toolConfig': {'functionCallingConfig': {'mode': mode}},
+            })
+            self.assertEqual([item['name'] for item in all_items], ['Read', 'Bash', 'Ping', 'Pong'], mode)
+            for item in all_items[2:]:
+                self.assertEqual(item['inputSchema'], {'type': 'object', 'properties': {}}, mode)
+            filtered = tui_caller_tools.tool_definitions({
+                'tools': base_tools,
+                'toolConfig': {'functionCallingConfig': {'mode': mode, 'allowedFunctionNames': ['Bash', 'Ping']}},
+            })
+            self.assertEqual([item['name'] for item in filtered], ['Bash', 'Ping'], mode)
+            with self.assertRaises(InputError) as missing_ctx:
+                tui_caller_tools.tool_definitions({
+                    'tools': base_tools,
+                    'toolConfig': {'functionCallingConfig': {'mode': mode, 'allowedFunctionNames': ['MissingTool']}},
+                })
+            self.assertEqual(str(missing_ctx.exception), 'unsupported_gemini_tool_mode')
+            self.assertEqual(missing_ctx.exception.field, '/body/toolConfig/functionCallingConfig/allowedFunctionNames')
 
-        # 2. NONE 仍返回空列表；ANY 与非法枚举值继续严格拒绝
+        # 2. 仅传内置工具（无 functionDeclarations）返回空 MCP 声明，不报 400
+        self.assertEqual(tui_caller_tools.tool_definitions({'tools': [{'googleSearch': {}}, {'urlContext': {}}]}), [])
+
+        # 3. NONE 仍返回空列表；未知枚举、非法内置工具值与未知工具键继续严格拒绝
         self.assertEqual(tui_caller_tools.tool_definitions({
             'tools': base_tools,
             'toolConfig': {'functionCallingConfig': {'mode': 'NONE'}},
         }), [])
-        for bad_mode in ('ANY', 'UNKNOWN_MODE'):
-            with self.assertRaises(InputError) as ctx:
-                tui_caller_tools.tool_definitions({
-                    'tools': base_tools,
-                    'toolConfig': {'functionCallingConfig': {'mode': bad_mode}},
-                })
-            self.assertEqual(str(ctx.exception), 'unsupported_gemini_tool_mode')
-            self.assertEqual(ctx.exception.field, '/body/toolConfig/functionCallingConfig/mode')
+        with self.assertRaises(InputError) as ctx:
+            tui_caller_tools.tool_definitions({
+                'tools': base_tools,
+                'toolConfig': {'functionCallingConfig': {'mode': 'UNKNOWN_MODE'}},
+            })
+        self.assertEqual(str(ctx.exception), 'unsupported_gemini_tool_mode')
+        self.assertEqual(ctx.exception.field, '/body/toolConfig/functionCallingConfig/mode')
+        with self.assertRaises(InputError) as bad_builtin:
+            tui_caller_tools.tool_definitions({'tools': [{'googleSearch': 'invalid'}]})
+        self.assertEqual(bad_builtin.exception.field, '/body/tools/0')
+        with self.assertRaises(InputError) as unknown_tool:
+            tui_caller_tools.tool_definitions({'tools': [{'unknownBuiltin': {}}]})
+        self.assertIn('unsupported_gemini_field', str(unknown_tool.exception))
 
 
 class PdfSupportTests(TestCase):

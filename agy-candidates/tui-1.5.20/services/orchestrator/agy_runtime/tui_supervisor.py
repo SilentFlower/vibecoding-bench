@@ -187,26 +187,86 @@ def _matches_history(previous, value, key):
             and key == previous.get('astrbot_history_key'))
 
 
+BYPASS_SIGNATURES = frozenset({
+    'context_engineering_is_the_way_to_go',
+    'skip_thought_signature_validator',
+})
+
+
+def _parked_prefix_key(turns, *, messages, seed=''):
+    """计算停放检查点与分叉工作区路由的等价前缀摘要。Messages 沿用严格原始摘要；Gemini 原生入口
+    忽略历史轮中的缺省 role、已知绕过占位签名及中转剥离的历史函数 ID，使连续无 ID 工具轮在
+    普通或分叉工作区中经网关重启后仍可精准路由并命中停放检查点。
+    @param turns 停放前的前缀轮次列表。@param messages 是否为 Messages 入口协议。
+    @param seed 可选前序摘要种子。@return 前缀摘要。
+    """
+    if messages:
+        return _history_key(turns, seed)
+    normalized = []
+    for turn in turns:
+        if not isinstance(turn, dict):
+            normalized.append(turn)
+            continue
+        role = turn.get('role', 'user')
+        parts = turn.get('parts')
+        if not isinstance(parts, list):
+            normalized.append({**turn, 'role': role})
+            continue
+        cleaned_parts = []
+        for part in parts:
+            if not isinstance(part, dict):
+                cleaned_parts.append(part)
+                continue
+            item = dict(part)
+            if role == 'model' and item.get('thoughtSignature') in BYPASS_SIGNATURES:
+                item.pop('thoughtSignature', None)
+            for field in ('functionCall', 'functionResponse'):
+                entry = item.get(field)
+                if isinstance(entry, dict) and 'id' in entry:
+                    item[field] = {k: v for k, v in entry.items() if k != 'id'}
+            cleaned_parts.append(item)
+        normalized.append({**turn, 'role': role, 'parts': cleaned_parts})
+    return _history_key(normalized, seed)
+
+
 def _native_model_turn(model, calls):
-    """把客户端补全的工具参数还原为原生参数，仅用于核对。@param model 客户端模型消息。
-    @param calls 原调用。@return 参数按原调用还原后的模型消息。
+    """把客户端补全的工具参数还原为原生参数，并补齐无 ID 中转剥离的调用 ID 及剥离占位签名，仅用于核对。
+    @param model 客户端模型消息。@param calls 原调用。@return 参数与身份按原调用还原后的模型消息。
     """
     if not isinstance(model, dict) or not isinstance(model.get('parts'), list):
         return model
     native = {call['id']: call for call in calls if call.get('id')}
     parts = []
+    call_index = 0
     for part in model['parts']:
         call = part.get('functionCall') if isinstance(part, dict) else None
-        original = native.get(call.get('id')) if isinstance(call, dict) else None
-        if isinstance(call, dict) and 'args' in call:
-            args = call['args']
-            # 同 ID、同名的调用允许客户端补齐默认参数。已声明键出现真实改动时由原有核对拒绝热续。
-            if (original is not None and original.get('name') == call.get('name') and 'args' in original
-                    and tui_caller_tools._match_arguments(args, original['args'])):
-                args = original['args']
-            if args is not call['args']:
-                part = {**part, 'functionCall': {**call, 'args': args}}
-        parts.append(part)
+        if isinstance(call, dict):
+            updated_part = part
+            if updated_part.get('thoughtSignature') in BYPASS_SIGNATURES:
+                # V2 原生工具调用不携带绕过占位签名，核对 model_key 前先剥离中转注入的占位值。
+                updated_part = {k: v for k, v in updated_part.items() if k != 'thoughtSignature'}
+            original = native.get(call.get('id')) if 'id' in call else (
+                calls[call_index] if call_index < len(calls) else None
+            )
+            call_index += 1
+            updated_call = call
+            if ('id' not in updated_call and original is not None and original.get('id')
+                    and original.get('name') == updated_call.get('name')):
+                # new-api 等中转会剥离 functionCall.id；按顺序且同名核验后还原原生 ID 供 model_key 精确校验。
+                updated_call = {**updated_call, 'id': original['id']}
+            if 'args' in updated_call:
+                args = updated_call['args']
+                # 同 ID 或按序定位的同名调用允许客户端补齐默认参数。已声明键出现真实改动时由原有核对拒绝热续。
+                if (original is not None and original.get('name') == updated_call.get('name') and 'args' in original
+                        and tui_caller_tools._match_arguments(args, original['args'])):
+                    args = original['args']
+                if args is not updated_call['args']:
+                    updated_call = {**updated_call, 'args': args}
+            if updated_call is not call:
+                updated_part = {**updated_part, 'functionCall': updated_call}
+            parts.append(updated_part)
+        else:
+            parts.append(part)
     return {**model, 'parts': parts}
 
 
@@ -225,25 +285,42 @@ def _tool_results(body, prefix, calls, model_key, *, text_followup=False):
     if _history_key([model]) != model_key:
         raise InputError('gemini_pending_call_mismatch')
     identities = {call['id']: call['name'] for call in calls}
+    ordered_ids = [(call['id'], call['name']) for call in calls]
+    unnamed_names = []
+    remaining = len(calls)
     notes = []
     for user in users:
         fragments = []
         for part in user['parts']:
             text = interactive.plain_text(part) if text_followup else None
-            if text is not None and not identities:
+            if text is not None and remaining == 0:
                 fragments.append(text)
                 continue
             result = part.get('functionResponse', {})
-            # 待回填批次只接受原 ID 上的单次终结结果。追加文字须位于完整批次之后。
+            # 待回填批次只接受原批次的单次终结结果。追加文字须位于完整批次之后。
             if (set(part) != {'functionResponse'}
                     or set(result) - {'id', 'name', 'response', 'willContinue', 'scheduling', 'parts'}
                     or result.get('willContinue', False) is not False
                     or result.get('scheduling', 'WHEN_IDLE') != 'WHEN_IDLE'
                     or result.get('parts', []) != []
-                    or not result.get('id') or identities.pop(result['id'], None) != result['name']):
+                    or remaining <= 0):
                 raise InputError('gemini_pending_results_mismatch')
+            if 'id' in result:
+                if not result.get('id') or identities.pop(result['id'], None) != result.get('name'):
+                    raise InputError('gemini_pending_results_mismatch')
+            else:
+                # 停放检查点恢复时（网关可能已无内存热轮），中转可能剥离 functionResponse.id；
+                # continuation_results 已按 _ordered_tool_results 核对全部名称与数量，此处延后按序配对剩余槽位。
+                unnamed_names.append(result.get('name'))
+            remaining -= 1
         if fragments:
             notes.append(interactive.combine_text(fragments))
+    for name in unnamed_names:
+        matched_id = next((ident for ident, call_name in ordered_ids
+                           if ident in identities and call_name == name), None)
+        if matched_id is None:
+            raise InputError('gemini_pending_results_mismatch')
+        identities.pop(matched_id)
     if identities:
         raise InputError('gemini_pending_results_mismatch')
     return results, '\n\n'.join(notes)
@@ -552,9 +629,10 @@ def _resume_checkpoint(folder, source, saved, value, history, *, pdf_budget=None
     tail, tail_images = [], []
     if parked:
         # 先在写入暂存库或替换原库之前完成尾批 PDF 渲染与媒体校验；InputError 直接透传以保留原检查点。
+        # 按本次实际入口协议传 messages 标志，防止把 Gemini 业务 JSON 中的 result 字段误当 Claude 媒体块解析。
         tail, tail_images = tui_history.native_history(
             history[parked['prefix_count']:],
-            messages=True,
+            messages=value['messages_history'],
             pdf_budget=pdf_budget,
             until=until,
             cancelled=cancelled,
@@ -993,7 +1071,9 @@ class TuiSupervisor:
         value['can_fork_plain_input'] = False
         if value.get('gif_frames') and tui_history.has_gif(body, messages=value['messages_history']):
             raise InputError('agy_tui_operation_unsupported', field='/body/contents')
-        value['tool_definitions'] = interactive.tool_definitions(body)
+        tool_notices = []
+        value['tool_definitions'] = interactive.tool_definitions(body, notices=tool_notices)
+        value['tool_compatibility_notes'] = tool_notices
         value['has_system_policy'] = 'system_prompt_policy' in raw or 'systemInstruction' in body
         plain = {key: item for key, item in body.items() if key not in ('tools', 'toolConfig', 'systemInstruction')}
         requested_safety_settings = []
@@ -1025,7 +1105,7 @@ class TuiSupervisor:
                     history = [*history, {**current, 'parts': parts[:count]}]
                     current = {**current, 'parts': parts[count:]}
                 else:
-                    if count and (history_fork or value['messages_history'] and raw.get('client_session') is not None):
+                    if count and (history_fork or raw.get('client_session') is not None):
                         cold_receipt = True
                         # 原进程已退出时，真实工具结果随完整历史导入。此提示只用来触发模型续答。
                         history = contents
@@ -1036,7 +1116,7 @@ class TuiSupervisor:
                                                defer_labels=True)
             if not cold_receipt and all(interactive.plain_text(part) is not None for part in current['parts']):
                 value['plain_input_key'] = _history_key([current])
-                value['can_fork_plain_input'] = bool(history and value['messages_history'] and not followup)
+                value['can_fork_plain_input'] = bool(history and not followup)
         else:
             # 回填的最后一条是工具结果。本次业务参数仍须经过首轮相同的能力检查。
             interactive.text_turn({**plain, 'contents': [{'role': 'user', 'parts': [{'text': '工具回执'}]}]})
@@ -1104,7 +1184,7 @@ class TuiSupervisor:
                 if history_fork:
                     checkpoint_scope = _digest([scope, request_id])
                 elif history:
-                    checkpoint_scope = self._history_workspace(scope, history)
+                    checkpoint_scope = self._history_workspace(scope, history, messages=value['messages_history'])
                 if checkpoint_scope != scope:
                     value['history_origin'] = scope
             if side_candidate and any(
@@ -1192,7 +1272,13 @@ class TuiSupervisor:
                         and _digest(value['tool_definitions']) != _digest(parked['tool_definitions'])):
                     raise InputError('gemini_pending_results_mismatch')
                 prefix = history[:parked['prefix_count']]
-                if _history_key(prefix) != parked['prefix_key']:
+                prefix_matches = (
+                    _history_key(prefix) == parked['prefix_key']
+                    or (not value['messages_history']
+                        and isinstance(parked.get('gemini_prefix_key'), str)
+                        and parked['gemini_prefix_key'] == _parked_prefix_key(prefix, messages=False))
+                )
+                if not prefix_matches:
                     raise InputError('gemini_pending_history_mismatch')
                 # 回填之外的用户输入已留给提示或历史。原批次只核对到最后一项结果。
                 receipt_contents = body['contents'] if cold_receipt else None
@@ -1677,7 +1763,7 @@ class TuiSupervisor:
         base = sessions_dir or self.sessions
         generation = (value['environment_generation'] - 1) if expected_generation is None else expected_generation
         try:
-            scope = self._history_workspace(origin, history, sessions_dir=base)
+            scope = self._history_workspace(origin, history, sessions_dir=base, messages=value['messages_history'])
             folder = base / scope
             source = folder / 'upgrade.db'
             if not source.is_file() or source.resolve() != source:
@@ -1705,7 +1791,7 @@ class TuiSupervisor:
                 if (saved.get('parked_tool') or not _matches_history(saved, value, _history_key(history))
                         or (point['session'], point['step']) != (saved['session'], saved['step'])):
                     return None
-            elif (saved['phase'] != 'empty' or not saved.get('parked_tool') or not value['messages_history']
+            elif (saved['phase'] != 'empty' or not saved.get('parked_tool')
                     or not any('functionResponse' in part for turn in history[-1:] for part in turn.get('parts', []))):
                 return None
             keys = [value['prompt_sha256'], _history_key(value['body']['contents'])]
@@ -1720,16 +1806,20 @@ class TuiSupervisor:
         except (OSError, KeyError, TypeError, ValueError):
             return None
 
-    def _history_workspace(self, scope, history, *, sessions_dir=None):
+    def _history_workspace(self, scope, history, *, sessions_dir=None, messages=True):
         base = sessions_dir or self.sessions
         routes = base / scope / 'history-workspaces'
         if not routes.is_dir():
             return scope
         anchors = [_history_key(history)]
+        if not messages:
+            anchors.append(_parked_prefix_key(history, messages=False))
         for index in range(len(history) - 1, -1, -1):
             if history[index].get('role') == 'model':
                 if any('functionCall' in part for part in history[index]['parts']):
                     anchors.append(_history_key(history[:index + 1]))
+                    if not messages:
+                        anchors.append(_parked_prefix_key(history[:index + 1], messages=False))
                 break
         for key in anchors:
             try:
@@ -1761,7 +1851,7 @@ class TuiSupervisor:
                 candidates.append(target)
 
         try:
-            add(self._history_workspace(scope, history))
+            add(self._history_workspace(scope, history, messages=value['messages_history']))
         except InputError:
             pass
         add(scope)
@@ -1997,6 +2087,8 @@ class TuiSupervisor:
             raise InputError('agy_tui_tool_system_prompt_changed')
         value['tool_definitions'] = original.value['tool_definitions']
         value['input_prefix'] = (len(value['body']['contents']), key)
+        if not value['messages_history']:
+            value['gemini_input_prefix'] = _parked_prefix_key(value['body']['contents'], messages=False)
         following = TurnJob(original.api_token_id, original.cancelled, value, until, scope, revision,
                             checkpoint_scope=original.checkpoint_scope, has_prior_history=True)
         self.jobs[value['request_id']] = following
@@ -2351,6 +2443,8 @@ class TuiSupervisor:
             contents = turn['body']['contents']
             if turn['tool_definitions'] and 'input_prefix' not in turn:
                 turn['input_prefix'] = (len(contents), _history_key(contents))
+            if turn['tool_definitions'] and not turn['messages_history'] and 'gemini_input_prefix' not in turn:
+                turn['gemini_input_prefix'] = _parked_prefix_key(contents, messages=False)
             if scoped:
                 if saved_input is None:
                     saved_input = input_stream()
@@ -2708,6 +2802,8 @@ class TuiSupervisor:
                 parked_state['checkpoint_step'] = latest_checkpoint_step
             atomic_json(state, parked_state)
             self._remember_history_workspace(value, folder.name, parked.args[1])
+            if len(parked.args) > 2 and parked.args[2]:
+                self._remember_history_workspace(value, folder.name, parked.args[2])
             raise
         except Exception as error:
             if (scoped and ready and current is value and not waiting_tools and may_have_submitted and cancelled.is_set()
@@ -2903,6 +2999,8 @@ class TuiSupervisor:
             for key in ('temperature', 'topP', 'topK', 'maxOutputTokens'):
                 if key in config:
                     applied.setdefault('parameter_policy', []).append({'field':'generationConfig.' + key, 'policy':'native_default'})
+            if value.get('tool_compatibility_notes'):
+                applied.setdefault('parameter_policy', []).extend(value['tool_compatibility_notes'])
             if applied or continuation:
                 self.emit('native_event', request_id, adapter_revision=revision, credential_generation=generation,
                           event={'type': 'request_accepted', **observed, **applied})
@@ -2972,10 +3070,15 @@ class TuiSupervisor:
                 park_when_offered = bool(scope and value['messages_history'] and (
                     names == {'SubagentHandback'} or ({'Agent', 'WebFetch'} & names) and 'WebSearch' not in names
                     and self.running >= self.config['max_workers']))
-                # 客户端工具已交付后，网关可以按需停放原生作业。原生搜索仍需留在原进程。
-                original.parkable = bool(scope and value['messages_history'] and 'WebSearch' not in names)
+                # 客户端工具已交付后，网关可以按需停放原生作业（Gemini 与 Messages 同等生效）。原生搜索仍需留在原进程。
+                original.parkable = bool(scope and 'WebSearch' not in names)
                 prefix_count, prefix_key = value['input_prefix']
                 park_key = _history_key(model_turn, prefix_key) if original.parkable else None
+                gemini_park_key = (
+                    _parked_prefix_key(model_turn, messages=False, seed=value['gemini_input_prefix'])
+                    if original.parkable and not value['messages_history'] and value.get('gemini_input_prefix')
+                    else None
+                )
                 del model_parts, model_turn, full_text
                 original.text_followup = getattr(chosen[3], 'TOOL_TEXT_FOLLOWUP', False) is True
                 # 可停放轮次在受管刷新启用时跟随网关最新快照，原快照到期后可继续热续轮或按需停放；不可停放轮次仍受原快照到期约束，避免白占工位。
@@ -3032,10 +3135,13 @@ class TuiSupervisor:
                         original.park_requested = True
                         latest = self.refresh_snapshot if original.relay_enabled else None
                         park_expires = min(max(expires_at, latest['expires_at']) if latest else expires_at, cap_ms)
-                        raise ParkToolTurn({'prefix_count': prefix_count, 'prefix_key': prefix_key,
+                        parked_payload = {'prefix_count': prefix_count, 'prefix_key': prefix_key,
                             'calls': calls, 'model_key': original.model_key,
                             'tool_definitions': value['tool_definitions'], 'expires_at_ms': park_expires,
-                            'credential_generation': generation}, park_key)
+                            'credential_generation': generation}
+                        if not value['messages_history'] and value.get('gemini_input_prefix'):
+                            parked_payload['gemini_prefix_key'] = value['gemini_input_prefix']
+                        raise ParkToolTurn(parked_payload, park_key, gemini_park_key)
                     # 非停放异常退出（如进程提前退出或取消）同样先在条件锁内封口，防止锁外关进程期间误挂载跟随轮。
                     original.closing = True
                     raise InputError('request_cancelled' if cancelled.is_set() else 'tool_completion_failed')

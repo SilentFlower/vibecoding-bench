@@ -60,6 +60,7 @@ pub(super) struct BatchKey {
     token: i64,
     calls: String,
     prefix: String,
+    legacy_prefix: Option<String>,
     pub(super) shape: String,
     pub(super) followup: Option<FollowupKeys>,
     pub(super) text_history: bool,
@@ -67,12 +68,60 @@ pub(super) struct BatchKey {
     legacy: Option<(String, String)>,
 }
 
+/// 规范化工具批次前缀行供持久化 `prefix_key` 哈希：补齐 Gemini 缺省 `role: "user"`、
+/// 剥离中转注入的绕过占位 `thoughtSignature` 及历史轮中被剥离的调用/结果 `id`，
+/// 确保热轮释放后、跨网关或重启场景下无 ID 重试稳定命中原持久化回执而不二次生成。
+/// @param row 单条 Gemini 历史记录。@return 规范化后的历史副本。
+fn canonical_prefix_row(row: &Value) -> Value {
+    let Some(fields) = row.as_object() else {
+        return row.clone();
+    };
+    let mut normalized = fields.clone();
+    let role = normalized
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("user")
+        .to_owned();
+    normalized
+        .entry("role".to_owned())
+        .or_insert_with(|| Value::String("user".into()));
+    if let Some(parts) = normalized.get_mut("parts").and_then(Value::as_array_mut) {
+        for part in parts {
+            let Some(part_obj) = part.as_object_mut() else {
+                continue;
+            };
+            if role == "model"
+                && part_obj
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .is_some_and(|sig| {
+                        matches!(
+                            sig,
+                            "context_engineering_is_the_way_to_go"
+                                | "skip_thought_signature_validator"
+                        )
+                    })
+            {
+                part_obj.shift_remove("thoughtSignature");
+            }
+            for field in ["functionCall", "functionResponse"] {
+                if let Some(call_obj) = part_obj.get_mut(field).and_then(Value::as_object_mut) {
+                    call_obj.shift_remove("id");
+                }
+            }
+        }
+    }
+    Value::Object(normalized)
+}
+
 impl BatchKey {
     /// 基于同一调用范围记录严格身份、稳定 ID 及缺 ID 的历史别名。参数只进入缺 ID 时的前缀别名，
     /// 按 ID 命中时由形状核对工具名称。
     /// @param token 调用方。@param model 公开型号。@param prefix 原历史。@param calls 按序调用。@return 已规范化的键。
     pub(super) fn new(token: i64, model: &str, prefix: &[Value], calls: &[Value]) -> Self {
-        let prefix: Vec<_> = prefix.iter().map(SortedJson).collect();
+        let raw_prefix: Vec<_> = prefix.iter().map(SortedJson).collect();
+        let canonical_rows: Vec<_> = prefix.iter().map(canonical_prefix_row).collect();
+        let canonical_prefix: Vec<_> = canonical_rows.iter().map(SortedJson).collect();
         let empty = Value::Object(Default::default());
         let arguments: Vec<_> = calls
             .iter()
@@ -89,23 +138,26 @@ impl BatchKey {
             .collect();
         let names: Vec<_> = calls.iter().map(|call| &call["name"]).collect();
         // 别名也要能发现其他令牌持有的旧批次，严格主键才按调用人隔离。
-        let by_prefix = digest((model, &prefix, &arguments));
+        let by_prefix = digest((model, &canonical_prefix, &arguments));
+        let raw_by_prefix = digest((model, &raw_prefix, &arguments));
+        let legacy_prefix = (raw_by_prefix != by_prefix).then_some(raw_by_prefix.clone());
         // 完整调用 ID 已唯一确定原批次。客户端回写历史时会补全工具声明的默认参数（如 Edit 的
         // replace_all=false），严格身份只核对名称和 ID；缺少 ID 的旧中转仍由前缀与参数区分。
         let identity = if ids.is_some() {
-            digest((model, &prefix, &names))
+            digest((model, &raw_prefix, &names))
         } else {
             by_prefix.clone()
         };
         // 升级前登记的严格身份及形状含参数，只用于接续这些尚未过期的旧回执。
         let legacy = ids
             .is_some()
-            .then(|| (digest((token, &by_prefix, &ids)), digest(&arguments)));
+            .then(|| (digest((token, &raw_by_prefix, &ids)), digest(&arguments)));
         Self {
             exact: digest((token, &identity, &ids)),
             token,
             calls: ids.map_or_else(String::new, |ids| digest((model, ids))),
             prefix: by_prefix,
+            legacy_prefix,
             shape: digest(&names),
             followup: None,
             text_history: false,
@@ -172,6 +224,7 @@ impl BatchKey {
         let request = digest((&applied, &extensions[15]));
         Self {
             prefix,
+            legacy_prefix: None,
             exact: applied.clone(),
             token: parent.token,
             calls: format!("tui:{request}"),
@@ -194,6 +247,7 @@ impl BatchKey {
         let exact = digest(("tui_text_history", token, model, session, body));
         Self {
             prefix: exact.clone(),
+            legacy_prefix: None,
             exact,
             token,
             calls: String::new(),
@@ -213,6 +267,7 @@ impl BatchKey {
         Self {
             exact: digest((&prefix, None::<&str>)),
             prefix,
+            legacy_prefix: None,
             ..self.clone()
         }
     }
@@ -240,6 +295,7 @@ impl BatchKey {
         Self {
             exact: digest((&prefix, previous)),
             prefix,
+            legacy_prefix: None,
             token: self.token,
             calls: String::new(),
             shape: self.shape.clone(),
@@ -443,15 +499,16 @@ impl ReceiptStore {
             .legacy
             .as_ref()
             .map_or(key.exact.as_str(), |(exact, _)| exact);
+        let legacy_prefix = key.legacy_prefix.as_deref().unwrap_or("");
         let rows = sqlx::query(
             "SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,source_closed,attempt_id,body_key,phase,recovered,signature_keys,
                  COALESCE((SELECT options + builtin_claude_skills * 8 FROM agy_tool_client_extensions e WHERE e.batch_key=r.batch_key), -1) AS extension_options
              FROM agy_tool_receipts r
              WHERE expires_ms > $4 AND (batch_key IN ($1,$5) OR (call_key=$2 AND $2<>'')
-                 OR (prefix_key=$3 AND ($2='' OR call_key='')))
+                 OR ((prefix_key=$3 OR (prefix_key=$6 AND $6<>'')) AND ($2='' OR call_key='')))
              ORDER BY CASE WHEN batch_key IN ($1,$5) THEN 0 ELSE 1 END LIMIT 2",
         )
-        .bind(&key.exact).bind(&key.calls).bind(&key.prefix).bind(now_ms() as i64).bind(legacy)
+        .bind(&key.exact).bind(&key.calls).bind(&key.prefix).bind(now_ms() as i64).bind(legacy).bind(legacy_prefix)
         .fetch_all(&self.0).await.map_err(storage_error)?;
         let Some(row) = rows.first() else {
             return Ok(None);

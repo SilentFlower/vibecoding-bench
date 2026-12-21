@@ -15,12 +15,14 @@ const CLAUDE_EXPLICIT_DOMAIN: &[u8] = b"cc2api:v3:session\0";
 const GEMINI_EXPLICIT_DOMAIN: &[u8] = b"cc2api:v3:agy:session\0";
 const CLAUDE_CONTENT_DOMAIN: &[u8] = b"cc2api:v3:claude:content:1\0";
 const GEMINI_CONTENT_DOMAIN: &[u8] = b"cc2api:v3:agy:content:1\0";
+const GEMINI_HISTORY_SESSION_DOMAIN: &[u8] = b"cc2api:v3:agy:history_session:1\0";
 
 /// 入站会话的显示值及平台和令牌隔离的调度键。
 pub(super) struct RequestSession {
     original: Option<String>,
     key: Option<String>,
     shadow_key: Option<String>,
+    derived_history_key: Option<String>,
     from_content: bool,
     pub(super) source_header: Option<&'static str>,
 }
@@ -118,6 +120,7 @@ impl RequestSession {
     pub(super) fn without_binding(mut self) -> Self {
         self.key = None;
         self.shadow_key = None;
+        self.derived_history_key = None;
         self
     }
 
@@ -126,6 +129,7 @@ impl RequestSession {
     pub(super) fn without_binding_with_shadow(mut self) -> Self {
         let key = self.key.take();
         self.shadow_key = self.original.as_ref().and(key);
+        self.derived_history_key = None;
         self
     }
 
@@ -142,24 +146,31 @@ impl RequestSession {
             };
         }
 
-        Self::from_content(
-            body.get("contents")
-                .and_then(|contents| first_user_content(contents, "parts", true))
-                .and_then(|first| {
-                    content_key(
-                        GEMINI_CONTENT_DOMAIN,
-                        token_id,
-                        model,
-                        [
-                            body.get("tools"),
-                            body.pointer("/systemInstruction/parts"),
-                            Some(first),
-                        ],
-                        false,
-                    )
-                })
-                .map(|key| agy_agent_key(key, headers)),
-        )
+        let content = body
+            .get("contents")
+            .and_then(|contents| first_user_content(contents, "parts", true))
+            .and_then(|first| {
+                content_key(
+                    GEMINI_CONTENT_DOMAIN,
+                    token_id,
+                    model,
+                    [
+                        body.get("tools"),
+                        body.pointer("/systemInstruction/parts"),
+                        Some(first),
+                    ],
+                    false,
+                )
+            })
+            .map(|key| agy_agent_key(key, headers));
+        // 匿名首轮（不含首轮模型回复）绝不派生可写会话，防止同令牌不同用户共用首轮检查点导致串上下文；
+        // 第 2 轮起把首轮模型回复纳入派生哈希，保证跨用户零碰撞且第 2～N 轮恒定命中同一工作区。
+        let derived_history_key = gemini_history_session_key(token_id, model, body)
+            .map(|key| agy_agent_key(key, headers));
+        Self {
+            derived_history_key,
+            ..Self::from_content(content)
+        }
     }
 
     fn explicit(id: String, key: Option<String>) -> Self {
@@ -167,6 +178,7 @@ impl RequestSession {
             original: Some(id).filter(|id| valid_id(id)),
             key,
             shadow_key: None,
+            derived_history_key: None,
             from_content: false,
             source_header: None,
         }
@@ -177,6 +189,7 @@ impl RequestSession {
             original: None,
             key,
             shadow_key: None,
+            derived_history_key: None,
             from_content: true,
             source_header: None,
         }
@@ -190,6 +203,16 @@ impl RequestSession {
     /// 返回用于实际选号的键。@return 匿名键或空。
     pub(super) fn key(&self) -> Option<&str> {
         self.key.as_deref()
+    }
+
+    /// 返回 AGY V2 会话绑定、检查点与工具作用域使用的有效会话键。
+    /// 显式会话头优先；无显式头时仅对带首轮模型回复的多轮 Gemini 请求返回派生历史会话，
+    /// 匿名首轮返回 `None` 以彻底隔离跨用户共享检查点。
+    /// @return 有效会话作用域键或空。
+    pub(super) fn agy_effective_session(&self) -> Option<&str> {
+        self.original()
+            .and(self.key())
+            .or(self.derived_history_key.as_deref())
     }
 
     /// 返回只读影子克隆查找键（仅用于不持主会话锁的辅助轮）。@return 匿名键或空。
@@ -287,6 +310,87 @@ fn meaningful_user_block(block: &Value) -> bool {
             && !fields.contains_key("functionResponse")
             && block.get("type").and_then(Value::as_str) != Some("tool_result")
     })
+}
+
+fn gemini_history_session_key(token_id: i64, model: &str, body: &Value) -> Option<String> {
+    if model.is_empty() {
+        return None;
+    }
+    let contents = body.get("contents")?.as_array()?;
+    if contents.len() < 2 {
+        return None;
+    }
+    let first_user = first_user_content(body.get("contents")?, "parts", true)?;
+    let first_model = &contents[1];
+    if first_model.get("role").and_then(Value::as_str) != Some("model") {
+        return None;
+    }
+    let model_parts = first_model
+        .get("parts")
+        .and_then(Value::as_array)
+        .filter(|parts| !parts.is_empty())?;
+    let mut hash = Sha256::new();
+    hash.update(GEMINI_HISTORY_SESSION_DOMAIN);
+    hash.update(token_id.to_be_bytes());
+    hash_string(&mut hash, model);
+    for field in [
+        body.get("tools"),
+        body.pointer("/systemInstruction/parts"),
+        Some(first_user),
+    ] {
+        let value = field.filter(|value| match value {
+            Value::String(text) => !text.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(fields) => !fields.is_empty(),
+            _ => true,
+        });
+        hash_json(&mut hash, value.unwrap_or(&Value::Null), false);
+    }
+    hash_canonical_gemini_model_parts(&mut hash, model_parts);
+    Some(hex::encode(hash.finalize()))
+}
+
+fn hash_canonical_gemini_model_parts(hash: &mut Sha256, parts: &[Value]) {
+    hash.update(b"[");
+    for part in parts {
+        if let Some(fields) = part.as_object() {
+            hash.update(b"{");
+            let mut ordered: Vec<_> = fields.iter().collect();
+            ordered.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            for (key, value) in ordered {
+                // 忽略客户端或中转（如 new-api/pi）在回传历史时动态注入的占位绕过签名，保持多轮派生键恒定。
+                if key == "thoughtSignature"
+                    && value.as_str().is_some_and(|sig| {
+                        matches!(
+                            sig,
+                            "context_engineering_is_the_way_to_go"
+                                | "skip_thought_signature_validator"
+                        )
+                    })
+                {
+                    continue;
+                }
+                hash.update(b"k");
+                hash_string(hash, key);
+                if key == "functionCall"
+                    && let Some(call_fields) = value.as_object()
+                {
+                    // 中转可能剥离 functionCall.id；按除 id 外的完整工具名与参数计算规范摘要。
+                    hash_json_object(
+                        hash,
+                        call_fields.iter().filter(|(field, _)| *field != "id"),
+                        false,
+                    );
+                } else {
+                    hash_json(hash, value, false);
+                }
+            }
+            hash.update(b"}");
+        } else {
+            hash_json(hash, part, false);
+        }
+    }
+    hash.update(b"]");
 }
 
 fn content_key(
@@ -772,5 +876,71 @@ mod tests {
                 main_gem.key()
             );
         }
+    }
+
+    /// 核对无显式头 Gemini 匿名首轮绝不绑定共享检查点，多轮起按首轮问答派生唯一稳定会话并忽略中转改写。@return 无。
+    #[test]
+    fn gemini_derived_history_session_isolates_first_turn_and_stabilizes_multi_turn() {
+        let headers = HeaderMap::new();
+        let first_turn = json!({"contents": [{"parts": [{"text": "hi"}]}]});
+        let first = RequestSession::gemini(1, &headers, "gemini-4-neon", &first_turn);
+        assert!(first.derived().is_some());
+        assert_eq!(first.agy_effective_session(), None);
+
+        let turn2_a = json!({
+            "contents": [
+                {"parts": [{"text": "hi"}]},
+                {"role": "model", "parts": [{"functionCall": {"id": "call_1", "name": "read", "args": {"p": "a"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "call_1", "name": "read", "response": {"ok": true}}}]}
+            ]
+        });
+        let turn3_a_proxied = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "hi"}]},
+                {"role": "model", "parts": [{
+                    "functionCall": {"name": "read", "args": {"p": "a"}},
+                    "thoughtSignature": "context_engineering_is_the_way_to_go"
+                }]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "read", "response": {"ok": true}}}]},
+                {"role": "model", "parts": [{"text": "done"}]},
+                {"role": "user", "parts": [{"text": "next"}]}
+            ]
+        });
+        let turn2_b = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "hi"}]},
+                {"role": "model", "parts": [{"text": "different reply for user B"}]},
+                {"role": "user", "parts": [{"text": "continue"}]}
+            ]
+        });
+        let s2_a = RequestSession::gemini(1, &headers, "gemini-4-neon", &turn2_a);
+        let s3_a = RequestSession::gemini(1, &headers, "gemini-4-neon", &turn3_a_proxied);
+        let s2_b = RequestSession::gemini(1, &headers, "gemini-4-neon", &turn2_b);
+        let s2_a_other_token = RequestSession::gemini(2, &headers, "gemini-4-neon", &turn2_a);
+        let s2_a_other_model = RequestSession::gemini(1, &headers, "gemini-4-hydrogen", &turn2_a);
+
+        assert_eq!(s2_a.agy_effective_session().map(str::len), Some(64));
+        assert_eq!(s2_a.agy_effective_session(), s3_a.agy_effective_session());
+        assert_ne!(s2_a.agy_effective_session(), s2_b.agy_effective_session());
+        assert_ne!(
+            s2_a.agy_effective_session(),
+            s2_a_other_token.agy_effective_session()
+        );
+        assert_ne!(
+            s2_a.agy_effective_session(),
+            s2_a_other_model.agy_effective_session()
+        );
+        assert_eq!(
+            RequestSession::gemini(1, &headers, "gemini-4-neon", &turn2_a)
+                .without_binding()
+                .agy_effective_session(),
+            None
+        );
+
+        let mut explicit_headers = HeaderMap::new();
+        explicit_headers.insert(SESSION_HEADER, "sess-1".parse().unwrap());
+        let explicit = RequestSession::gemini(1, &explicit_headers, "gemini-4-neon", &first_turn);
+        assert_eq!(explicit.agy_effective_session(), explicit.key());
+        assert!(explicit.agy_effective_session().is_some());
     }
 }

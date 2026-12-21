@@ -12,6 +12,15 @@ from .models import valid_model_mapping
 from .system_prompt import NATIVE_DEFAULT_SOURCE, default_policy, prepare_system
 
 BYPASS_SIGNATURE='context_engineering_is_the_way_to_go'
+IGNORED_BUILTIN_TOOLS = frozenset({
+    'googleSearch',
+    'google_search',
+    'googleSearchRetrieval',
+    'urlContext',
+    'url_context',
+    'codeExecution',
+    'code_execution',
+})
 SAFETY_CATEGORIES={'HARM_CATEGORY_HARASSMENT','HARM_CATEGORY_HATE_SPEECH','HARM_CATEGORY_SEXUALLY_EXPLICIT','HARM_CATEGORY_DANGEROUS_CONTENT'}
 LEGACY_TOOL_ID = re.compile(r'call_[0-9]+')
 LEGACY_SHORT_ID = re.compile(r'[0-9A-Za-z]{8}')
@@ -50,12 +59,19 @@ def encode(value):
     return json.dumps(value,ensure_ascii=False,separators=(',',':'))
 
 
-def definitions(body, changes, allowed=None):
-    """读取普通函数声明。@param body Gemini 请求。@param changes schema 账本。@param allowed 本轮可见的原名集合。@return 工具定义。"""
+def definitions(body, changes, allowed=None, notices=None):
+    """读取普通函数声明。@param body Gemini 请求。@param changes schema 账本。
+    @param allowed 本轮可见的原名集合。@param notices 可选兼容性说明账本。@return 工具定义。
+    """
     result=[];locations=[];groups=body.get('tools',[])
     if not isinstance(groups,list):raise InputError('invalid_gemini_tools')
     for i,group in enumerate(groups):
-        path='/body/tools/'+str(i);checked_fields(group,{'functionDeclarations'},path)
+        path='/body/tools/'+str(i);checked_fields(group,{'functionDeclarations'} | IGNORED_BUILTIN_TOOLS,path)
+        for builtin_key in sorted(IGNORED_BUILTIN_TOOLS & set(group)):
+            if not isinstance(group[builtin_key], dict):
+                raise InputError('invalid_gemini_object:' + path + '/' + builtin_key, field=path)
+            if notices is not None:
+                notices.append({'field': 'tools.' + builtin_key, 'policy': 'ignored_builtin_tool'})
         values=group.get('functionDeclarations',[])
         if not isinstance(values,list):raise InputError('invalid_function_declarations:'+path, field=path+'/functionDeclarations')
         for j,value in enumerate(values):
@@ -71,7 +87,7 @@ def definitions(body, changes, allowed=None):
                 raise InputError('conflicting_function_schema:'+location, field=location)
             schema_field = location + ('/parametersJsonSchema' if 'parametersJsonSchema' in value else '/parameters')
             schema=value.get('parametersJsonSchema',value.get('parameters',{'type':'object','properties':{}}))
-            if schema=={}:
+            if schema is None or schema=={}:
                 schema={'type':'object','properties':{}}
                 changes.append({'path':location+'/parameters','action':'empty_function_parameters_as_object'})
             if (value.get('name')=='web_search' and isinstance(schema,dict)
@@ -411,7 +427,7 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
     if type(native_safety) is not bool:raise InputError('invalid_safety_policy')
     full_egress=raw.get('full_egress',False)
     if type(full_egress) is not bool:raise InputError('invalid_capture_policy')
-    changes=[];notices=[];declared=definitions(body,changes)
+    changes=[];notices=[];declared=definitions(body,changes,notices=notices)
     policy = raw.get('system_prompt_policy', default_policy())
     submitted, contents, report, _ = prepare_system(system_instruction(body), body.get('contents'), policy)
     if 'systemInstruction' not in body:
@@ -449,9 +465,26 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
             notices.append({'field':'safetySettings','policy':'native_completion_mapping','native_field':'disableSafetyFiltering','native_wire_categories':['HARM_CATEGORY_DANGEROUS_CONTENT'],'requested_categories':sorted(categories)})
     if 'toolConfig' in body:
         cfg=body['toolConfig'];checked_fields(cfg,{'functionCallingConfig'},'/body/toolConfig')
-        fn=cfg.get('functionCallingConfig',{});checked_fields(fn,{'mode'},'/body/toolConfig/functionCallingConfig')
-        if fn.get('mode','AUTO')=='NONE':declared=[]
-        elif fn.get('mode','AUTO') not in ('AUTO','MODE_UNSPECIFIED','VALIDATED'):raise InputError('unsupported_gemini_tool_mode')
+        fn=cfg.get('functionCallingConfig',{});checked_fields(fn,{'mode','allowedFunctionNames'},'/body/toolConfig/functionCallingConfig')
+        mode = fn.get('mode', 'AUTO')
+        if mode == 'NONE':
+            declared = []
+        elif mode not in ('AUTO', 'MODE_UNSPECIFIED', 'VALIDATED', 'ANY'):
+            raise InputError('unsupported_gemini_tool_mode', field='/body/toolConfig/functionCallingConfig/mode')
+        else:
+            if mode == 'ANY':
+                notices.append({'field': 'toolConfig.functionCallingConfig.mode', 'policy': 'downgraded_any_to_auto'})
+            allowed = fn.get('allowedFunctionNames')
+            if allowed is not None:
+                if not isinstance(allowed, list) or not all(isinstance(name, str) for name in allowed):
+                    raise InputError('unsupported_gemini_tool_mode', field='/body/toolConfig/functionCallingConfig/allowedFunctionNames')
+                if allowed == []:
+                    declared = []
+                else:
+                    names = set(allowed)
+                    declared = [item for item in declared if item['name'] in names]
+                    if names != {item['name'] for item in declared}:
+                        raise InputError('unsupported_gemini_tool_mode', field='/body/toolConfig/functionCallingConfig/allowedFunctionNames')
     if declared:
         # 现有 new-api 会丢弃历史函数 ID；请求单工具生成可避免同名并发结果错配。
         completion['disableParallelToolCalls']=True
