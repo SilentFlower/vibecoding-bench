@@ -413,7 +413,8 @@ class HostDeployment:
             fingerprint = (control['Config'].get('Labels') or {}).get(PROJECT_LIBRARY_FINGERPRINT)
             self._prepare_project_library(binding, control['Id'], fingerprint=fingerprint,
                 original_control=original_control)
-        self._ensure_local_cli_preloaded(images, label_owner=release['release'])
+        label_owner = release.get('release') or (selection.get('control') or {}).get('release') or 'local-prepare'
+        self._ensure_local_cli_preloaded(images, label_owner=label_owner)
         return {role: images[role]['Id'] for role in ROLES}
 
     def verify_prepared(self, release: dict, selection: dict, folder: Path, *,
@@ -437,7 +438,8 @@ class HostDeployment:
             binding = self._project_library_binding(selection['control'], images['control'])
             if binding:
                 self._prepared_project_library(binding)
-            self._ensure_local_cli_preloaded(images, label_owner=release['release'])
+            label_owner = release.get('release') or (selection.get('control') or {}).get('release') or 'local-prepare'
+            self._ensure_local_cli_preloaded(images, label_owner=label_owner)
         except CliVersionPrepareError:
             raise
         except (OSError, ValueError, RuntimeError) as error:
