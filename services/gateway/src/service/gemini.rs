@@ -2625,12 +2625,16 @@ fn messages_prefix_parts(rows: &[Value]) -> impl Iterator<Item = (bool, &Value)>
     })
 }
 
-/// 识别 Gemini 中转/客户端（如 `new-api`、`pi`）在原调用无签名时注入的占位绕过签名。
+/// 识别 Gemini 中转/客户端（如 `new-api`、`pi`、Go `google-genai-sdk` / AGY CLI）在原调用无签名时注入的占位绕过签名。
+/// Go SDK 的 `Part.ThoughtSignature` 为 `[]byte`，序列化后呈 base64 形态，因此同时兼容明文与标准 base64 编码。
 /// @param value 入站 `thoughtSignature` 原文。@return 属于已知占位签名时为真。
-fn is_gemini_bypass_signature(value: &str) -> bool {
+pub(super) fn is_gemini_bypass_signature(value: &str) -> bool {
     matches!(
         value,
-        "context_engineering_is_the_way_to_go" | "skip_thought_signature_validator"
+        "context_engineering_is_the_way_to_go"
+            | "skip_thought_signature_validator"
+            | "Y29udGV4dF9lbmdpbmVlcmluZ19pc190aGVfd2F5X3RvX2dv"
+            | "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="
     )
 }
 
@@ -4314,21 +4318,23 @@ pub async fn generate(
         .await
 }
 
-/// 将 Gemini 旧式客户端（含 `new-api`/部分 SDK）发送的合法 `role: "function"` 工具结果条目归一化为 `role: "user"`。
-/// 仅当 `parts` 非空且全部为纯 `functionResponse` 对象时改写；不在此提前补齐缺省 `role`，
-/// 以保留升级前存量省略 `role` 回执的 `legacy_prefix` 查找能力（新回执由 `BatchKey` 规范化 `prefix_key` 统一）。
+/// 将 Gemini 入口合法的纯 `functionResponse` 工具结果条目归一化为 `role: "user"`：
+/// - 兼容旧式客户端（含 `new-api`/部分 SDK）发送的 `role: "function"`；
+/// - 兼容 AGY CLI（Go `google-genai-sdk`）紧跟在含 `functionCall` 的 `model` 轮之后发送的 `role: "model"` 纯 `functionResponse` 条目。
+/// 仅当 `parts` 非空且全部为纯 `functionResponse` 对象时改写；无前置 `functionCall` 的孤立 `role: "model"` 或混杂分片保持原样交由后续 400 拒绝；
+/// 不在此提前补齐缺省 `role`，以保留升级前存量省略 `role` 回执的 `legacy_prefix` 查找能力（新回执由 `BatchKey` 规范化 `prefix_key` 统一）。
 /// @param body 已解析的入站 Gemini JSON 正文。@return 无。
 fn normalize_gemini_function_roles(body: &mut Value) {
     let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
         return;
     };
+    let mut expecting_function_response = false;
     for content in contents {
         let Some(obj) = content.as_object_mut() else {
+            expecting_function_response = false;
             continue;
         };
-        if obj.get("role").and_then(Value::as_str) != Some("function") {
-            continue;
-        }
+        let role = obj.get("role").and_then(Value::as_str);
         let all_function_responses = obj
             .get("parts")
             .and_then(Value::as_array)
@@ -4341,9 +4347,28 @@ fn normalize_gemini_function_roles(body: &mut Value) {
                         })
                     })
             });
-        if all_function_responses {
+        // 允许纯 functionResponse 的 role="function" 或紧跟工具调用窗口内的 role="model" 归一为 "user"。
+        if all_function_responses
+            && (role == Some("function") || (role == Some("model") && expecting_function_response))
+        {
             obj.insert("role".to_owned(), json!("user"));
+            continue;
         }
+        // 已是 user/缺省 role 的纯 functionResponse 行保持在工具结果窗口内，兼容并行结果拆分多条的场景。
+        if all_function_responses && matches!(role, None | Some("user")) {
+            continue;
+        }
+        // 仅当 model 轮含 functionCall 且不含 functionResponse 时，为后续条目开启工具结果归并窗口。
+        expecting_function_response = role == Some("model")
+            && obj
+                .get("parts")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| {
+                    parts.iter().any(|part| part.get("functionCall").is_some())
+                        && parts
+                            .iter()
+                            .all(|part| part.get("functionResponse").is_none())
+                });
     }
 }
 
@@ -17158,8 +17183,10 @@ fn gemini_native_with_extensions_preserves_system_instruction_and_keeps_full_bod
     assert_ne!(key_a, key_b);
 }
 
-/// 核对 Gemini 入口 `role: "function"` 单一权威归一化：纯 `functionResponse` 转为 `"user"` 并可正常配对，
-/// 混合文本/空分片或 `role: "model"` 放 `functionResponse` 继续 400 拒绝（P1-5）。
+/// 核对 Gemini 入口工具结果角色归一化：
+/// - `role: "function"` 纯 `functionResponse` 转为 `"user"`；
+/// - 紧跟含 `functionCall` 的 `model` 轮之后的 `role: "model"` 纯 `functionResponse`（AGY CLI / Go SDK 形态，含单条、并行多条与多轮历史）转为 `"user"` 并可正常配对；
+/// - 混合文本/空分片、无前置 `functionCall`、前轮为纯文本 `model`、或中间夹杂用户文本的错位 `role: "model"` 继续保持原样交由后续 400 拒绝（P1-5）。
 /// @return 无。
 #[cfg(test)]
 #[test]
@@ -17179,7 +17206,35 @@ fn gemini_role_function_ingress_normalization_and_invalid_rejection() {
     assert_eq!(batch.responses.len(), 1);
     assert!(batch.pair(&batch.calls).is_some());
 
-    // 混合文本与 functionResponse 的非法 role="function" 不应被归一化，ToolBatch::read 必须 400 拒绝。
+    // AGY CLI（Go google-genai-sdk）在 functionCall 之后以 role="model" 回传纯 functionResponse（含单轮、并行拆分与多轮历史）。
+    let mut agy_cli_multi_turn = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "先查 A 再查 B"}]},
+            {"role": "model", "parts": [
+                {"text": "先查 A"},
+                {"functionCall": {"id": "call_1", "name": "lookup", "args": {"k": "a"}}, "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="}
+            ]},
+            {"role": "model", "parts": [{"functionResponse": {"id": "call_1", "name": "lookup", "response": {"ok": true}}}]},
+            {"role": "model", "parts": [{"text": "已拿到 A，继续并发查 B 和 C"},
+                {"functionCall": {"id": "call_2", "name": "lookup", "args": {"k": "b"}}},
+                {"functionCall": {"id": "call_3", "name": "lookup", "args": {"k": "c"}}}
+            ]},
+            {"role": "model", "parts": [{"functionResponse": {"id": "call_2", "name": "lookup", "response": {"ok": true}}}]},
+            {"role": "model", "parts": [{"functionResponse": {"id": "call_3", "name": "lookup", "response": {"ok": true}}}]}
+        ]
+    });
+    normalize_gemini_function_roles(&mut agy_cli_multi_turn);
+    assert_eq!(agy_cli_multi_turn["contents"][1]["role"], "model");
+    assert_eq!(agy_cli_multi_turn["contents"][2]["role"], "user");
+    assert_eq!(agy_cli_multi_turn["contents"][3]["role"], "model");
+    assert_eq!(agy_cli_multi_turn["contents"][4]["role"], "user");
+    assert_eq!(agy_cli_multi_turn["contents"][5]["role"], "user");
+    let cli_batch = ToolBatch::read(&agy_cli_multi_turn).unwrap().unwrap();
+    assert_eq!(cli_batch.model_index, 3);
+    assert_eq!(cli_batch.responses.len(), 2);
+    assert!(cli_batch.pair(&cli_batch.calls).is_some());
+
+    // 混合文本与 functionResponse 的非法 role="function" / role="model" 不应被归一化。
     let mut mixed = json!({
         "contents": [
             {"role": "user", "parts": [{"text": "请查询"}]},
@@ -17194,7 +17249,21 @@ fn gemini_role_function_ingress_normalization_and_invalid_rejection() {
     assert_eq!(mixed["contents"][2]["role"], "function");
     assert!(ToolBatch::read(&mixed).is_err());
 
-    // 空 parts 的 role="function" 与错位的 role="model" 放 functionResponse 均保持拒绝。
+    let mut mixed_model = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "请查询"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {}}}]},
+            {"role": "model", "parts": [
+                {"functionResponse": {"name": "lookup", "response": {"ok": true}}},
+                {"text": "非法混合文本"}
+            ]}
+        ]
+    });
+    normalize_gemini_function_roles(&mut mixed_model);
+    assert_eq!(mixed_model["contents"][2]["role"], "model");
+    assert!(ToolBatch::read(&mixed_model).unwrap().is_none());
+
+    // 空 parts 的 role="function" 与 role="model" 均保持拒绝。
     let mut empty = json!({
         "contents": [
             {"role": "user", "parts": [{"text": "请查询"}]},
@@ -17206,6 +17275,18 @@ fn gemini_role_function_ingress_normalization_and_invalid_rejection() {
     assert_eq!(empty["contents"][2]["role"], "function");
     assert!(ToolBatch::read(&empty).is_err());
 
+    let mut empty_model = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "请查询"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {}}}]},
+            {"role": "model", "parts": []}
+        ]
+    });
+    normalize_gemini_function_roles(&mut empty_model);
+    assert_eq!(empty_model["contents"][2]["role"], "model");
+    assert!(ToolBatch::read(&empty_model).unwrap().is_none());
+
+    // 无前置 functionCall、前轮为纯文本 model、或中间夹杂用户文本时，role="model" 的 functionResponse 不得被误归一化。
     let mut wrong_model = json!({
         "contents": [
             {"role": "user", "parts": [{"text": "请查询"}]},
@@ -17214,8 +17295,30 @@ fn gemini_role_function_ingress_normalization_and_invalid_rejection() {
     });
     normalize_gemini_function_roles(&mut wrong_model);
     assert_eq!(wrong_model["contents"][1]["role"], "model");
-    // 错位在 model 行上的 functionResponse 不会被误归一化为 user，也不得被识别为合法工具批次（后续由 V2 运行时 400 拒绝）。
     assert!(ToolBatch::read(&wrong_model).unwrap().is_none());
+
+    let mut after_text_model = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "请查询"}]},
+            {"role": "model", "parts": [{"text": "纯文本回复"}]},
+            {"role": "model", "parts": [{"functionResponse": {"name": "lookup", "response": {"ok": true}}}]}
+        ]
+    });
+    normalize_gemini_function_roles(&mut after_text_model);
+    assert_eq!(after_text_model["contents"][2]["role"], "model");
+    assert!(ToolBatch::read(&after_text_model).unwrap().is_none());
+
+    let mut interrupted_by_user = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "请查询"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {}}}]},
+            {"role": "user", "parts": [{"text": "打断的普通文本"}]},
+            {"role": "model", "parts": [{"functionResponse": {"name": "lookup", "response": {"ok": true}}}]}
+        ]
+    });
+    normalize_gemini_function_roles(&mut interrupted_by_user);
+    assert_eq!(interrupted_by_user["contents"][3]["role"], "model");
+    assert!(ToolBatch::read(&interrupted_by_user).unwrap().is_none());
 }
 
 /// 核对 Gemini 工具续轮在无 ID 中转 + 占位绕过签名下直接走原批次热认领（非冷分叉，P1-1）、
@@ -17229,10 +17332,12 @@ async fn gemini_continuation_idless_bypass_signature_hot_claim_parked_resume_and
     let model = "gemini-synthetic";
     let deadline = Instant::now() + Duration::from_secs(120);
 
-    // 1. 显式会话热续轮：带原生 ID 登记的 V2 工具轮，客户端剥离双侧 ID + 注入两种占位签名 + 补齐缺省 role="user"。
+    // 1. 显式会话热续轮：带原生 ID 登记的 V2 工具轮，客户端剥离双侧 ID + 注入明文/base64 占位签名 + 补齐缺省 role="user"。
     for bypass_sig in [
         "context_engineering_is_the_way_to_go",
         "skip_thought_signature_validator",
+        "Y29udGV4dF9lbmdpbmVlcmluZ19pc190aGVfd2F5X3RvX2dv",
+        "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=",
     ] {
         let (service, token, mut turn, _) = side_query_tool_turn_fixture().await;
         turn.contents = json!([{"parts": [{"text": "请读取资料"}]}]);
@@ -17304,6 +17409,98 @@ async fn gemini_continuation_idless_bypass_signature_hot_claim_parked_resume_and
         assert_eq!(
             proxied_backfill["contents"][1]["parts"][0]["thoughtSignature"],
             bypass_sig
+        );
+    }
+
+    // 1b. AGY CLI 真包形态：保留原生 ID + Go SDK base64 占位签名 + role="model" 纯 functionResponse，
+    // 经 normalize_gemini_function_roles 后在匿名首轮派生作用域下直接热认领并剥离占位签名。
+    {
+        let (service, token, mut turn, _) = side_query_tool_turn_fixture().await;
+        turn.contents = json!([{"role": "user", "parts": [{"text": "今天是什么好日子"}]}]);
+        turn.calls = vec![json!({
+            "id": "call_6980662901510011336",
+            "name": "search_web",
+            "args": {"query": "2026年12月22日"}
+        })];
+        turn.call_signatures = vec![None];
+        turn.strict_signatures = true;
+        turn.tui_revision = Some("r".repeat(64));
+        turn.session_scope = None;
+        let orig_key = BatchKey::new(
+            token.id,
+            model,
+            turn.contents.as_array().unwrap(),
+            &turn.calls,
+        );
+        let orig_receipt = Receipt::new(
+            &orig_key,
+            turn.account.id,
+            tool_scope(true, None),
+            Some("src-agy-cli-hot"),
+            vec![None],
+        );
+        assert!(service.receipts.insert(&orig_key, &orig_receipt).await.unwrap());
+        service.registry().turns.insert("src-agy-cli-hot".into(), turn);
+
+        let mut agy_cli_backfill = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "今天是什么好日子"}]},
+                {"role": "model", "parts": [
+                    {"text": "我先帮你查一下。"},
+                    {
+                        "functionCall": {
+                            "id": "call_6980662901510011336",
+                            "name": "search_web",
+                            "args": {"query": "2026年12月22日"}
+                        },
+                        "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="
+                    }
+                ]},
+                {"role": "model", "parts": [{
+                    "functionResponse": {
+                        "id": "call_6980662901510011336",
+                        "name": "search_web",
+                        "response": {"output": "冬至"}
+                    }
+                }]}
+            ]
+        });
+        normalize_gemini_function_roles(&mut agy_cli_backfill);
+        let derived = RequestSession::gemini(token.id, &HeaderMap::new(), model, &agy_cli_backfill);
+        let allow_unbound_origin =
+            derived.original().and(derived.key()).is_none() && derived.agy_effective_session().is_some();
+        assert!(allow_unbound_origin);
+        let Some(Continuation::Generate(_, _, claim)) = service
+            .continuation_with_scope(
+                &token,
+                model,
+                &agy_cli_backfill,
+                &[],
+                derived.agy_effective_session(),
+                ResponseProtocol::Gemini,
+                false,
+                "req-agy-cli-hot",
+                deadline,
+                None,
+                allow_unbound_origin,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("AGY CLI role=\"model\" 纯 functionResponse + base64 占位签名应直接热认领 Continuation::Generate");
+        };
+        assert_eq!(claim.receipt.key, orig_key.exact);
+        assert!(!claim.history_only);
+        assert!(!claim.independent_history);
+        let runtime = claim
+            .runtime_contents
+            .as_deref()
+            .expect("带 base64 占位签名必须构造剥离后的 runtime_contents");
+        assert!(runtime[1]["parts"][1].get("thoughtSignature").is_none());
+        assert_eq!(runtime[2]["role"], "user");
+        assert_eq!(
+            runtime[2]["parts"][0]["functionResponse"]["id"],
+            "call_6980662901510011336"
         );
     }
 

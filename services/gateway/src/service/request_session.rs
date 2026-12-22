@@ -2,6 +2,7 @@ use axum::http::HeaderMap;
 use serde_json::{Number, Value};
 use sha2::{Digest, Sha256};
 
+use crate::service::gemini::is_gemini_bypass_signature;
 use crate::service::rewriter::extract_session_id_from_body;
 
 pub(super) const SESSION_HEADER: &str = "x-session-id";
@@ -358,15 +359,9 @@ fn hash_canonical_gemini_model_parts(hash: &mut Sha256, parts: &[Value]) {
             let mut ordered: Vec<_> = fields.iter().collect();
             ordered.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
             for (key, value) in ordered {
-                // 忽略客户端或中转（如 new-api/pi）在回传历史时动态注入的占位绕过签名，保持多轮派生键恒定。
+                // 忽略客户端或中转（如 new-api/pi/AGY CLI）在回传历史时动态注入的占位绕过签名，保持多轮派生键恒定。
                 if key == "thoughtSignature"
-                    && value.as_str().is_some_and(|sig| {
-                        matches!(
-                            sig,
-                            "context_engineering_is_the_way_to_go"
-                                | "skip_thought_signature_validator"
-                        )
-                    })
+                    && value.as_str().is_some_and(is_gemini_bypass_signature)
                 {
                     continue;
                 }
@@ -906,6 +901,18 @@ mod tests {
                 {"role": "user", "parts": [{"text": "next"}]}
             ]
         });
+        let turn3_a_base64_bypass = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "hi"}]},
+                {"role": "model", "parts": [{
+                    "functionCall": {"id": "call_1", "name": "read", "args": {"p": "a"}},
+                    "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="
+                }]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "call_1", "name": "read", "response": {"ok": true}}}]},
+                {"role": "model", "parts": [{"text": "done"}]},
+                {"role": "user", "parts": [{"text": "next"}]}
+            ]
+        });
         let turn2_b = json!({
             "contents": [
                 {"role": "user", "parts": [{"text": "hi"}]},
@@ -915,12 +922,14 @@ mod tests {
         });
         let s2_a = RequestSession::gemini(1, &headers, "gemini-4-neon", &turn2_a);
         let s3_a = RequestSession::gemini(1, &headers, "gemini-4-neon", &turn3_a_proxied);
+        let s3_a_b64 = RequestSession::gemini(1, &headers, "gemini-4-neon", &turn3_a_base64_bypass);
         let s2_b = RequestSession::gemini(1, &headers, "gemini-4-neon", &turn2_b);
         let s2_a_other_token = RequestSession::gemini(2, &headers, "gemini-4-neon", &turn2_a);
         let s2_a_other_model = RequestSession::gemini(1, &headers, "gemini-4-hydrogen", &turn2_a);
 
         assert_eq!(s2_a.agy_effective_session().map(str::len), Some(64));
         assert_eq!(s2_a.agy_effective_session(), s3_a.agy_effective_session());
+        assert_eq!(s2_a.agy_effective_session(), s3_a_b64.agy_effective_session());
         assert_ne!(s2_a.agy_effective_session(), s2_b.agy_effective_session());
         assert_ne!(
             s2_a.agy_effective_session(),

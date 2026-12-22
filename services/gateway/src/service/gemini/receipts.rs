@@ -94,13 +94,7 @@ fn canonical_prefix_row(row: &Value) -> Value {
                 && part_obj
                     .get("thoughtSignature")
                     .and_then(Value::as_str)
-                    .is_some_and(|sig| {
-                        matches!(
-                            sig,
-                            "context_engineering_is_the_way_to_go"
-                                | "skip_thought_signature_validator"
-                        )
-                    })
+                    .is_some_and(super::is_gemini_bypass_signature)
             {
                 part_obj.shift_remove("thoughtSignature");
             }
