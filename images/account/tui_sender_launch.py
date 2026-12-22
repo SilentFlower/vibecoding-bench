@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from runtime_files import atomic_json, atomic_text, directory_fd, private_directory
+import tui_direct_version
 from tui_direct_version import DIRECT_CLI_SHA256, DIRECT_CLI_VERSION
 from tui_messages import (
     BODY_LIMIT, MODEL_PROTOCOL_HEADERS, OAUTH_FILE_LIMIT,
@@ -33,8 +34,12 @@ import tui_workspace_launch
 
 
 VERSION = "2.1.293"
-# 上一版已签 Mod 继续用于已有管理员明确发布的策略。发行自动策略核对本批钩子。
-_PREVIOUS_MANAGED_DIRECT_HOOK = "ec3ed74088d5a767696c1d0106588f1ee24ebf39ae789cc04cc918f17b8bc8f8"
+PRELOAD_CLI_VERSIONS = frozenset({"2.1.293", "2.1.321"})
+# 上两版已签 Mod 继续用于已有管理员明确发布的策略（仅 2.1.293/2.1.321）；发行自动策略核对本批钩子。
+_PREVIOUS_MANAGED_DIRECT_HOOKS = frozenset({
+    "ec3ed74088d5a767696c1d0106588f1ee24ebf39ae789cc04cc918f17b8bc8f8",
+    "23dd5b6f87a69fe8786a0e7e140bae35288dd0d733e9679fe33bec27f3f96280",
+})
 PROGRAM_SHA256 = "8968405e26db478af44eabc4635ab5ca557057b702a54460a59c13e1b253e978"
 INSTALL = Path("/cli") / VERSION
 STORAGE = Path("/native")
@@ -44,7 +49,8 @@ LOCAL_PROVIDER = Path("/run/v3/tui-local-provider.json")
 _OAUTH_FILE_NAME = ".credentials.json"
 ACCOUNT_ORIGIN = "https://api.anthropic.com"
 _program_lock = Lock()
-_verified_program = None
+# 按安装版本各自缓存已核验的只读 inode 身份，避免多版本就绪探测相互驱逐导致重复重算大文件 SHA256。
+_verified_program: dict[str, tuple] | None = None
 _SECOND_NS = 1_000_000_000
 _MAX_RETRY_SECONDS = (1 << 64) - 1
 
@@ -74,22 +80,35 @@ def _program_receipt(install: Path, legacy_sha: str) -> str:
 
 
 
-def _verify_inode(identity: tuple, descriptor: int, expected: str) -> None:
+def _verify_inode(version: str, identity: tuple, descriptor: int, expected: str) -> None:
     global _verified_program
-    # 多个准备线程的 FD 编号各异。同一已核验的只读 inode 只读一次固定版本程序。
+    # 多个准备线程的 FD 编号各异。同一版本已核验的只读 inode 只计算一次 SHA256。
     with _program_lock:
-        if identity == _verified_program:
+        if isinstance(_verified_program, dict) and _verified_program.get(version) == identity:
             return
         with os.fdopen(os.dup(descriptor), "rb") as stream:
             if file_digest(stream, "sha256").hexdigest() != expected:
                 raise ValueError("账号受管 CLI 摘要与安装回执不符")
-        _verified_program = identity
+        if not isinstance(_verified_program, dict) or (len(_verified_program) >= 8 and version not in _verified_program):
+            _verified_program = {}
+        _verified_program[version] = identity
+
+
+def _direct_cli_versions() -> dict[str, str]:
+    versions = getattr(tui_direct_version, "DIRECT_CLI_VERSIONS", None)
+    table = dict(versions) if isinstance(versions, dict) else {}
+    # 兼容旧宿主镜像（缺少 DIRECT_CLI_VERSIONS）以及测试对主版本常量的定向替换。
+    table[DIRECT_CLI_VERSION] = DIRECT_CLI_SHA256
+    return table
 
 
 def _program_install(version=None) -> tuple[Path, str]:
     if direct_model_enabled():
-        if version in (None, DIRECT_CLI_VERSION):
-            return INSTALL.with_name(DIRECT_CLI_VERSION), DIRECT_CLI_SHA256
+        versions = _direct_cli_versions()
+        if version is None:
+            return INSTALL.with_name(DIRECT_CLI_VERSION), versions[DIRECT_CLI_VERSION]
+        if version in versions:
+            return INSTALL.with_name(version), versions[version]
         if version != VERSION:
             raise ValueError("V2 CLI 版本不在本发行中")
     return INSTALL, PROGRAM_SHA256
@@ -99,6 +118,40 @@ def configured_cli_version() -> str:
     """读取启动器选定的安装版本。@return 与实际启动使用相同的版本号。"""
     install, _ = _program_install()
     return install.name
+
+
+def _current_direct_hook_sha256() -> str:
+    engine = Path(__file__).with_name("tui-direct-mod") / "hooks/engine.js"
+    return sha256(engine.read_bytes()).hexdigest()
+
+
+def supported_cli_versions() -> tuple[str, ...]:
+    """探测当前账号容器已核验就绪且策略兼容的官方 CLI 版本集合。@return 可供协商的版本元组。"""
+    if not direct_model_enabled():
+        return (VERSION,)
+    candidates = [VERSION]
+    for version in _direct_cli_versions():
+        if version not in candidates:
+            candidates.append(version)
+    has_current_hook = False
+    try:
+        config = _sender_config()
+        _check_direct_policy(config)
+        policy = config.get("tui_managed_policy") or {}
+        has_current_hook = policy.get("direct_hook_sha256") == _current_direct_hook_sha256()
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        has_current_hook = False
+    ready = []
+    for version in candidates:
+        # 2.1.354 需要支持 /v1/messages/ 尾斜杠的新版托管 engine.js，旧管理员钩子容器不得宣告 354。
+        if version not in PRELOAD_CLI_VERSIONS and not has_current_hook:
+            continue
+        try:
+            with _open_program(version):
+                ready.append(version)
+        except (OSError, ValueError):
+            continue
+    return tuple(ready)
 
 
 @contextmanager
@@ -114,7 +167,8 @@ def _open_program(version=None):
         info = os.fstat(stream.fileno())
         if not S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise ValueError("官方 CLI 文件归属或权限不符")
-        _verify_inode((info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size, expected), stream.fileno(), expected)
+        _verify_inode(install.name, (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size, expected),
+                      stream.fileno(), expected)
         yield path, stream.fileno()
 
 
@@ -244,13 +298,12 @@ def _sender_config():
     return json.loads(_sender_config_path().read_bytes())
 
 
-def _check_direct_policy(config):
+def _check_direct_policy(config, *, require_current_hook: bool = False):
     policy = config.get("tui_managed_policy") or {}
     binding = config["binding"]
-    engine = Path(__file__).with_name("tui-direct-mod") / "hooks/engine.js"
-    allowed_hooks = {sha256(engine.read_bytes()).hexdigest()}
-    if not policy.get('release_bundle'):
-        allowed_hooks.add(_PREVIOUS_MANAGED_DIRECT_HOOK)
+    allowed_hooks = {_current_direct_hook_sha256()}
+    if not require_current_hook and not policy.get('release_bundle'):
+        allowed_hooks.update(_PREVIOUS_MANAGED_DIRECT_HOOKS)
     if (config.get("tui_direct") is not True or not _managed_policy_enabled()
             or any(policy.get(key) != binding[key] for key in ('account_id', 'environment_id'))
             or not policy.get("managed_order") or policy.get("direct_hook_sha256") not in allowed_hooks):
@@ -569,6 +622,7 @@ def launch_session(
     model_endpoint: tuple[str, str] | None = None,
     oauth_file: bool = False,
     transport_bearer: str | None = None,
+    otlp_bearer: str | None = None,
     prepare_history=None,
     media_fd: int | None = None,
     recover_incomplete_history: bool = False,
@@ -587,6 +641,7 @@ def launch_session(
     @param model_endpoint 会话本机代理入口或隔离开发端点与口令。
     @param oauth_file 是否启用独占账号刷新与完整文件。
     @param transport_bearer 启动器生成的 293 进程级传输回执权限。
+    @param otlp_bearer 可选，无 preload 版本使用的本机 OTLP 日志回调口令。
     @param prepare_history 可选，同一会话的外部历史导入函数。
     @param media_fd 可选，本会话私有图像暂存目录的 O_PATH 描述符。
     @param recover_incomplete_history 仅旧工具账本已核对原回执时，允许为缺少主轮的原档另开 CLI。
@@ -603,7 +658,9 @@ def launch_session(
         config, _ = _bound_sender(reservation, _sender_config())
         if not direct_model_enabled():
             raise ValueError("受管账号需要已授权的 CLI 直发")
-        _check_direct_policy(config)
+        cli_version = reservation.get("cli_version") or configured_cli_version()
+        uses_preload = cli_version in PRELOAD_CLI_VERSIONS
+        _check_direct_policy(config, require_current_hook=not uses_preload)
         managed_guard = ["--managed-policy"]
         target = urlsplit(model_endpoint[0] if model_endpoint is not None else "")
         if (target.scheme != "http" or target.hostname != "127.0.0.1" or target.port is None
@@ -618,12 +675,28 @@ def launch_session(
             "FLOWER_TUI_DIRECT_BINDING": str(config_dir / "flower-direct.json"),
             "FLOWER_TUI_DIRECT_REQUIRED": "1",
         }
-        # 旁读同一 CLI 的公开 SSE 计数；预加载文件随受信内核安装。
         if transport_bearer is not None:
-            if reservation.get("cli_version", configured_cli_version()) != "2.1.293":
+            if cli_version != "2.1.293":
                 raise ValueError("独立传输回执仅用于原版 293")
             auth["FLOWER_TUI_PROCESS_EGRESS"] = transport_bearer
-        auth["BUN_OPTIONS"] = "--preload=" + str(mod / "hooks/opening-usage.cjs")
+        if uses_preload:
+            # 2.1.293/2.1.321 沿用预加载旁读同一 CLI 的公开 SSE 计数；2.1.354 禁用 BUN_OPTIONS。
+            auth["BUN_OPTIONS"] = "--preload=" + str(mod / "hooks/opening-usage.cjs")
+        elif otlp_bearer is not None:
+            if not isinstance(otlp_bearer, str) or not otlp_bearer or any(
+                ord(c) < 33 or ord(c) > 126 or c in ",=" for c in otlp_bearer
+            ):
+                raise ValueError("本机遥测回调口令无效")
+            # 仅启用指向本会话回环端口的 OTLP 日志导出，保持指标关闭，不污染任何模型出站请求头。
+            auth.update({
+                "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+                "OTEL_LOGS_EXPORTER": "otlp",
+                "OTEL_METRICS_EXPORTER": "none",
+                "OTEL_EXPORTER_OTLP_PROTOCOL": "http/json",
+                "OTEL_EXPORTER_OTLP_ENDPOINT": proxy,
+                "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer " + otlp_bearer,
+                "OTEL_LOGS_EXPORT_INTERVAL": "50",
+            })
 
     else:
         if oauth_file or _managed_policy_enabled() or direct_model_enabled():

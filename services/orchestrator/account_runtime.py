@@ -52,7 +52,7 @@ from runtime_names import account_container_prefix
 from storage_maintenance import deduplicate_immutable_tree
 from system_update_gate import UPDATE_GATE, background_activity, update_open
 from system_update_contract import safe_read, strict_json
-from tui_direct_version import DIRECT_CLI_VERSION
+from tui_direct_version import DIRECT_CLI_VERSIONS
 from tui_managed_policy import DEFAULT_DIRECT_LABEL, managed_policy, shipped_direct_policy
 from system_profile import (MAX_CPUINFO_BYTES, generate_computer_profile, generate_system_profile,
     render_computer_profile, render_system_profile, validate_computer_profile, validate_system_profile,
@@ -1083,12 +1083,15 @@ class AccountRuntime:
         if tui_budget and not tui_ready and version != '2.1.293':
             self._ensure_version(container, '2.1.293')
         needs_direct_cli = tui_direct and (prepare_tui or gateway_configuration.get('request_backend') == 'tui_v2')
-        direct_install = root / 'cli' / DIRECT_CLI_VERSION
-        direct_ready = (direct_install / '.ready').is_file()
-        if direct_ready and (direct_install / '.v3-cli-install.json').exists():
-            direct_ready = bool((direct_install / '.v3-cli-install.json').stat().st_mode & 0o004)
-        if needs_direct_cli and not direct_ready and version != DIRECT_CLI_VERSION:
-            self._ensure_version(container, DIRECT_CLI_VERSION)
+        if needs_direct_cli:
+            # 直发环境固定预装全部直发版本（2.1.321 与 2.1.354），保障灰度切换、一键回退与旧工具回执冷恢复。
+            for direct_version in DIRECT_CLI_VERSIONS:
+                direct_install = root / 'cli' / direct_version
+                direct_ready = (direct_install / '.ready').is_file()
+                if direct_ready and (direct_install / '.v3-cli-install.json').exists():
+                    direct_ready = bool((direct_install / '.v3-cli-install.json').stat().st_mode & 0o004)
+                if not direct_ready and version != direct_version:
+                    self._ensure_version(container, direct_version)
         # 版本缓存准备不持有环境生命周期锁。
         if version is not None:
             self.check_system_profile(row, container)

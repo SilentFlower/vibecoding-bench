@@ -142,7 +142,7 @@ export interface Account {
   tui_v2_available?: boolean
   tui_v2_unavailable_reason?: string | null
   /** 当前账号绑定的 V2 内层 Claude Code 版本。 */
-  tui_cli_version?: "2.1.293" | "2.1.321"
+  tui_cli_version?: "2.1.293" | "2.1.321" | "2.1.354"
   tui_v2_cli_version?: string | null
   tui_system_prompt_policy_available?: boolean
   tui_subagent_prompt_available?: boolean

@@ -339,11 +339,40 @@ class _Callback(BaseHTTPRequestHandler):
         if target.path.startswith('/transport/'):
             direct = actor.direct
             bearer = direct.transport_bearer if direct and _cli_peer(actor.process, self) else None
+        otlp = target.path == "/v1/logs"
+        if otlp:
+            direct = actor.direct
+            bearer = direct.otlp_bearer if direct and direct.otlp_bearer and _cli_peer(actor.process, self) else None
         authorization = self.headers.get("Authorization", "")
         if bearer is None or not authorization.isascii() or not hmac.compare_digest(
             authorization, "Bearer " + bearer
         ):
             self.send_error(403)
+            return
+        if otlp:
+            # 遥测日志仅为辅助观测通道，单次异常绝不中止业务会话。
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= BODY_LIMIT:
+                    raise ValueError("遥测载荷长度无效")
+                raw = self.rfile.read(length)
+                encoding = self.headers.get("Content-Encoding", "identity").lower()
+                if encoding == "gzip":
+                    with gzip.GzipFile(fileobj=BytesIO(raw)) as stream:
+                        raw = stream.read(BODY_LIMIT + 1)
+                if encoding not in ("identity", "gzip") or len(raw) > BODY_LIMIT:
+                    raise ValueError("遥测载荷编码无效")
+                reply = actor.direct.observe_otlp_logs(json.loads(raw))
+                payload = _json(reply).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except (ValueError, TypeError, KeyError, OSError):
+                self.close_connection = True
+                with suppress(OSError):
+                    self.send_error(400)
             return
         try:
             limit = OUTBOUND_BODY_LIMIT if model else BODY_LIMIT
@@ -531,7 +560,13 @@ class _Actor:
         @param reason 受控原因分类。@return 无。
         """
         with self.changed:
+            if self.direct is not None:
+                self.direct.cancel_startup_tunnels()
             if self.failure is None and failure is not None:
+                if (self.direct is not None and not isinstance(failure, ModelResponseError)
+                        and (pending := self.direct.consume_pending_error()) is not None):
+                    # 已有待交接或交换中的真实上游 HTTP 400/403 时，优先保留原错误语义而非覆盖为 502/503。
+                    failure = pending
                 self.stream_timed_out = stage == "stream_wait" and isinstance(failure, TimeoutError)
                 if trace := getattr(self.claim, "stream_diagnostics", None):
                     kind = ("timeout" if isinstance(failure, TimeoutError)
@@ -559,8 +594,8 @@ class _Actor:
                         before_send=before_send)
                 if (self.claim is not None and self.direct is not None and self.direct.http_ok
                         and self.direct.step is self.step):
-                    # 回收前保存同一模型响应的旁读事实，JSON 投影可能尚未形成首帧。
-                    self.claim.partial_usage = self.direct.opening_usage() or {}
+                    # 回收前保存同一模型响应的旁读或 OTLP 用量事实，JSON 投影可能尚未形成首帧。
+                    self.claim.partial_usage = self.direct.opening_usage() or self.direct.otlp_usage() or {}
                 self.failure = failure
             self.dead.set()
             with suppress(OSError):
@@ -601,7 +636,7 @@ class _Actor:
                 with self.changed:
                     # 进程正常退场时回调会收到原等待结束，已保存的工具组继续沿冷续读取。
                     if not (self.completed_normally and self.dead.is_set()):
-                        original = self.direct.original_rejection if self.direct is not None else None
+                        original = self.direct.consume_pending_error() if self.direct is not None else None
                         self.abort(original or RuntimeError("原生控制钩子失败"), stage=stage, reason=reason)
                 return
             except (OSError, ValueError, AttributeError, TypeError):
@@ -909,6 +944,8 @@ class _Actor:
                             env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = launch_plan.cache_ttl
                     if self.direct is not None and self.direct.transport_bearer:
                         launch_options['transport_bearer'] = self.direct.transport_bearer
+                    if self.direct is not None and self.direct.otlp_bearer:
+                        launch_options['otlp_bearer'] = self.direct.otlp_bearer
                     self.process = self.driver.launcher.launch_session(
                         self.reservation,
                         command,
@@ -979,6 +1016,9 @@ class _Actor:
                                 and (not wait_for_mcp or self.mcp_ready.is_set())
                             )
                             if initialized and not self.startup_complete.is_set():
+                                if self.direct is not None:
+                                    # 启动完成后先收回全部启动期保活 CONNECT 隧道，确保进入模型阶段前零残留连接。
+                                    self.direct.close_startup_tunnels(max(0.0, ready_until - time.monotonic()))
                                 with self.changed:
                                     self.startup_complete.set()
                                     self._publish_control()
@@ -1073,6 +1113,8 @@ class _Actor:
             if path == '/end':
                 if self.direct.retry_history is not None:
                     return {'repair': True}
+                if self.direct.pending_error is not None:
+                    return self.direct.resolve_pending_error(data)
                 data = self.direct.close_response(data)
         with self.changed:
             if self.dead.is_set():
@@ -1110,7 +1152,7 @@ class _Actor:
             elif path == "/results":
                 return self._tool_results(data)
             elif path == "/failed" and self.direct is not None:
-                original, self.direct.original_rejection = self.direct.original_rejection, None
+                original = self.direct.consume_pending_error()
                 self.abort(original or RuntimeError("原生模型步骤失败"), stage=path)
             elif path == "/begin":
                 if self.step is None or self.claim is None or self.dead.is_set():
@@ -1177,15 +1219,29 @@ class _Actor:
 
     def _finish_web_search(self, data):
         step, _ = self.direct.current_web_search()
+        if self.direct.pending_error is not None:
+            # 独立搜索收到上游 400/403 时优先按同 request_id 短等 OTLP 补齐策略/分类证据，避免退化 502。
+            if (pending := self.direct.resolve_web_search_error()) is not None:
+                self.abort(pending)
+                return
         usage, observed = self.direct.web_search_evidence()
         try:
-            if data.get("failed") is True or not step.claimed or not self.direct.http_ok or observed is None:
+            if (data.get("failed") is True or not step.claimed or not self.direct.http_ok
+                    or (self.direct.uses_preload and observed is None)):
                 raise ValueError("缺少原版 WebSearch 的真实模型回应")
             blocks, count = self.web_search.blocks(data.get("receipt"), observed)
         except ValueError:
             self.abort(ModelResponseError(502, b"", source="local_provider_event"))
             return
-        usage = usage or {"input_tokens": 0, "output_tokens": 0}
+        if usage is None and not self.direct.uses_preload:
+            # 无 preload 版本优先通过同 request_id 的本地 OTLP api_request 获取精确 6 项 token 计量。
+            usage = self.direct.otlp_usage(wait_seconds=0.35)
+        if usage is None:
+            if self.direct.uses_preload:
+                usage = {"input_tokens": 0, "output_tokens": 0}
+            elif self.claim is not None:
+                # 仅 OTLP 意外缺席或上游无 request-id 时回退未知用量占位，由网关记为未知而非 0 token。
+                self.claim.opening_usage_placeholder = True
         wire = []
         for event in search_events(step.native_model, blocks, count, usage):
             step.observe(event)
@@ -2348,6 +2404,15 @@ class SessionDriver:
         self.background_agents = {}
         self.parked_agents: dict[tuple, _ParkedAgents] = {}
         self.closed = False
+
+    def supported_cli_versions(self) -> tuple[str, ...]:
+        """报告当前账号驱动支持并已就绪的官方 CLI 版本集合。@return 可供协商的版本元组。"""
+        if not self.direct_mode:
+            return ("2.1.293",)
+        probe = getattr(self.launcher, "supported_cli_versions", None)
+        if callable(probe):
+            return tuple(probe())
+        return ("2.1.293", "2.1.321")
 
     def observed_cli_version(self):
         """取得已启动的实际版本；两版并存时留给逐请求诊断。@return 版本或空。"""

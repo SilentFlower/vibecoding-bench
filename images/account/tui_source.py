@@ -130,7 +130,7 @@ def _model_head(handle, status, content_type):
             fields["session_origin"] = session_origin
         if instruction_location := getattr(handle, "instruction_location", None):
             fields["instruction_location"] = instruction_location
-        if content_type == "text/event-stream" and getattr(handle, "opening_usage_placeholder", False) is True:
+        if content_type in ("text/event-stream", "application/json") and getattr(handle, "opening_usage_placeholder", False) is True:
             fields["opening_usage_placeholder"] = True
     if status != 200 and (usage := getattr(handle, "partial_usage", None)) is not None:
         fields["partial_usage"] = usage
@@ -268,6 +268,9 @@ class AccountSource:
             if getattr(driver, 'subagent_prompt_protocol', None) == 1:
                 state['subagent_prompt_protocol'] = 1
             state['cli_version_selection'] = 1
+            if ready:
+                probe = getattr(driver, 'supported_cli_versions', None)
+                state['supported_cli_versions'] = list(probe()) if callable(probe) else ['2.1.293', '2.1.321']
             for incompatible in ('upstream_session_protocol',
                                  'title_session_mapping_protocol', 'capture_http_protocol'):
                 state.pop(incompatible)
@@ -289,11 +292,20 @@ class AccountSource:
             _reply(writer, {**state, 'error': 'oauth_file_required'})
             return
         reservation = prepared["reservation"]
-        if direct and "preferred_cli_version" in prepared:
-            version = prepared["preferred_cli_version"]
-            if version not in ("2.1.293", "2.1.321"):
-                return
-            reservation = {**reservation, "cli_version": version}
+        if direct:
+            supported = state.get("supported_cli_versions", ("2.1.293", "2.1.321"))
+            if "preferred_cli_version" in prepared:
+                version = prepared["preferred_cli_version"]
+                if version not in supported:
+                    return
+                reservation = {**reservation, "cli_version": version}
+            elif "cli_version" not in reservation:
+                # 滚动升级或回滚期间旧网关未显式携带偏好头时，固定回落至旧直发基线 2.1.321（或 2.1.293），
+                # 绝不隐式启用 2.1.354 绕过能力协商。
+                legacy_default = "2.1.321" if "2.1.321" in supported else "2.1.293"
+                if legacy_default not in supported:
+                    return
+                reservation = {**reservation, "cli_version": legacy_default}
         if any(
             reservation[key] != proof[key]
             for key in ("account_id", "environment_id", "generation")

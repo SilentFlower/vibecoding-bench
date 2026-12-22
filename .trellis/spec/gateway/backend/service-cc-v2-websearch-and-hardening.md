@@ -20,7 +20,7 @@ triggers: [Claude V2 WebSearch, 拒答落盘, 502热接管, away_summary]
 
 - 主体、公开会话和已登记的 V2 账号用于搜索选号，网关仍核验当前入口授权。已登记原轮的搜索使用独立的原生执行身份，原轮工具组继续等待外层回执。
 - 受管内层 PTY 消费本次标记后经原版 `$.tool.call` 执行 WebSearch。发送器只许可一次相同模型、查询和冻结工具声明的原生模型 HTTPS。普通进程仍按原权限向客户端交付工具。
-- 搜索结果使用原版回执的真实标题和 URL。固定 2.1.293 的原始响应观察由受信原进程在放行终帧前交付。账号发送器核对本轮已经开流的单次 HTTPS 票据，保留调用顺序、工具错误码及实收用量。对照回执的搜索次数与上限。
+- 搜索结果使用原版回执的真实标题和 URL。`2.1.293`/`2.1.321` 的原始响应观察由受信原进程在放行终帧前交付；`2.1.354` 脱离 `BUN_OPTIONS --preload`，正常/零搜索直接核对原版结构化回执的真实 `srvtoolu_*` ID 与次数，优先经本会话回环 OTLP `/v1/logs`（按同 `request_id` 绑定）取得精确 6 项 token，OTLP 缺席时置 `opening_usage_placeholder` 仅回报 `server_tool_use`（网关在流式与 JSON 均记为未知而非虚构 0 token）；缺失真实 `srvtoolu_*` ID 的工具错误 fail-closed 返回 502，上游 HTTP 400/403 在 `/web-search-result` 短等 OTLP 以保留策略封禁证据。账号发送器核对本轮已经开流的单次 HTTPS 票据，对照回执的搜索次数与上限。
 - 域规则原样送入原版工具。公开来源按规范化主机名及路径复核。域名按完整标签匹配子域。路径按分段边界匹配，并核对路径中的通配符和 URL 点段归一化。
 - `server_tool_use.id` 和对应 `web_search_tool_result.tool_use_id` 相同。成功空结果的 `content` 为数组。原始工具错误以 `web_search_tool_result_error` 交付。
 - 原版 CLI 在 `toolUseResult.results` 中同时使用字符串记录模型摘要和工具错误。错误码取自本轮已配对的原始 `web_search_tool_result_error`。成功空结果保留原工具 ID 及空数组。`searchCount` 记录 CLI 观察到的工具调用数，公开 `usage.server_tool_use.web_search_requests` 优先保留本轮上游的计量。

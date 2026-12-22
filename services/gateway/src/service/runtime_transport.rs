@@ -3456,8 +3456,12 @@ pub(super) async fn prepare_tui(
             if direct_required
                 && (!reservation.oauth_file
                     || !tui_projection_marker(response.headers(), TUI_DIRECT_HTTPS, "1")
-                    || (input.cli_version == TuiCliVersion::V293
-                        && !tui_projection_marker(response.headers(), TUI_CLI_PREFERENCE, "2.1.293")))
+                    || (matches!(input.cli_version, TuiCliVersion::V293 | TuiCliVersion::V354)
+                        && !tui_projection_marker(
+                            response.headers(),
+                            TUI_CLI_PREFERENCE,
+                            input.cli_version.as_str(),
+                        )))
             {
                 super::diagnostics::error_stage(TUI_DIRECT_UNAVAILABLE);
                 return Err(TuiV2Unavailable::DirectUnavailable.into_error());
@@ -8373,6 +8377,88 @@ mod tests {
                 sender,
                 7,
                 "direct-session",
+                input,
+                Instant::now() + Duration::from_secs(2),
+                false,
+                None,
+            )
+            .await;
+            if allowed {
+                assert!(result.unwrap().oauth_file);
+            } else {
+                assert!(matches!(result, Err(AppError::ServiceUnavailable(_))));
+            }
+        }
+        server.abort();
+    }
+
+    /// 账号选择 2.1.354 时必须收到同版本的 TUI_CLI_PREFERENCE 确认，缺席或降级回执须 fail-closed。
+    #[tokio::test]
+    async fn tui_direct_v354_requires_exact_cli_preference_ack() {
+        let app = Router::new().route(
+            "/internal/tui-v2/prepare",
+            post(|headers: HeaderMap, body: Bytes| async move {
+                assert!(tui_projection_marker(&headers, TUI_CLI_PREFERENCE, "2.1.354"));
+                let mut reply = HeaderMap::new();
+                reply.insert("x-v3-tui-handoff-kind", HeaderValue::from_static("new"));
+                reply.insert(TUI_MANAGED_OAUTH, HeaderValue::from_static("1"));
+                reply.insert(TUI_OAUTH_FILE, HeaderValue::from_static("1"));
+                reply.insert(TUI_DIRECT_HTTPS, HeaderValue::from_static("1"));
+                if body.as_ref() == b"ack-354" {
+                    reply.insert(TUI_CLI_PREFERENCE, HeaderValue::from_static("2.1.354"));
+                } else if body.as_ref() == b"ack-321" {
+                    reply.insert(TUI_CLI_PREFERENCE, HeaderValue::from_static("2.1.321"));
+                }
+                (StatusCode::NO_CONTENT, reply)
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (body, allowed) in [("missing-ack", false), ("ack-321", false), ("ack-354", true)] {
+            let binding = TransportBinding {
+                account_id: 12,
+                environment_id: "a".repeat(32),
+                generation: 3,
+                endpoint: endpoint.clone(),
+                secret: "fixture".into(),
+                release_id: "test".into(),
+            };
+            let sender = TuiReadySender {
+                client: Client::builder().no_proxy().build().unwrap(),
+                key: tui_sender_key(&binding, false),
+                binding,
+                idle: true,
+                agent_summary: false,
+                system_prompt_policy: false,
+                subagent_prompt: false,
+                direct_https: true,
+                sender_body_zstd: false,
+                cli_version: None,
+                direct_required: true,
+                predecessors: Vec::new(),
+                install_predecessors: Vec::new(),
+                tui_oauth_profile: None,
+            };
+            let input = TuiMessagesInput {
+                body: &Bytes::copy_from_slice(body.as_bytes()),
+                headers: &HeaderMap::new(),
+                native_cc: false,
+                input_format: None,
+                signature_repair: None,
+                agent_summary: false,
+                permission_classifier: false,
+                cli_version: TuiCliVersion::V354,
+                pressure_reclaim_secs: 60,
+                oauth_file: true,
+                system_prompt_policy: TuiSystemPromptPolicy::Append,
+                claude_subagent_prompt: AccountPromptPlacement::Off,
+                body_policy: TuiBodyPolicy::default(),
+            };
+            let result = prepare_tui(
+                sender,
+                7,
+                "direct-session-354",
                 input,
                 Instant::now() + Duration::from_secs(2),
                 false,

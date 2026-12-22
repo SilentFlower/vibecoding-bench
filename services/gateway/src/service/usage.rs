@@ -644,13 +644,15 @@ impl UsageParser {
         } else {
             value.pointer("/message/usage")
         };
-        for usage in [
-            value.get("usage"),
-            opening_usage,
-            value.pointer("/delta/usage"),
-        ]
-        .into_iter()
-        .flatten()
+        // 非流式占位响应（如无旁读且 OTLP 缺席的 WebSearch 回退）同样跳过占位零 token，记为未知用量。
+        let top_usage = if self.ignore_opening_usage && value["type"] == "message" {
+            None
+        } else {
+            value.get("usage")
+        };
+        for usage in [top_usage, opening_usage, value.pointer("/delta/usage")]
+            .into_iter()
+            .flatten()
         {
             if !usage.is_object() {
                 self.mark_observation_error("invalid_payload");
@@ -1057,6 +1059,25 @@ mod tests {
             assert_eq!(parser.record.partial, terminal.is_none());
             assert_eq!(parser.record.cost_usd, estimate);
         }
+
+        // 无旁读且 OTLP 缺席的 WebSearch 占位回退：流式仅带 server_tool_use 与非流式 JSON 占位零值均记为未知。
+        let ws_delta = b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"server_tool_use\":{\"web_search_requests\":1}}}\n\n";
+        let mut ws_stream = test_capture();
+        ws_stream.ignore_opening_usage();
+        ws_stream.observe(open);
+        ws_stream.observe(ws_delta);
+        ws_stream.observe(end);
+        let ws_stream_parser = ws_stream.completed_parser(true);
+        assert_eq!(ws_stream_parser.tokens[..2], [None, None]);
+        assert!(ws_stream_parser.record.cost_usd.is_none());
+
+        let ws_json = br#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0,"server_tool_use":{"web_search_requests":1}}}"#;
+        let mut ws_buffered = test_capture();
+        ws_buffered.ignore_opening_usage();
+        ws_buffered.observe(ws_json);
+        let ws_json_parser = ws_buffered.completed_parser(true);
+        assert_eq!(ws_json_parser.tokens[..2], [None, None]);
+        assert!(ws_json_parser.record.cost_usd.is_none());
     }
 
     #[tokio::test]

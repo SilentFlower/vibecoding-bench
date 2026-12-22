@@ -2985,7 +2985,7 @@ class AccountRuntimeTests(unittest.TestCase):
             sender = self.client.containers.run.call_args.kwargs
             self.assertEqual(sender['environment']['V3_TUI_DIRECT'], '1')
             self.assertNotIn(str(selector.parent), sender['volumes'])
-            self.assertEqual(install.call_args.args[1], '2.1.321')
+            self.assertEqual([item.args[1] for item in install.call_args_list[-2:]], ['2.1.321', '2.1.354'])
 
             selector.unlink()
             labels.pop(DEFAULT_DIRECT_LABEL)
@@ -3137,7 +3137,7 @@ class AccountRuntimeTests(unittest.TestCase):
                           containers[row['sender_container_id']].attrs['Mounts'])
             binding = self.runtime.transport(account, '', prepare_tui=True)
             self.assertEqual(binding, config['binding'])
-            self.assertEqual(install.call_args.args[1], '2.1.321')
+            self.assertEqual([item.args[1] for item in install.call_args_list[-2:]], ['2.1.321', '2.1.354'])
             self.assertEqual(self.client.containers.run.call_count, 3)
             self.assertEqual(self.gateway._request.return_value['request_backend'], 'native293')
             self.gateway._request.return_value['proxy_url'] = 'socks5://192.0.2.8:1080'

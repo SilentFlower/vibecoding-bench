@@ -271,6 +271,7 @@ int main(int argc, char **argv) {
     const char *system[] = {"/etc/ld.so.cache", "/etc/hosts", "/etc/nsswitch.conf", "/etc/resolv.conf",
         "/etc/ssl/certs", "/etc/passwd", "/etc/group", "/etc/localtime", "/etc/os-release",
         "/proc/meminfo", "/proc/cpuinfo", "/proc/self/status", "/proc/self/stat", "/proc/self/maps",
+        "/proc/self/cgroup", "/proc/self/statm", "/proc/sys/vm/overcommit_memory",
         "/sys/devices/system/cpu", "/sys/fs/cgroup", "/dev/urandom", "/dev/random"};
     for (size_t i = 0; i < sizeof(system) / sizeof(system[0]); ++i)
         permit(rules, system[i], READ, 1);

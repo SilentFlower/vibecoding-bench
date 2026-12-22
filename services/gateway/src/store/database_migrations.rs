@@ -20,8 +20,9 @@ use crate::store::{
     claude_legacy_retirement, claude_subagent_prompt_schema, native_system_reminder_schema,
     proxy_schema, proxy_sync_schema, request_diagnostics_admin_outcome_schema,
     request_records_schema, session_policy_block_schema, tui_backend_schema,
-    tui_cli_version_schema, tui_oauth_refresh_schema, tui_pool_telemetry_schema,
-    tui_session_pool_schema, tui_system_prompt_schema, usage_history_schema,
+    tui_cli_version_354_schema, tui_cli_version_schema, tui_oauth_refresh_schema,
+    tui_pool_telemetry_schema, tui_session_pool_schema, tui_system_prompt_schema,
+    usage_history_schema,
 };
 
 /// 返回初始迁移源码摘要，测试代码不进入持久合同。
@@ -48,6 +49,13 @@ fn registry() -> Result<Value, sqlx::Error> {
         return Err(sqlx::Error::Protocol("迁移定义与登记不符".into()));
     }
     for (index, step) in steps.iter().enumerate() {
+        if step["id"] == "gateway.tui-cli-version-354.32"
+            && step["checksum"] != tui_cli_version_354_schema::checksum()
+        {
+            return Err(sqlx::Error::Protocol(
+                "账号 V2 CLI 2.1.354 覆盖列迁移摘要无效".into(),
+            ));
+        }
         if step["id"] == "gateway.agy-auto-compact-default.31"
             && step["checksum"] != agy_auto_compact_default_migration::checksum()
         {
@@ -478,6 +486,9 @@ async fn plan_database(
     if rows.len() >= 30 {
         agy_builtin_skills_schema::verify(pool).await?;
     }
+    if rows.len() >= 32 {
+        tui_cli_version_354_schema::verify(pool).await?;
+    }
     if rows.len() >= 22 {
         tui_pool_telemetry_schema::verify(pool).await?;
     }
@@ -544,6 +555,7 @@ pub async fn migrate(pool: &AnyPool, driver: &str) -> Result<(), sqlx::Error> {
         agy_client_extensions_schema::apply(&mut transaction, driver).await?;
         agy_builtin_skills_schema::apply(&mut transaction, driver).await?;
         agy_auto_compact_default_migration::apply(&mut transaction, driver).await?;
+        tui_cli_version_354_schema::apply(&mut transaction, driver).await?;
         transaction.commit().await?;
         return Ok(());
     }
@@ -632,7 +644,8 @@ async fn apply_database(
                 | "gateway.agy-tool-input.28"
                 | "gateway.agy-client-extensions.29"
                 | "gateway.agy-builtin-skills.30"
-                | "gateway.agy-auto-compact-default.31",
+                | "gateway.agy-auto-compact-default.31"
+                | "gateway.tui-cli-version-354.32",
             ) => {}
             _ => return Err(sqlx::Error::Protocol("迁移实现尚未登记".into())),
         }
@@ -725,6 +738,9 @@ async fn apply_database(
         }
         if step["id"] == "gateway.agy-auto-compact-default.31" {
             agy_auto_compact_default_migration::apply(&mut transaction, "sqlite").await?;
+        }
+        if step["id"] == "gateway.tui-cli-version-354.32" {
+            tui_cli_version_354_schema::apply(&mut transaction, "sqlite").await?;
         }
         if step["id"] == "gateway.tui-pool-telemetry.22" {
             tui_pool_telemetry_schema::apply(&mut transaction, "sqlite").await?;
@@ -838,7 +854,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 31);
+        assert_eq!(result["current_version"], 32);
         assert_eq!(
             plan(&database, Some(27)).await.unwrap()["state"],
             "compatible_newer"
@@ -919,7 +935,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 31);
+        assert_eq!(result["current_version"], 32);
         let enabled: i64 =
             sqlx::query_scalar("SELECT upstream_session_pool_enabled FROM accounts WHERE id=51")
                 .fetch_one(&database)
@@ -976,7 +992,7 @@ mod tests {
             .execute(&database).await.unwrap();
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            31
+            32
         );
         let store = AccountStore::new(database.clone(), "sqlite".into());
         let account = store.get_by_id(41).await.unwrap();
@@ -1001,7 +1017,7 @@ mod tests {
             apply(&database, &Uuid::new_v4().to_string(), None)
                 .await
                 .unwrap()["current_version"],
-            31
+            32
         );
         assert_eq!(
             plan(&database, Some(13)).await.unwrap()["state"],
@@ -1077,10 +1093,10 @@ mod tests {
             .execute(&database)
             .await
             .unwrap();
-        // 升至 v31：留空存量 AGY 账号一次性升级为 100%，自定义阈值与 Claude 账号保持不变。
+        // 升至 v31+：留空存量 AGY 账号一次性升级为 100%，自定义阈值与 Claude 账号保持不变。
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            31
+            32
         );
         assert_eq!(
             sqlx::query_scalar::<_, String>(sql)
@@ -1512,7 +1528,7 @@ mod tests {
         let upgrade = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(upgrade["current_version"], 31);
+        assert_eq!(upgrade["current_version"], 32);
         let value: (i64, String, i32) = sqlx::query_as(
             "SELECT id,platform,agy_system_prompt_as_user_reminder FROM accounts WHERE id=17",
         )
@@ -1579,7 +1595,7 @@ mod tests {
 
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            31
+            32
         );
         let accounts = AccountStore::new(database.clone(), "sqlite".into());
         for (id, active, target, binding, revision) in [
@@ -1839,7 +1855,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 31);
+        assert_eq!(result["current_version"], 32);
         let preserved: Vec<(String, String, String, String)> = sqlx::query_as(
             "SELECT migration_id,CAST(version AS TEXT),checksum,operation_id FROM system_schema_migrations WHERE version<=6 ORDER BY version",
         )
@@ -1870,7 +1886,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 31);
+        assert_eq!(result["current_version"], 32);
         let duration: String = sqlx::query_scalar(
             "SELECT value FROM settings WHERE key='session_policy_block_duration_minutes'",
         )
@@ -1908,7 +1924,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 31);
+        assert_eq!(result["current_version"], 32);
         let original: String =
             sqlx::query_scalar("SELECT operation_id FROM system_schema_migrations")
                 .fetch_one(&database)
@@ -2090,7 +2106,7 @@ mod tests {
             apply(&database, &Uuid::new_v4().to_string(), None)
                 .await
                 .unwrap()["current_version"],
-            31
+            32
         );
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT request_id, admin_outcome FROM request_diagnostics ORDER BY request_id",
@@ -2183,7 +2199,7 @@ mod tests {
             apply(&database, &Uuid::new_v4().to_string(), None)
                 .await
                 .unwrap()["current_version"],
-            31
+            32
         );
         let empty: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM request_diagnostics WHERE admin_outcome=''",
@@ -2223,5 +2239,151 @@ mod tests {
         assert_eq!(after_rollback, "upstream_error");
         database.close().await;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 核对迁移 #32 升级、全路径原子双写及旧网关回滚改回 2.1.293 时的覆盖列失效语义。@return 无。
+    #[tokio::test]
+    async fn tui_cli_version_354_migration_and_rollback_compatibility() {
+        use crate::model::account::TuiCliVersion;
+
+        let database = pool().await;
+        let op = Uuid::new_v4().to_string();
+        assert_eq!(
+            apply(&database, &op, Some(31)).await.unwrap()["current_version"],
+            31
+        );
+        sqlx::query(
+            "INSERT INTO accounts(id,email,token,device_id,platform,request_backend,tui_cli_version)
+             VALUES (71,'old293@example.test','synthetic','fixture','claude_code','tui_v2','2.1.293'),
+                    (72,'old321@example.test','synthetic','fixture','claude_code','tui_v2','2.1.321')",
+        )
+        .execute(&database)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            apply(&database, &Uuid::new_v4().to_string(), None)
+                .await
+                .unwrap()["current_version"],
+            32
+        );
+        assert_eq!(
+            plan(&database, Some(31)).await.unwrap()["state"],
+            "compatible_newer"
+        );
+        let store = AccountStore::new(database.clone(), "sqlite".into());
+        let template = store.get_by_id(71).await.unwrap();
+        assert_eq!(template.tui_cli_version, TuiCliVersion::V293);
+        assert_eq!(store.get_by_id(72).await.unwrap().tui_cli_version, TuiCliVersion::V321);
+
+        // 1. AccountStore::create 原子双写 V354（基础列 2.1.321 + 覆盖列 2.1.354）。
+        let mut created = template.clone();
+        created.id = 0;
+        created.name = "new354".into();
+        created.email = "new354@example.test".into();
+        created.device_id = "fixture-354".into();
+        created.tui_cli_version = TuiCliVersion::V354;
+        store.create(&mut created).await.unwrap();
+        let cols: (String, String) = sqlx::query_as(
+            "SELECT tui_cli_version, COALESCE(tui_cli_version_override, '') FROM accounts WHERE id=$1",
+        )
+        .bind(created.id)
+        .fetch_one(&database)
+        .await
+        .unwrap();
+        assert_eq!(cols, ("2.1.321".into(), "2.1.354".into()));
+        assert_eq!(
+            store.get_by_id(created.id).await.unwrap().tui_cli_version,
+            TuiCliVersion::V354
+        );
+
+        // 2. AccountStore::update 不含 tui_cli_version 时保留覆盖列；update_with_system_prompt 含时原子切换。
+        created.name = "renamed354".into();
+        store.update(&created).await.unwrap();
+        assert_eq!(
+            store.get_by_id(created.id).await.unwrap().tui_cli_version,
+            TuiCliVersion::V354
+        );
+        created.tui_cli_version = TuiCliVersion::V321;
+        store
+            .update_with_system_prompt(&created, &["tui_cli_version"])
+            .await
+            .unwrap();
+        let cols: (String, String) = sqlx::query_as(
+            "SELECT tui_cli_version, COALESCE(tui_cli_version_override, '') FROM accounts WHERE id=$1",
+        )
+        .bind(created.id)
+        .fetch_one(&database)
+        .await
+        .unwrap();
+        assert_eq!(cols, ("2.1.321".into(), "".into()));
+        let is_null: i64 = sqlx::query_scalar(
+            "SELECT tui_cli_version_override IS NULL FROM accounts WHERE id=$1",
+        )
+        .bind(created.id)
+        .fetch_one(&database)
+        .await
+        .unwrap();
+        assert_eq!(is_null, 1);
+        assert_eq!(
+            store.get_by_id(created.id).await.unwrap().tui_cli_version,
+            TuiCliVersion::V321
+        );
+
+        // 3. AccountStore::update_options 原子双写 V354。
+        created.tui_cli_version = TuiCliVersion::V354;
+        store
+            .update_options(&created, &["name", "tui_cli_version"])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_by_id(created.id).await.unwrap().tui_cli_version,
+            TuiCliVersion::V354
+        );
+
+        // 4. 模拟回滚旧网关后先切回 2.1.293 再切回 2.1.321（旧网关仅写基础列），触发器须已持久清空覆盖列。
+        sqlx::query("UPDATE accounts SET tui_cli_version='2.1.293' WHERE id=$1")
+            .bind(created.id)
+            .execute(&database)
+            .await
+            .unwrap();
+        let cleared: i64 = sqlx::query_scalar(
+            "SELECT tui_cli_version_override IS NULL FROM accounts WHERE id=$1",
+        )
+        .bind(created.id)
+        .fetch_one(&database)
+        .await
+        .unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(
+            store.get_by_id(created.id).await.unwrap().tui_cli_version,
+            TuiCliVersion::V293
+        );
+        // 旧网关再次改选 2.1.321 后重升新网关，不得将残留覆盖值误还原为 2.1.354。
+        sqlx::query("UPDATE accounts SET tui_cli_version='2.1.321' WHERE id=$1")
+            .bind(created.id)
+            .execute(&database)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_by_id(created.id).await.unwrap().tui_cli_version,
+            TuiCliVersion::V321
+        );
+
+        // 5. 新网关从 2.1.293 直接切 2.1.354（同语句双写两列），触发器不得误清空新的覆盖值。
+        created.tui_cli_version = TuiCliVersion::V293;
+        store
+            .update_options(&created, &["tui_cli_version"])
+            .await
+            .unwrap();
+        created.tui_cli_version = TuiCliVersion::V354;
+        store
+            .update_options(&created, &["tui_cli_version"])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_by_id(created.id).await.unwrap().tui_cli_version,
+            TuiCliVersion::V354
+        );
     }
 }

@@ -234,12 +234,13 @@ class WebSearch:
 
 def search_events(model, blocks, count, usage):
     """编码真实回执的 Messages 事件。@param model 公开模型。@param blocks 已核对的搜索内容。
-    @param count 实际次数。@param usage 原生回应的计量字段。@return 有序事件。
+    @param count 实际次数。@param usage 原生回应的计量字段；未知时为 None。@return 有序事件。
     """
+    start_input = usage["input_tokens"] if usage is not None else 0
     yield {"type": "message_start", "message": {
         "id": "msg_" + uuid4().hex, "type": "message", "role": "assistant", "model": model,
         "content": [], "stop_reason": None, "stop_sequence": None,
-        "usage": {"input_tokens": usage["input_tokens"], "output_tokens": 0},
+        "usage": {"input_tokens": start_input, "output_tokens": 0},
     }}
     for index, block in enumerate(blocks):
         start, delta = block, None
@@ -253,6 +254,10 @@ def search_events(model, blocks, count, usage):
         if delta is not None:
             yield {"type": "content_block_delta", "index": index, "delta": delta}
         yield {"type": "content_block_stop", "index": index}
+    # 缺少真实 token 计数时仅回报 server_tool_use，绝不虚构 0 token；由网关占位头记为未知。
+    delta_usage = {**usage, "server_tool_use": {"web_search_requests": count}} if usage is not None else {
+        "server_tool_use": {"web_search_requests": count}
+    }
     yield {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-           "usage": {**usage, "server_tool_use": {"web_search_requests": count}}}
+           "usage": delta_usage}
     yield {"type": "message_stop"}

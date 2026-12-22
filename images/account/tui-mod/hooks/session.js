@@ -181,9 +181,19 @@ export function register(on) {
   })
 
   on('session.append', { door: 'response' }, async ($, e, next) => {
-    if (direct && directStep && !e.agentId && e.message.role === 'assistant') {
-      const blocks = e.message.content.filter(b => ['thinking', 'redacted_thinking'].includes(b.type))
+    const message = e.message
+    const isAssistant = message?.role === 'assistant' || message?.type === 'assistant'
+    if (direct && directStep && !e.agentId && isAssistant && Array.isArray(message?.content)) {
+      const blocks = message.content.filter(b => ['thinking', 'redacted_thinking'].includes(b.type))
       if (blocks.length) await post($, directStep.scope, 'direct-signed', { turn:directStep.turn, step:directStep.step, blocks })
+      // 2.1.354 无 preload 时，HTTP 400 经合成 assistant 文本块交付；仅保留有界前缀并在 /end 同步交接分类与签名修复。
+      if (directStep.errorText === null) {
+        const textBlock = message.content.find(b => b?.type === 'text' && typeof b.text === 'string' && b.text.startsWith('API Error: '))
+        if (textBlock) {
+          directStep.errorTextTruncated = textBlock.text.length > 4096
+          directStep.errorText = textBlock.text.slice(0, 4096)
+        }
+      }
     }
     return next(e)
   })
@@ -193,7 +203,7 @@ export function register(on) {
     const scope = await controlScope($)
     stepScope = {turn:e.turnId, step:e.index, scope}
     const { modelOptions, modelBetas } = await post($, scope, 'begin', { turn: e.turnId, step: e.index, model: e.model })
-    if (direct) directStep = { turn: e.turnId, step: e.index, scope }
+    if (direct) directStep = { turn: e.turnId, step: e.index, scope, errorText: null, errorTextTruncated: false }
     const callback = observeCallback($, scope, e)
     // 提供方参数由引擎在组装时读取。下一步须用本轮原回执的参数，不能继承上一步的选择。
     let originalOptions, originalBetas, repairedOptions = false
@@ -228,6 +238,8 @@ export function register(on) {
         }
         if (!Array.isArray(messages)) return false
         retrying = true
+        directStep.errorText = null
+        directStep.errorTextTruncated = false
         callback?.retry()
         const current = await $.env.get('CLAUDE_CODE_EXTRA_BODY')
         if (!modelOptions) originalOptions = current
@@ -255,7 +267,13 @@ export function register(on) {
           const response = item.value
           callback?.update('end_wait', {iterator_returned_at_ms:Date.now(), end_sent_at_ms:Date.now()}, true)
           const ended = await post($, scope, 'end', { turn: e.turnId, step: e.index, reason: response.stopReason,
-            ...(direct ? { answer: response.answer, stopSequence: response.stopSequence } : {}),
+            ...(direct ? {
+              answer: response.answer, stopSequence: response.stopSequence,
+              ...(directStep?.errorText !== null ? {
+                errorText: directStep.errorText,
+                errorTextTruncated: directStep.errorTextTruncated,
+              } : {}),
+            } : {}),
             usage: response.usage, serverTools: response.serverToolUses?.length ?? 0 })
           callback?.update('end_ack', {end_ack_at_ms:Date.now()}, true)
           if (ended?.repair && await retryHistory()) continue

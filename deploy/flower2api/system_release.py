@@ -36,6 +36,7 @@ BENCH_SCHEMA_SOURCES = {
 RECEIPT_SCHEMA_SOURCE = 'orchestrator/tui_tool_receipts_schema.py'
 RECEIPT_SCHEMA_V1_CHECKSUM = '788a8c34215042c6f6ab1a48a32ae37a004bc9d71b062e026d4a67aa68daeaa3'
 GATEWAY_SCHEMA_SOURCES = {
+    'gateway.tui-cli-version-354.32': 'cc2api/src/store/tui_cli_version_354_schema.rs',
     'gateway.agy-auto-compact-default.31': 'cc2api/src/store/agy_auto_compact_default_migration.rs',
     'gateway.agy-builtin-skills.30': 'cc2api/src/store/agy_builtin_skills_schema.rs',
     'gateway.agy-client-extensions.29': 'cc2api/src/store/agy_client_extensions_schema.rs',

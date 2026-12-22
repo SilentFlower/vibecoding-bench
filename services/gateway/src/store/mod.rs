@@ -33,6 +33,7 @@ pub mod scheduling_store;
 pub mod settings_store;
 pub mod token_store;
 pub mod tui_backend_schema;
+pub mod tui_cli_version_354_schema;
 pub mod tui_cli_version_schema;
 pub mod tui_oauth_refresh_schema;
 mod tui_pool_telemetry_schema;

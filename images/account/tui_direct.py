@@ -26,12 +26,60 @@ from tui_workspace_launch import HistoryReplay, _owned_dir, _owned_file, _projec
 
 
 MODEL_HOST = 'api.anthropic.com'
-MODEL_PATHS = (f'https://{MODEL_HOST}/v1/messages', f'https://{MODEL_HOST}/v1/messages?beta=true')
+# 2027-01-05 起经代理的订阅会话会将部分模型请求发往 /v1/messages/ 尾斜杠前缀；仅放行精确白名单。
+MODEL_PATHS = (
+    f'https://{MODEL_HOST}/v1/messages',
+    f'https://{MODEL_HOST}/v1/messages?beta=true',
+    f'https://{MODEL_HOST}/v1/messages/',
+    f'https://{MODEL_HOST}/v1/messages/?beta=true',
+)
 POLICY_PATH = '/api/claude_code/policy_limits'
 STARTUP_READS = {'/policy-limits': POLICY_PATH, '/oauth-profile': '/api/oauth/profile',
                  '/managed-settings': '/api/claude_code/settings'}
 _HOP_HEADERS = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
                 'te', 'trailer', 'transfer-encoding', 'upgrade'}
+_PRELOAD_CLI_VERSIONS = frozenset({'2.1.293', '2.1.321'})
+_NON_MESSAGES_USAGE_KEYS = ('ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens', 'model')
+_OTLP_CACHE_LIMIT = 64
+_OTLP_WAIT_SECONDS = 0.35
+_REQUEST_ID_PATTERN = re.compile(r'req_[A-Za-z0-9]{1,124}')
+_API_ERROR_PREFIX = re.compile(r'^API Error:\s*(\d{3})\s+')
+_POLICY_CODES = frozenset({
+    'content_policy', 'content_filter', 'content_filter_refusal', 'cyber_policy',
+    'moderation_blocked', 'safety_violation', 'usage_policy', 'reasoning_extraction',
+})
+_TEXT_POLICY_PATTERNS = (
+    ('reasoning_extraction', re.compile(r'reasoning_extraction', re.IGNORECASE)),
+    ('cyber_policy', re.compile(r'cyber_policy', re.IGNORECASE)),
+    ('moderation_blocked', re.compile(r'moderation_blocked', re.IGNORECASE)),
+    ('safety_violation', re.compile(r'safety_violation|safety violation', re.IGNORECASE)),
+    ('content_filter_refusal', re.compile(r'content_filter_refusal', re.IGNORECASE)),
+    ('content_filter', re.compile(r'content_filter', re.IGNORECASE)),
+    ('usage_policy', re.compile(r'usage_policy|usage policy|legal/aup|violate our usage', re.IGNORECASE)),
+    ('content_policy', re.compile(r'content_policy|content filtering policy|content policy|safeguards flagged', re.IGNORECASE)),
+)
+_ERROR_REASON_PATTERNS = (
+    ('signature', re.compile(
+        r'(?:invalid|missing|required|incorrect|mismatch)[^\n]{0,48}signature|signature[^\n]{0,32}(?:invalid|required|mismatch)',
+        re.IGNORECASE)),
+    ('tool_pair', re.compile(
+        r'tool_use[^\n]{0,128}(?:without|followed by|match)[^\n]{0,64}tool_result|unexpected .*tool_use_id|tool_result[^\n]{0,96}(?:correspond|match|without)[^\n]{0,48}tool_use',
+        re.IGNORECASE)),
+    ('context_length', re.compile(
+        r'context (?:window|length).*(?:exceed|too (?:large|long))|(?:prompt|input) is too long|exceeds? the context window',
+        re.IGNORECASE)),
+    ('token_limit', re.compile(r'max_tokens[^\n]{0,64}(?:greater|less|least|most|exceed|must|range)', re.IGNORECASE)),
+    ('schema', re.compile(r'(?:invalid|malformed) (?:json|schema)|(?:input_schema|schema) (?:is invalid|must)', re.IGNORECASE)),
+    ('required', re.compile(r'field (?:is )?required|missing required (?:field|parameter)', re.IGNORECASE)),
+)
+_ERROR_FIELD_PATTERN = re.compile(
+    r'^(?:messages|tools|system|tool_choice|thinking|output_config|max_tokens|model|metadata|temperature|cache_control)'
+    r'(?:\.(?:[0-9]{1,7}|content|tool_use_id|input_schema|type|name|signature)|\[[0-9]{1,7}\])*(?=\s*:)'
+)
+_VALID_ERROR_FIELD = re.compile(
+    r'(?:messages|tools|system|tool_choice|thinking|output_config|max_tokens|model|metadata|temperature|cache_control)'
+    r'(?:\.(?:[0-9]{1,7}|content|tool_use_id|input_schema|type|name|signature)|\[[0-9]{1,7}\])*'
+)
 
 
 _ERROR_TYPES = {
@@ -52,6 +100,142 @@ _ERROR_REASONS = {
 
 class DirectRejected(ValueError):
     """迟到或重复的许可不改变已经认领的模型结果。"""
+
+
+def _normalize_turn_usage(usage):
+    """将 2.1.354 原生 TurnUsage 的平铺 5m/1h 字段规范化为标准 Messages cache_creation。
+
+    @param usage 原始 TurnUsage 字典或空值。
+    @return 规范化后的用量字典，非法输入原样返回。
+    """
+    if not isinstance(usage, dict):
+        return usage
+    if not any(key in usage for key in _NON_MESSAGES_USAGE_KEYS):
+        return usage
+    normalized = {key: value for key, value in usage.items() if key not in _NON_MESSAGES_USAGE_KEYS}
+    lifetimes = ('ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens')
+    if ('cache_creation' not in normalized and all(
+            type(usage.get(k)) is int and 0 <= usage[k] <= (1 << 53) - 1 for k in lifetimes)
+            and sum(usage[k] for k in lifetimes) == normalized.get('cache_creation_input_tokens')):
+        normalized['cache_creation'] = {k: usage[k] for k in lifetimes}
+    return normalized
+
+
+def _parse_otlp_int(value):
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return int(value)
+    return None
+
+
+def _otlp_attributes(record):
+    attrs = {}
+    items = record.get('attributes')
+    if not isinstance(items, list):
+        return attrs
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        key, val = item.get('key'), item.get('value')
+        if not isinstance(key, str) or not isinstance(val, dict):
+            continue
+        if 'stringValue' in val and isinstance(val['stringValue'], str):
+            attrs[key] = val['stringValue']
+        elif 'intValue' in val:
+            parsed = _parse_otlp_int(val['intValue'])
+            if parsed is not None:
+                attrs[key] = parsed
+        elif 'boolValue' in val and type(val['boolValue']) is bool:
+            attrs[key] = val['boolValue']
+    return attrs
+
+
+def _parse_error_payload(text):
+    """尝试从 CLI 渲染文本或纯错误消息中提取结构化错误字段。"""
+    if not isinstance(text, str) or not text:
+        return None
+    stripped = _API_ERROR_PREFIX.sub('', text, count=1).strip()
+    if stripped.startswith('{'):
+        try:
+            doc = json.loads(stripped)
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict):
+            # 含拒答内容块的流信封不可当作普通签名错误修复。
+            if (doc.get('stop_reason') == 'refusal'
+                    or (isinstance(doc.get('delta'), dict) and doc['delta'].get('stop_reason') == 'refusal')
+                    or (isinstance(doc.get('content_block'), dict) and doc['content_block'].get('type') == 'refusal')
+                    or (isinstance(doc.get('content'), list)
+                        and any(isinstance(b, dict) and b.get('type') == 'refusal' for b in doc['content']))):
+                return {'refusal_envelope': True}
+            err = doc.get('error') if doc.get('type') == 'error' else None
+            if isinstance(err, dict):
+                return {
+                    'type': err.get('type') if isinstance(err.get('type'), str) else None,
+                    'code': err.get('code') if isinstance(err.get('code'), str) else None,
+                    'upstream_code': err.get('upstream_code') if isinstance(err.get('upstream_code'), str) else None,
+                    'message': err.get('message') if isinstance(err.get('message'), str) else '',
+                }
+    return {'type': None, 'code': None, 'upstream_code': None, 'message': stripped}
+
+
+def _classify_error_text(status, error_text=None, otlp_error=None):
+    """将无 preload 场景采集到的错误文本映射为固定白名单分类，绝不透传自由原文。
+
+    @param status HTTP 状态码。
+    @param error_text session.append 捕获的渲染错误文本。
+    @param otlp_error 本地 OTLP api_error 记录。
+    @return 仅包含白名单键值的脱敏分类字典。
+    """
+    raw_text = error_text
+    if not raw_text and isinstance(otlp_error, dict) and isinstance(otlp_error.get('error'), str):
+        raw_text = otlp_error['error']
+    parsed = _parse_error_payload(raw_text)
+    default_type = {400: 'invalid_request_error', 403: 'permission_error'}.get(status, 'api_error')
+    if not parsed or parsed.get('refusal_envelope'):
+        return {'status': status, 'type': default_type}
+    error_type = parsed.get('type')
+    if error_type not in _ERROR_TYPES:
+        error_type = default_type
+    codes = (parsed.get('code'), parsed.get('upstream_code'), parsed.get('type'))
+    if 'authentication_error' in codes:
+        return {'status': status, 'type': 'authentication_error'}
+    policy = next((code for code in codes if code in _POLICY_CODES), None)
+    message = parsed.get('message') or ''
+    if policy is None:
+        policy = next((name for name, pattern in _TEXT_POLICY_PATTERNS if pattern.search(message)), None)
+    if policy is not None:
+        return {'status': status, 'type': error_type, 'policy': policy}
+    reason = next((name for name, pattern in _ERROR_REASON_PATTERNS if pattern.search(message)), None)
+    field_match = _ERROR_FIELD_PATTERN.match(message)
+    field = field_match.group(0) if field_match else None
+    return {'status': status, 'type': error_type, 'reason': reason, 'field': field}
+
+
+def _signature_rejection_message(error_text, truncated, otlp_error):
+    """按原生 Rust 网关同源规则严核完整未截断的 thinking 签名拒绝证据。"""
+    candidates = []
+    if isinstance(error_text, str) and not truncated and error_text.startswith('API Error: 400 '):
+        candidates.append(error_text)
+    if (isinstance(otlp_error, dict) and otlp_error.get('status_code') == 400
+            and not otlp_error.get('truncated') and isinstance(otlp_error.get('error'), str)):
+        candidates.append(otlp_error['error'])
+    for raw in candidates:
+        parsed = _parse_error_payload(raw)
+        if not parsed or parsed.get('refusal_envelope'):
+            continue
+        if parsed.get('type') not in (None, 'invalid_request_error'):
+            continue
+        if any(code in _POLICY_CODES for code in (parsed.get('code'), parsed.get('upstream_code'))):
+            continue
+        message = parsed.get('message') or ''
+        lower = message.lower()
+        # 与 services/gateway/src/service/native_signature_repair.rs:148-150 严格同口径并排除拒答文本。
+        if ('signature' in lower and ('thinking' in lower or 'thought_signature' in lower)
+                and ('invalid' in lower or 'corrupt' in lower) and 'refusal' not in lower):
+            return message
+    return None
 
 
 def _proxy(url):
@@ -165,10 +349,14 @@ class DirectModel:
     def __init__(self, actor):
         """建立会话专属许可。@param actor 原生账号会话。@return 无。"""
         self.actor = actor
+        cli_version = getattr(actor, 'cli_version', None)
+        # 仅显式使用 2.1.354+ 无 preload 版本时关闭旁读；旧版本或未指明版本的测试替身沿用 preload 路径。
+        self.uses_preload = cli_version is None or cli_version in _PRELOAD_CLI_VERSIONS
         self.bearer = token_urlsafe(32)
         self.startup_bearer = token_urlsafe(32)
         self.startup_proxy = None
         self.transport_bearer = token_urlsafe(32) if getattr(actor, 'cli_version', None) == '2.1.293' else None
+        self.otlp_bearer = token_urlsafe(32) if not self.uses_preload else None
         self.authorized_turn = None
         self.started = Event()
         self.step = None
@@ -184,6 +372,12 @@ class DirectModel:
         self.repair_input = None
         self.retry_attempt = None
         self.retry_history = self.history_text = self.original_rejection = None
+        self.pending_error = None
+        self.stream_interrupted_tool = None
+        self.startup_tasks = set()
+        self.startup_closing = False
+        self._otlp_usage = {}
+        self._otlp_errors = {}
         self.tunnel_task = None
         self.tunnel_step = None
         self.projection = None
@@ -191,6 +385,111 @@ class DirectModel:
         self.permit_step = None
         self.permit_parts = []
         self.permit_bytes = 0
+
+    def observe_otlp_logs(self, data):
+        """解析本会话回环 OTLP /v1/logs 载荷，按 request_id 索引模型用量与 400 诊断。
+
+        @param data OTLP HTTP/JSON 日志正文。
+        @return 空应答字典。
+        """
+        if self.uses_preload or not isinstance(data, dict):
+            return {}
+        usage_updates = []
+        error_updates = []
+        resource_logs = data.get('resourceLogs')
+        if not isinstance(resource_logs, list):
+            return {}
+        for resource in resource_logs:
+            scope_logs = resource.get('scopeLogs') if isinstance(resource, dict) else None
+            if not isinstance(scope_logs, list):
+                continue
+            for scope in scope_logs:
+                records = scope.get('logRecords') if isinstance(scope, dict) else None
+                if not isinstance(records, list):
+                    continue
+                for record in records:
+                    if not isinstance(record, dict):
+                        continue
+                    attrs = _otlp_attributes(record)
+                    event_name = attrs.get('event.name')
+                    request_id = attrs.get('request_id')
+                    if not isinstance(request_id, str) or not _REQUEST_ID_PATTERN.fullmatch(request_id):
+                        continue
+                    if event_name == 'api_request':
+                        usage = self._otlp_record_usage(attrs)
+                        if usage is not None:
+                            usage_updates.append((request_id, usage))
+                    elif event_name == 'api_error':
+                        status_code = attrs.get('status_code')
+                        error_text = attrs.get('error')
+                        if type(status_code) is int and status_code in (400, 403) and isinstance(error_text, str):
+                            error_updates.append((request_id, {
+                                'status_code': status_code,
+                                'error': error_text[:16384],
+                                'truncated': len(error_text) > 16384,
+                                'attempt': attrs.get('attempt') if type(attrs.get('attempt')) is int else None,
+                            }))
+        if not usage_updates and not error_updates:
+            return {}
+        with self.actor.changed:
+            for request_id, usage in usage_updates:
+                self._otlp_usage[request_id] = usage
+                while len(self._otlp_usage) > _OTLP_CACHE_LIMIT:
+                    self._otlp_usage.pop(next(iter(self._otlp_usage)))
+            for request_id, error in error_updates:
+                self._otlp_errors[request_id] = error
+                while len(self._otlp_errors) > _OTLP_CACHE_LIMIT:
+                    self._otlp_errors.pop(next(iter(self._otlp_errors)))
+            self.actor.changed.notify_all()
+        return {}
+
+    @staticmethod
+    def _otlp_record_usage(attrs):
+        input_tokens = attrs.get('input_tokens')
+        output_tokens = attrs.get('output_tokens')
+        if (type(input_tokens) is not int or type(output_tokens) is not int
+                or not 0 <= input_tokens <= (1 << 53) - 1 or not 0 <= output_tokens <= (1 << 53) - 1):
+            return None
+        usage = {'input_tokens': input_tokens, 'output_tokens': output_tokens}
+        for source, target in (('cache_read_tokens', 'cache_read_input_tokens'),
+                               ('cache_creation_tokens', 'cache_creation_input_tokens')):
+            value = attrs.get(source)
+            if type(value) is int and 0 <= value <= (1 << 53) - 1:
+                usage[target] = value
+        m5, h1 = attrs.get('cache_creation_5m_tokens'), attrs.get('cache_creation_1h_tokens')
+        if (type(m5) is int and type(h1) is int and 0 <= m5 <= (1 << 53) - 1 and 0 <= h1 <= (1 << 53) - 1
+                and m5 + h1 == usage.get('cache_creation_input_tokens')):
+            usage['cache_creation'] = {'ephemeral_5m_input_tokens': m5, 'ephemeral_1h_input_tokens': h1}
+        return usage
+
+    def otlp_usage(self, request_id=None, *, wait_seconds=0.0):
+        """按 request_id 读取本会话 OTLP 报告的精确 6 项 token 用量。
+
+        @param request_id 可选请求 ID，默认取当前步 request_id。
+        @param wait_seconds 可选最大等待秒数（用于 /end 或 /web-search-result 短等批量导出）。
+        @return 规范化用量字典或空值。
+        """
+        if self.uses_preload:
+            return None
+        with self.actor.changed:
+            rid = request_id or self.request_id
+            if not rid:
+                return None
+            if rid not in self._otlp_usage and wait_seconds > 0:
+                self.actor.changed.wait_for(lambda: rid in self._otlp_usage or self.actor.dead.is_set(), wait_seconds)
+            record = self._otlp_usage.get(rid)
+            return dict(record) if record is not None else None
+
+    def _wait_otlp_error(self, request_id, *, wait_seconds=_OTLP_WAIT_SECONDS):
+        if self.uses_preload or not request_id:
+            return None
+        with self.actor.changed:
+            if request_id not in self._otlp_errors and wait_seconds > 0:
+                self.actor.changed.wait_for(
+                    lambda: request_id in self._otlp_errors or self.actor.dead.is_set(), wait_seconds
+                )
+            record = self._otlp_errors.get(request_id)
+            return dict(record) if record is not None else None
 
     def bind_transcript(self, prepare, config, work, native_id):
         """绑定本进程实际使用的原生档案。@param prepare 原历史选择器。@param config 私有配置目录。
@@ -264,10 +563,10 @@ class DirectModel:
                 quota_headers=quota_headers)
         return None
 
-    def _model_error(self, status, request_id, quota_headers):
-        record = self._take_error_record('flower-model-error.json', request_id)
+    @staticmethod
+    def _error_from_summary(status, record, request_id, quota_headers):
         raw = b''
-        if record and record.get('status') == status:
+        if isinstance(record, dict) and record.get('status') == status:
             # 仅消费固定分类与结构位置。用户正文、工具参数及凭据可能出现在上游的自由文本里。
             error_type = record.get('type')
             if not isinstance(error_type, str) or error_type not in _ERROR_TYPES:
@@ -276,18 +575,23 @@ class DirectModel:
             message = _ERROR_REASONS.get(reason) if isinstance(reason, str) else None
             message = message or _ERROR_TYPES[error_type]
             field = record.get('field')
-            if isinstance(field, str) and re.fullmatch(
-                    r'(?:messages|tools|system|tool_choice|thinking|output_config|max_tokens|model|metadata|temperature|cache_control)'
-                    r'(?:\.(?:[0-9]{1,7}|content|tool_use_id|input_schema|type|name|signature)|\[[0-9]{1,7}\])*', field):
+            if isinstance(field, str) and _VALID_ERROR_FIELD.fullmatch(field):
                 message = f'{field}：{message}'
             error = {'type': error_type, 'message': message}
             policy = record.get('policy')
-            if policy in ('content_policy', 'content_filter', 'content_filter_refusal', 'cyber_policy',
-                          'moderation_blocked', 'safety_violation', 'usage_policy', 'reasoning_extraction'):
+            if policy in _POLICY_CODES:
                 error.update(code=policy, message='上游按内容政策拒绝了请求')
             raw = encode({'type': 'error', 'error': error})
         return ModelResponseError(status, raw, source='managed_oauth_http', upstream_request_id=request_id,
                                   quota_headers=quota_headers)
+
+    def _model_error(self, status, request_id, quota_headers):
+        record = self._take_error_record('flower-model-error.json', request_id)
+        if record is None and not self.uses_preload and status in (400, 403) and request_id:
+            otlp_error = self._otlp_errors.get(request_id)
+            if otlp_error is not None and otlp_error.get('status_code') == status:
+                record = _classify_error_text(status, None, otlp_error)
+        return self._error_from_summary(status, record, request_id, quota_headers)
 
     def thinking_progress(self, index, ordinal):
         """读取本次响应、同一块同一分片的上游进度。@return 供应商计数及可选显示方式。"""
@@ -479,6 +783,12 @@ class DirectModel:
         body = json.loads(payload['body'])
         with actor.driver.lock, actor.changed:
             step, handle = self._current(sending=True)
+            if not self.uses_preload:
+                # 模型请求一旦触发即关闭启动期隧道窗口；若仍有未退出的启动隧道，发取消并 fail-closed 拒绝。
+                self.startup_closing = True
+                if self.startup_tasks:
+                    self._cancel_startup_tasks_locked()
+                    raise DirectRejected('启动期受管代理隧道尚未关闭')
             if scoped and self.authorized_turn != (step, step.native):
                 raise DirectRejected('核心步骤已结束')
             if step.claimed and self.retry_history is not None and self.retry_attempt is not None:
@@ -495,8 +805,15 @@ class DirectModel:
                             raise DirectRejected('重试请求的提供方参数已变更')
                 self.ticket, self.tunnel_step = token_urlsafe(32), None
                 self.retry_history = self.repair_tools = self.history_text = None
+                self.pending_error = None
                 _audit('tui_direct_model_permitted', handle, step=step.native[1], repair_attempt_id=self.retry_attempt)
                 return self._permit_reply(step, handle, scoped, repair_id=self.retry_attempt)
+            if (not self.uses_preload and step.claimed and self.retry_history is None
+                    and step is self.step and self.pending_client_tool()):
+                # 2.1.354 在工具流中途截断后立即重试第二次 http.fetch；拦截二次发送并立即标记工具流中断。
+                self.stream_interrupted_tool = step
+                actor.abort(RuntimeError('上游工具流在交付前中断'), stage='tool_stream')
+                raise DirectRejected('上游工具流已中断，禁止重入模型请求')
             web_search = getattr(actor, "web_search", None)
             if web_search is not None:
                 self.current_web_search()
@@ -525,6 +842,8 @@ class DirectModel:
             self.repair_input = payload['body'].encode() if exchange and has_history else None
             self.repair_tools = (body.get('tools'), body.get('tool_choice')) if self.repair_input else None
             self.retry_attempt = self.original_rejection = None
+            self.pending_error = None
+            self.stream_interrupted_tool = None
             self.step, self.ticket = step, token_urlsafe(32)
             if web_search is not None:
                 self.web_search_ticket = self.ticket
@@ -532,8 +851,8 @@ class DirectModel:
             self.context_ticket = self.empty_context = None
             self.request_id = None
             self.read_opening = False
-            if self.opening_path is not None:
-                # 即使提供方复用回执 ID，也只接受本次许可之后由本进程写出的开场。
+            if self.uses_preload and self.opening_path is not None:
+                # 即使提供方复用回执 ID，也只接受本次许可之后由本进程写出的开场；无 preload 版本保持 read_opening=False。
                 with suppress(OSError):
                     self.opening_path.unlink(missing_ok=True)
                     self.opening_path.with_name('flower-thinking-progress.json').unlink(missing_ok=True)
@@ -599,6 +918,38 @@ class DirectModel:
         """查询模型隧道状态。@return 当前是否持有模型隧道。"""
         return self.tunnel_task is not None
 
+    def _startup_window_open(self):
+        """判定无 preload 版本是否仍处于启动期官方 GET 放行窗口。"""
+        actor = self.actor
+        # _Actor.events() 在拉起 CLI 前已预建 WireStep，因此以 step.native/claimed 判定尚未进入模型步骤。
+        return (not self.uses_preload and not self.startup_closing
+                and not actor.startup_complete.is_set()
+                and (actor.step is None or (actor.step.native is None and not actor.step.claimed)))
+
+    def _cancel_startup_tasks_locked(self):
+        for task in tuple(self.startup_tasks):
+            with suppress(RuntimeError):
+                task.get_loop().call_soon_threadsafe(task.cancel)
+
+    def cancel_startup_tunnels(self):
+        """非阻塞关闭启动窗口并通知取消所有在途启动隧道（用于 abort 清理路径）。@return 无。"""
+        with self.actor.changed:
+            self.startup_closing = True
+            self._cancel_startup_tasks_locked()
+
+    def close_startup_tunnels(self, timeout=5.0):
+        """关闭启动期 CONNECT 窗口并等待所有启动隧道彻底退出后返回（完成屏障）。
+
+        @param timeout 等待在途启动隧道退出的剩余预算秒数。
+        @return 无；超时抛出 TimeoutError 以 fail-closed 阻断进入模型阶段。
+        """
+        with self.actor.changed:
+            self.startup_closing = True
+            self._cancel_startup_tasks_locked()
+            if self.startup_tasks:
+                if not self.actor.changed.wait_for(lambda: not self.startup_tasks, max(0.0, timeout)):
+                    raise TimeoutError('启动期受管代理隧道关闭超时')
+
     def connect(self, http):
         """沿原进程的启动读取或已花费模型许可建立账号代理隧道。@param http 当前 CONNECT。@return 无。"""
         actor = self.actor
@@ -634,7 +985,45 @@ class DirectModel:
             except (OSError, RelayError, asyncio.IncompleteReadError):
                 return
             return
+        with actor.changed:
+            startup = self._startup_window_open()
+        if startup:
+            asyncio.run(self._connect_startup(http))
+            return
         asyncio.run(self._connect_model(http))
+
+    async def _connect_startup(self, http):
+        actor = self.actor
+        task = asyncio.current_task()
+        try:
+            with actor.changed:
+                if not self._startup_window_open() or http.path != f'{MODEL_HOST}:443':
+                    raise DirectRejected('官方启动隧道窗口已关闭或目标无效')
+                process, handle, token = self._startup_claim()
+            if not _cli_peer(process, http):
+                raise DirectRejected('官方启动隧道不属于当前进程')
+            while True:
+                url, current_config = actor.driver.launcher.startup_proxy(handle.reservation)
+                proxy = _proxy(url)
+                with actor.changed:
+                    self._check_startup_claim(process, handle, token)
+                    if not self._startup_window_open():
+                        raise DirectRejected('官方启动隧道窗口已关闭')
+                    if not current_config():
+                        continue
+                    self.startup_tasks.add(task)
+                    break
+        except (OSError, ValueError):
+            http.send_error(403)
+            return
+        try:
+            await _relay(http, proxy)
+        except (OSError, RelayError, asyncio.IncompleteReadError, asyncio.CancelledError):
+            return
+        finally:
+            with actor.changed:
+                self.startup_tasks.discard(task)
+                actor.changed.notify_all()
 
     async def _connect_model(self, http):
         actor = self.actor
@@ -789,6 +1178,19 @@ class DirectModel:
             original, self.repair_input = self.repair_input, None
             if self.retry_attempt is not None:
                 handle.repair_attempt_id = self.retry_attempt
+            if not self.uses_preload and status in (400, 403):
+                # 2.1.354 无 preload 时，400/403 正文随后经 session.append / OTLP api_error 到达；
+                # 常规步骤在 /end 交接，独立 WebSearch 在 /web-search-result 按同 request_id 短等 OTLP 后交接（搜索禁签名修复）。
+                is_search = getattr(actor, 'web_search', None) is not None
+                self.pending_error = {
+                    'status': status,
+                    'step': step,
+                    'handle': handle,
+                    'request_id': request_id,
+                    'quota_headers': handle.quota_headers,
+                    'original': original if status == 400 and not is_search else None,
+                }
+                return {}
             rejected = self._signature_error(request_id, handle.quota_headers) if status == 400 and original else None
         # 网关可能先等账号并发位。等待时允许状态查询、取消、断线及工具释放取得原锁。
         restored = (handle.signature_exchange(original, rejected)
@@ -818,6 +1220,116 @@ class DirectModel:
                 actor.abort(ModelResponseError(502, b'', source='local_provider_event'))
         return {}
 
+    def resolve_pending_error(self, data):
+        """在 /end 消费无 preload 场景的待决 400/403，执行脱敏分类、策略封禁取证或 400 签名修复交换。
+
+        @param data session.js /end 回调载荷（含可选 errorText / errorTextTruncated）。
+        @return 命中 400 签名修复重试时返回 {'repair': True}；否则中止会话并抛出 DirectRejected。
+        """
+        actor = self.actor
+        with actor.changed:
+            pending = self.pending_error
+            if pending is None:
+                raise DirectRejected('当前步骤没有待处理的错误响应')
+            step, handle = self._current()
+            if (step is not pending['step'] or handle is not pending['handle']
+                    or step.native != (data.get('turn'), data.get('step'))):
+                raise DirectRejected('错误交接事件不属于当前直发步骤')
+            status = pending['status']
+            error_text = data.get('errorText') if isinstance(data.get('errorText'), str) else None
+            truncated = data.get('errorTextTruncated') is True
+            request_id = pending['request_id']
+            # session.append 缺失（如 Prompt is too long 晚于 turn.step.done）时短等绑定同 request_id 的 OTLP api_error。
+            otlp_error = (self._wait_otlp_error(request_id) if error_text is None
+                          else (dict(self._otlp_errors[request_id]) if request_id and request_id in self._otlp_errors else None))
+            if otlp_error is not None and otlp_error.get('status_code') != status:
+                otlp_error = None
+            if self.pending_error is not pending:
+                raise DirectRejected('错误响应已被并发终结')
+            self.pending_error = None
+            original = pending['original']
+            quota_headers = pending['quota_headers']
+            sanitized = self._error_from_summary(
+                status, _classify_error_text(status, error_text, otlp_error), request_id, quota_headers,
+            )
+            rejected = None
+            if status == 400 and original and getattr(handle, 'signature_exchange', None) is not None:
+                sig_message = _signature_rejection_message(error_text, truncated, otlp_error)
+                if sig_message is not None:
+                    rejected = ModelResponseError(
+                        400,
+                        encode({
+                            'type': 'error',
+                            'error': {'type': 'invalid_request_error', 'message': sig_message},
+                            **({'request_id': request_id} if request_id else {}),
+                        }),
+                        source='managed_oauth_http',
+                        complete=True,
+                        upstream_request_id=request_id,
+                        quota_headers=quota_headers,
+                    )
+                    # 锁外交换前先登记脱敏首错，防止超时、退出或凭据过期导致首错退化为 502。
+                    self.original_rejection = sanitized
+        # 锁外执行网关签名交换，避免阻塞取消、断线或 OTLP 回环线程。
+        restored = (handle.signature_exchange(original, rejected)
+                    if rejected is not None and rejected.signature_evidence is not None else None)
+        with actor.changed:
+            if actor.step is not step or actor.claim is not handle or actor.dead.is_set():
+                raise DirectRejected('等待签名修复时原预留已结束')
+            if restored is not None:
+                try:
+                    self._current(sending=True)
+                except DirectRejected:
+                    # 锁外等待期间凭据或预留过期：交回首个 400 拒绝，避免 Rust 端判定缺少可核验回包。
+                    first_rejection, self.original_rejection = self.original_rejection, None
+                    actor.abort(first_rejection or sanitized)
+                    raise
+                repaired, self.retry_attempt = restored
+                self.original_rejection = sanitized
+                self.retry_history = json.loads(repaired)['messages']
+                self.history_text = encode(self.retry_history).decode() if len(repaired) >= 3 * 1024 * 1024 else None
+                self.request_id = None
+                return {'repair': True}
+            self.original_rejection = None
+            actor.abort(sanitized)
+            raise DirectRejected(f'直发模型返回 HTTP {status}')
+
+    def resolve_web_search_error(self):
+        """在 /web-search-result 消费无 preload 搜索的待决 400/403，按同 request_id 短等 OTLP 保留策略证据。
+
+        @return 脱敏后的 ModelResponseError（400/403），无待决错误时返回 None。
+        """
+        with self.actor.changed:
+            pending = self.pending_error
+            if pending is None:
+                return None
+            status = pending['status']
+            request_id = pending['request_id']
+            otlp_error = self._wait_otlp_error(request_id) if request_id else None
+            if otlp_error is not None and otlp_error.get('status_code') != status:
+                otlp_error = None
+            if self.pending_error is not pending:
+                return None
+            self.pending_error = None
+            summary = _classify_error_text(status, None, otlp_error)
+            return self._error_from_summary(status, summary, request_id, pending['quota_headers'])
+
+    def consume_pending_error(self):
+        """在 /failed、控制失败或 abort 路径优先消费未决 400/403 或交换中首错，避免退化为 502。@return 受控错误或空。"""
+        with self.actor.changed:
+            pending = self.pending_error
+            if pending is not None:
+                self.pending_error = None
+                status = pending['status']
+                request_id = pending['request_id']
+                otlp_error = (dict(self._otlp_errors[request_id])
+                              if request_id and request_id in self._otlp_errors
+                              and self._otlp_errors[request_id].get('status_code') == status else None)
+                summary = _classify_error_text(status, None, otlp_error)
+                return self._error_from_summary(status, summary, request_id, pending['quota_headers'])
+            original, self.original_rejection = self.original_rejection, None
+            return original
+
     def _observed(self, payload):
         with self.actor.changed:
             step, handle = self._current()
@@ -841,13 +1353,18 @@ class DirectModel:
     def close_response(self, payload):
         """核对 CLI 的步骤结果后写入本地投影的终态。@param payload 已关联步骤结果。@return 核对后的步骤结果。"""
         projection = self._observed(payload)
-        # 2.1.293 零块时只有停止分片保留原因。原流与分片一致时才能补回 CLI 省略的字段。
-        if (self.empty_context and not self.step.started and projection.stop == ('model_context_window_exceeded', None)
+        # 零块 model_context_window_exceeded 时只有停止分片保留原因；293 沿旁读补回，354 沿同 request_id 的 OTLP 补回。
+        if (not self.step.started and projection.stop == ('model_context_window_exceeded', None)
                 and payload.get('reason') in (None, 'model_context_window_exceeded')
                 and payload.get('usage') is None and payload.get('answer') == ''):
-            projection.opening, usage = self.empty_context
-            projection.stop = (projection.stop[0], usage)
-            payload = {**payload, 'reason': projection.stop[0], 'usage': usage}
+            if self.empty_context:
+                projection.opening, usage = self.empty_context
+                projection.stop = (projection.stop[0], usage)
+                payload = {**payload, 'reason': projection.stop[0], 'usage': usage}
+            elif not self.uses_preload and (usage := self.otlp_usage(wait_seconds=_OTLP_WAIT_SECONDS)) is not None:
+                projection.opening = usage
+                projection.stop = (projection.stop[0], usage)
+                payload = {**payload, 'reason': projection.stop[0], 'usage': usage}
         projection.finish(payload)
         return payload
 
@@ -859,10 +1376,13 @@ class DirectModel:
         self.projection = None
         self.repair_input = self.repair_tools = None
         self.retry_history = self.history_text = self.original_rejection = None
+        self.pending_error = self.stream_interrupted_tool = None
         self.permit_step, self.permit_parts, self.permit_bytes = None, [], 0
 
     def interrupted_tool(self, step):
-        """核对原进程旁读的截断标记。@param step 已退场的投影步骤。@return 是否为同一 HTTPS 响应。"""
+        """核对原进程旁读或二次 permit 拦截的截断标记。@param step 已退场的投影步骤。@return 是否为同一 HTTPS 响应。"""
+        if not self.uses_preload:
+            return step is self.step and self.stream_interrupted_tool is step and self.http_ok
         if (step is not self.step or not self.http_ok or not self.request_id or not self.read_opening
                 or self.opening_path is None or self.actor.process is None):
             return False
@@ -885,6 +1405,18 @@ class DirectModel:
         """读取原响应的工具进度。@param step 原模型步骤。
         @return 已核对进程和请求的进度字典，缺少有效快照时为空字典。
         """
+        if not self.uses_preload:
+            if step is not self.step or not self.http_ok or step.stopped:
+                return {}
+            if step.protect_tool_replay:
+                return {'blocked': True, 'recoverable': False, 'interrupted': False}
+            if self.pending_client_tool():
+                return {
+                    'recoverable': True,
+                    'interrupted': self.stream_interrupted_tool is step,
+                    'blocked': False,
+                }
+            return {}
         if (step is not self.step or not self.http_ok or not self.request_id or not self.read_opening
                 or self.opening_path is None or self.actor.process is None):
             return {}
@@ -937,7 +1469,9 @@ class _Projection:
     def _open(self):
         if not self.step.started:
             usage = self.opening = self.opening or self.direct.opening_usage()
-            self.handle.opening_usage_placeholder = usage is None
+            # 仅流式响应会在首帧先发占位零用量；普通非流式 JSON（stream=False）由终态合并真实用量，不可误标占位。
+            if getattr(self.handle, 'stream', True):
+                self.handle.opening_usage_placeholder = usage is None
             self._emit({'type': 'message_start', 'message': {'id': 'msg_' + uuid4().hex, 'type': 'message',
                 'role': 'assistant', 'model': self.step.native_model, 'content': [], 'stop_reason': None,
                 'stop_sequence': None, 'usage': usage if usage is not None else {'input_tokens': 0, 'output_tokens': 0}}})
@@ -979,7 +1513,7 @@ class _Projection:
         if self.stop is not None:
             raise ValueError('原生直发终态后收到新的分片')
         if kind == 'stop':
-            self.stop = (chunk.get('stopReason'), chunk.get('usage'))
+            self.stop = (chunk.get('stopReason'), _normalize_turn_usage(chunk.get('usage')))
             self.stop_sequence = chunk.get('stopSequence')
             return
         native = chunk['index']
@@ -993,7 +1527,8 @@ class _Projection:
             self.thinking_ordinals[native] = ordinal
             count, display = self.direct.thinking_progress(native, ordinal)
             fragment = chunk['text']
-            if not fragment and count is None:
+            # 2.1.354 无 preload 时 omitted 思考仍会实时到达空分片；透传空 delta 以即时开块计时并刷新保活。
+            if not fragment and count is None and self.direct.uses_preload:
                 return
             if native not in self.thinking:
                 block = {'type': 'thinking', 'thinking': '', 'signature': ''}
@@ -1047,7 +1582,7 @@ class _Projection:
         return self.usage_prefix + _frame(event)
 
     def finish(self, result):
-        reason, usage = result.get('reason'), result.get('usage')
+        reason, usage = result.get('reason'), _normalize_turn_usage(result.get('usage'))
         # 上下文到顶也有完整的文本终态。已开始工具时仍须等同一组的 tool_use 证明。
         valid_reason = reason == 'tool_use' if self.tools else reason in (
             'end_turn', 'max_tokens', 'stop_sequence', 'refusal', 'model_context_window_exceeded'
@@ -1071,7 +1606,8 @@ class _Projection:
         complete = complete_stop and (bool(self.tools) or (isinstance(answer, str)
             and self.text_digest.digest() == sha256(answer.encode()).digest()))
         if not complete:
-            if reason == 'refusal':
+            # 2.1.354 零块拒答时 turn.step.done 的 stopReason 可能省略为 None，须同步核对 stop 分片。
+            if reason == 'refusal' or (reason is None and self.stop is not None and self.stop[0] == 'refusal'):
                 # 仅凭原生拒答原因登记策略封禁，公开响应仍须等待完整的内容和用量来源。
                 envelope = {'type': 'error', 'error': {'type': 'api_error', 'message': 'V2 模型响应无效或提前终止'}}
                 error = ModelResponseError(502, encode(envelope), source='local_provider_event')

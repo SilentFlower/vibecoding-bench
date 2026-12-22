@@ -423,9 +423,13 @@ impl AccountStore {
                 .try_get::<i32, _>("native_system_prompt_as_user_reminder")
                 .unwrap_or(0)
                 != 0,
-            tui_cli_version: row.try_get::<String, _>("tui_cli_version").ok()
-                .and_then(|value| serde_json::from_value(serde_json::Value::String(value)).ok())
-                .unwrap_or_default(),
+            tui_cli_version: crate::model::account::TuiCliVersion::from_columns(
+                row.try_get::<String, _>("tui_cli_version").ok().as_deref(),
+                row.try_get::<String, _>("tui_cli_version_override")
+                    .ok()
+                    .filter(|value| !value.is_empty())
+                    .as_deref(),
+            ),
             tui_system_prompt_policy: row
                 .try_get::<String, _>("tui_system_prompt_policy")
                 .ok()
@@ -561,8 +565,8 @@ impl AccountStore {
                 account_uuid, organization_uuid, subscription_type,
                 concurrency, priority, rpm_limit, auto_poll_usage,
                 allow_fast_mode, upstream_session_pool_enabled, upstream_session_pool_size, upstream_session_ttl_minutes,
-                upstream_session_refresh_policy, five_hour_usage_limit_percent, seven_day_usage_limit_percent, rate_limit_tier, request_backend, platform, agy_system_prompt_homoglyph_enabled, agy_gif_frames_enabled, agy_disable_safety_filtering, agy_system_prompt_as_user_reminder, ignore_client_system_prompt, tui_cli_version, native_system_prompt_as_user_reminder, agy_progress_prompt, claude_subagent_prompt, agy_auto_compact_override, agy_subagent_prompt, agy_v2_preserve_client_context, agy_keep_model_identity, agy_keep_git_attribution, agy_keep_token_budget, agy_keep_builtin_claude_skills)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,{},{},{},$12,{},{},{},$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47,$48)
+                upstream_session_refresh_policy, five_hour_usage_limit_percent, seven_day_usage_limit_percent, rate_limit_tier, request_backend, platform, agy_system_prompt_homoglyph_enabled, agy_gif_frames_enabled, agy_disable_safety_filtering, agy_system_prompt_as_user_reminder, ignore_client_system_prompt, tui_cli_version, native_system_prompt_as_user_reminder, agy_progress_prompt, claude_subagent_prompt, agy_auto_compact_override, agy_subagent_prompt, agy_v2_preserve_client_context, agy_keep_model_identity, agy_keep_git_attribution, agy_keep_token_budget, agy_keep_builtin_claude_skills, tui_cli_version_override)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,{},{},{},$12,{},{},{},$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47,$48,NULLIF($49,''))
             RETURNING id, CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at"#,
             self.ts(9),
             self.ts(10),
@@ -612,7 +616,7 @@ impl AccountStore {
             .bind(i32::from(a.agy_disable_safety_filtering))
             .bind(i32::from(a.agy_system_prompt_as_user_reminder))
             .bind(i32::from(a.ignore_client_system_prompt))
-            .bind(a.tui_cli_version.as_str())
+            .bind(a.tui_cli_version.legacy_column())
             .bind(i32::from(a.native_system_prompt_as_user_reminder))
             .bind(a.agy_progress_prompt.as_str())
             .bind(a.claude_subagent_prompt.as_str())
@@ -623,6 +627,7 @@ impl AccountStore {
             .bind(i32::from(a.agy_client_extensions.git_attribution))
             .bind(i32::from(a.agy_client_extensions.token_budget))
             .bind(i32::from(a.agy_client_extensions.builtin_claude_skills))
+            .bind(a.tui_cli_version.override_column())
             .fetch_all(&mut *transaction)
             .await?;
         let row = rows.first().ok_or(AppError::NotFound)?;
@@ -687,6 +692,7 @@ impl AccountStore {
                 tui_system_prompt_policy=COALESCE(NULLIF($33,''),tui_system_prompt_policy),
                 ignore_client_system_prompt=COALESCE(NULLIF($34,-1),ignore_client_system_prompt),
                 tui_cli_version=COALESCE(NULLIF($35,''),tui_cli_version),
+                tui_cli_version_override=CASE WHEN $35='' THEN tui_cli_version_override ELSE NULLIF($38,'') END,
                 native_system_prompt_as_user_reminder=COALESCE(NULLIF($36,-1),native_system_prompt_as_user_reminder),
                 claude_subagent_prompt=COALESCE(NULLIF($37,''),claude_subagent_prompt), updated_at={}
             WHERE id=$28"#,
@@ -740,7 +746,12 @@ impl AccountStore {
                     .then(|| i32::from(a.ignore_client_system_prompt))
                     .unwrap_or(-1),
             )
-            .bind(prompt_fields.contains(&"tui_cli_version").then(|| a.tui_cli_version.as_str()).unwrap_or_default())
+            .bind(
+                prompt_fields
+                    .contains(&"tui_cli_version")
+                    .then(|| a.tui_cli_version.legacy_column())
+                    .unwrap_or_default(),
+            )
             .bind(
                 prompt_fields
                     .contains(&"native_system_prompt_as_user_reminder")
@@ -751,6 +762,12 @@ impl AccountStore {
                 prompt_fields
                     .contains(&"claude_subagent_prompt")
                     .then(|| a.claude_subagent_prompt.as_str())
+                    .unwrap_or_default(),
+            )
+            .bind(
+                prompt_fields
+                    .contains(&"tui_cli_version")
+                    .then(|| a.tui_cli_version.override_column())
                     .unwrap_or_default(),
             )
             .execute(&self.pool)
@@ -766,6 +783,18 @@ impl AccountStore {
         let mut args = AnyArguments::default();
         let mut assignments = Vec::new();
         for field in fields {
+            if *field == "tui_cli_version" {
+                // 原子双写基础列与覆盖列，保障回滚旧网关兼容性并在切回 293/321 时立即清空覆盖值。
+                let base_index = assignments.len() + 1;
+                args.add(account.tui_cli_version.legacy_column());
+                assignments.push(format!("tui_cli_version=${base_index}"));
+                let override_index = assignments.len() + 1;
+                args.add(account.tui_cli_version.override_column());
+                assignments.push(format!(
+                    "tui_cli_version_override=NULLIF(${override_index},'')"
+                ));
+                continue;
+            }
             let text = match *field {
                 "name" => Some(Some(account.name.clone())),
                 "agy_progress_prompt" => Some(Some(account.agy_progress_prompt.as_str().into())),
@@ -778,7 +807,6 @@ impl AccountStore {
                 }
                 "proxy_url" => Some(Some(account.proxy_url.clone())),
                 "request_backend" => Some(Some(account.request_backend.clone())),
-                "tui_cli_version" => Some(Some(account.tui_cli_version.as_str().into())),
                 "tui_system_prompt_policy" => {
                     Some(Some(account.tui_system_prompt_policy.as_str().into()))
                 }
@@ -1560,7 +1588,7 @@ impl AccountStore {
 }
 
 // 将原生 JSON/时间列统一投影为文本，避免 SQLx Any 无法解码 PostgreSQL 类型。
-const ACCOUNT_COLS: &str = r#"id, platform, agy_system_prompt_homoglyph_enabled, agy_system_prompt_as_user_reminder, agy_v2_preserve_client_context, agy_keep_model_identity, agy_keep_git_attribution, agy_keep_token_budget, agy_keep_builtin_claude_skills, agy_progress_prompt, agy_subagent_prompt, agy_auto_compact_override, claude_subagent_prompt, ignore_client_system_prompt, native_system_prompt_as_user_reminder, tui_cli_version, tui_system_prompt_policy, agy_gif_frames_enabled, agy_disable_safety_filtering, name, email, status, token, auth_type, access_token, refresh_token,
+const ACCOUNT_COLS: &str = r#"id, platform, agy_system_prompt_homoglyph_enabled, agy_system_prompt_as_user_reminder, agy_v2_preserve_client_context, agy_keep_model_identity, agy_keep_git_attribution, agy_keep_token_budget, agy_keep_builtin_claude_skills, agy_progress_prompt, agy_subagent_prompt, agy_auto_compact_override, claude_subagent_prompt, ignore_client_system_prompt, native_system_prompt_as_user_reminder, tui_cli_version, COALESCE(tui_cli_version_override, '') AS tui_cli_version_override, tui_system_prompt_policy, agy_gif_frames_enabled, agy_disable_safety_filtering, name, email, status, token, auth_type, access_token, refresh_token,
     CAST(oauth_expires_at AS TEXT) AS oauth_expires_at,
     CAST(oauth_refreshed_at AS TEXT) AS oauth_refreshed_at, auth_error, proxy_url, device_id,
     CAST(canonical_env AS TEXT) AS canonical_env,

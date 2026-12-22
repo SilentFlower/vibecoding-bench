@@ -1,0 +1,8 @@
+{
+  "id": "12-22-cc-v2-upgrade-354",
+  "name": "cc-v2-upgrade-354",
+  "title": "CC V2 (tui_v2) 升级 Claude Code 2.1.354 并脱离 BUN_OPTIONS preload",
+  "status": "completed",
+  "createdAt": "2026-12-22",
+  "completedAt": "2026-12-22"
+}

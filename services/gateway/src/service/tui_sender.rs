@@ -791,7 +791,7 @@ impl TuiSender {
         let identity = Identity::decode(request.headers(), binding)?;
         let mut versions = request.headers().get_all(TUI_CLI_PREFERENCE).iter();
         let version = versions.next().map(|value| {
-            value.to_str().ok().filter(|v| matches!(*v, "2.1.293" | "2.1.321") && versions.next().is_none())
+            value.to_str().ok().filter(|v| matches!(*v, "2.1.293" | "2.1.321" | "2.1.354") && versions.next().is_none())
                 .map(str::to_owned).ok_or_else(invalid_identity)
         }).transpose()?;
         let mut reclaim = request.headers().get_all(TUI_PRESSURE_RECLAIM).iter();
@@ -1043,11 +1043,20 @@ impl TuiSender {
                 .await
                 .map_err(|_| unavailable())?;
             verify_reply(&reply, &proof).map_err(|_| unavailable())?;
-            if direct_required
-                && version.as_deref() == Some("2.1.293")
-                && reply["cli_version_selection"].as_u64() != Some(1)
-            {
-                return Err(unavailable());
+            if direct_required && let Some(requested) = version.as_deref() {
+                let selection_supported = reply["cli_version_selection"].as_u64() == Some(1);
+                if requested == "2.1.293" && !selection_supported {
+                    return Err(unavailable());
+                }
+                if requested == "2.1.354" {
+                    // 2.1.354 需要节点显式回报支持该版本且策略已切至新版 engine.js，缺失时 fail-closed。
+                    let supported = reply["supported_cli_versions"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item.as_str() == Some("2.1.354")));
+                    if !selection_supported || !supported {
+                        return Err(unavailable());
+                    }
+                }
             }
             let cold = reply["native_cold_history_protocol"].as_u64() == Some(1);
             if cold && !managed_oauth {
@@ -2016,7 +2025,7 @@ impl TuiSender {
                 if options.managed
                     && source == TuiBodySource::InteractiveCli
                     && status == StatusCode::OK
-                    && content_type == "text/event-stream"
+                    && matches!(content_type, "text/event-stream" | "application/json")
                     && head["opening_usage_placeholder"].as_bool() == Some(true)
                 {
                     response
@@ -4723,5 +4732,63 @@ mod tests {
         let (pairs, raw) = footer.unwrap();
         assert!(pairs.is_empty());
         assert_eq!(raw.len(), REQUEST_BODY_LIMIT + 2048);
+    }
+
+    /// 2.1.354 预留必须核对节点动态上报的 supported_cli_versions，否则 fail-closed 拒绝。
+    #[tokio::test]
+    async fn v354_prepare_requires_supported_cli_versions_negotiation() {
+        for (supported, expect_ok) in [
+            (None, false),
+            (Some(json!(["2.1.293", "2.1.321"])), false),
+            (Some(json!(["2.1.293", "2.1.321", "2.1.354"])), true),
+        ] {
+            let source = Source::new();
+            let identity = source.identity();
+            let request = Request::builder()
+                .header(RESERVATION_HEADER, header(&identity))
+                .header(TUI_OAUTH_FILE, "1")
+                .header(TUI_DIRECT_HTTPS, "1")
+                .header(TUI_CLI_PREFERENCE, "2.1.354")
+                .body(Body::from(b"{}".as_slice()))
+                .unwrap();
+            let (prepared, _socket) = tokio::join!(
+                source.sender.prepare(&source.binding, Some(&source.config), request),
+                async {
+                    let (connection, _) = source.listener.accept().await.unwrap();
+                    let mut connection = BufReader::new(connection);
+                    let mut proof = read_json(&mut connection).await.unwrap();
+                    assert_eq!(proof["action"], "bind");
+                    proof.as_object_mut().unwrap().remove("action");
+                    proof["ready"] = json!(true);
+                    proof["idle"] = json!(true);
+                    proof["managed_oauth_protocol"] = json!(1);
+                    proof["oauth_file_protocol"] = json!(1);
+                    proof["direct_https_protocol"] = json!(1);
+                    proof["cli_version_selection"] = json!(1);
+                    if let Some(ref versions) = supported {
+                        proof["supported_cli_versions"] = versions.clone();
+                    }
+                    write_json(&mut connection, &proof).await.unwrap();
+                    let prep = read_json(&mut connection).await.unwrap();
+                    assert_eq!(prep["action"], "prepare");
+                    assert_eq!(prep["preferred_cli_version"], "2.1.354");
+                    let mut buf = vec![0u8; prep["body_len"].as_u64().unwrap() as usize];
+                    connection.read_exact(&mut buf).await.unwrap();
+                    proof["kind"] = json!("new");
+                    write_json(&mut connection, &proof).await.unwrap();
+                    connection
+                }
+            );
+            if expect_ok {
+                let response = prepared.unwrap();
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                assert_eq!(
+                    response.headers().get(TUI_CLI_PREFERENCE).and_then(|v| v.to_str().ok()),
+                    Some("2.1.354")
+                );
+            } else {
+                assert_eq!(prepared.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
     }
 }

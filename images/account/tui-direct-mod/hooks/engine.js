@@ -1,6 +1,9 @@
+// 2027-01-05 起经代理或自定义 CA 的付费订阅请求会使用 /v1/messages/ 尾斜杠前缀；仅放行精确模型端点，拒绝子路径。
 const modelURLs = new Set([
   'https://api.anthropic.com/v1/messages',
   'https://api.anthropic.com/v1/messages?beta=true',
+  'https://api.anthropic.com/v1/messages/',
+  'https://api.anthropic.com/v1/messages/?beta=true',
 ])
 
 async function controlScope($, binding) {

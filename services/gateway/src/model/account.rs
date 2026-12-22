@@ -11,12 +11,48 @@ pub enum TuiCliVersion {
     V293,
     #[serde(rename = "2.1.321")]
     V321,
+    #[serde(rename = "2.1.354")]
+    V354,
 }
 
 impl TuiCliVersion {
     /// 供账号存储及私有预留协议使用的完整版本。@return 固定版本。
     pub fn as_str(self) -> &'static str {
-        match self { Self::V293 => "2.1.293", Self::V321 => "2.1.321" }
+        match self {
+            Self::V293 => "2.1.293",
+            Self::V321 => "2.1.321",
+            Self::V354 => "2.1.354",
+        }
+    }
+
+    /// 供冻结列 `tui_cli_version` 落盘的兼容基础值，确保回滚旧网关时不触犯迁移 #19 CHECK 约束。
+    /// @return `'2.1.293'` 或 `'2.1.321'`。
+    pub fn legacy_column(self) -> &'static str {
+        match self {
+            Self::V293 => "2.1.293",
+            Self::V321 | Self::V354 => "2.1.321",
+        }
+    }
+
+    /// 供覆盖列 `tui_cli_version_override` 落盘的值（空串经 SQL `NULLIF` 存为 `NULL`）。
+    /// @return `V354` 返回 `"2.1.354"`，其余返回空串。
+    pub fn override_column(self) -> &'static str {
+        match self {
+            Self::V354 => "2.1.354",
+            Self::V293 | Self::V321 => "",
+        }
+    }
+
+    /// 从基础列与覆盖列共同还原有效版本；旧网关将基础列改回 `'2.1.293'` 时，残留覆盖值自动失效。
+    /// @param base 基础列 `tui_cli_version` 值。
+    /// @param override_value 覆盖列 `tui_cli_version_override` 值。
+    /// @return 还原后的有效 V2 CLI 版本。
+    pub fn from_columns(base: Option<&str>, override_value: Option<&str>) -> Self {
+        match (base, override_value) {
+            (Some("2.1.321"), Some("2.1.354")) => Self::V354,
+            (Some("2.1.321"), _) => Self::V321,
+            _ => Self::V293,
+        }
     }
 }
 

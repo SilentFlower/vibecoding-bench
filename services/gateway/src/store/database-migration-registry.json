@@ -280,6 +280,15 @@
       "predecessor": 30,
       "rollback_mode": "compatible",
       "version": 31
+    },
+    {
+      "checksum": "770ada984e6a7926c0055a10805f7f210f3010951752ddfd2865afa2d5a62055",
+      "engine": "sqlite",
+      "id": "gateway.tui-cli-version-354.32",
+      "kind": "schema",
+      "predecessor": 31,
+      "rollback_mode": "compatible",
+      "version": 32
     }
   ]
 }
