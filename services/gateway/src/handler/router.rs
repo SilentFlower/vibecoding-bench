@@ -2040,7 +2040,7 @@ async fn update_account(
             return Err(AppError::BadRequest("V2 CLI 版本仅适用于 Claude 账号".into()));
         }
         existing.tui_cli_version = serde_json::from_value(version.clone())
-            .map_err(|_| AppError::BadRequest("V2 CLI 版本须为 2.1.293、2.1.321 或 2.1.354".into()))?;
+            .map_err(|_| AppError::BadRequest("V2 CLI 版本须为 2.1.293 或 2.1.354".into()))?;
         prompt_fields.push("tui_cli_version");
     }
     let mut option_fields: Vec<&str> = updates

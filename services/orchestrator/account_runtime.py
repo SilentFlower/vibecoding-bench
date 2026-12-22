@@ -1084,7 +1084,7 @@ class AccountRuntime:
             self._ensure_version(container, '2.1.293')
         needs_direct_cli = tui_direct and (prepare_tui or gateway_configuration.get('request_backend') == 'tui_v2')
         if needs_direct_cli:
-            # 直发环境固定预装全部直发版本（2.1.321 与 2.1.354），保障灰度切换、一键回退与旧工具回执冷恢复。
+            # 直发环境预装本发行直发版本（2.1.354），与默认基线 2.1.293 共存以保障灰度切换与一键回退。
             for direct_version in DIRECT_CLI_VERSIONS:
                 direct_install = root / 'cli' / direct_version
                 direct_ready = (direct_install / '.ready').is_file()

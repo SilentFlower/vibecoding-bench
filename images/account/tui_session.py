@@ -2421,7 +2421,7 @@ class SessionDriver:
         probe = getattr(self.launcher, "supported_cli_versions", None)
         if callable(probe):
             return tuple(probe())
-        return ("2.1.293", "2.1.321")
+        return ("2.1.293",)
 
     def observed_cli_version(self):
         """取得已启动的实际版本；两版并存时留给逐请求诊断。@return 版本或空。"""
@@ -3126,7 +3126,9 @@ class SessionDriver:
                 except ValueError:
                     pass
                 else:
-                    receipt_cli = self.checkpoints.cli_version(actor_key, proof[4]) or '2.1.321'
+                    stored_cli = self.checkpoints.cli_version(actor_key, proof[4])
+                    # 历史 2.1.321 与缺省回执统一归一化至 2.1.293，保留 2.1.354。
+                    receipt_cli = stored_cli if stored_cli in ("2.1.293", "2.1.354") else "2.1.293"
         if receipt_question or history_branch:
             if receipt_group is not None:
                 parent_key, expected, revision = receipt_group
@@ -3579,8 +3581,9 @@ class SessionDriver:
                         elif offer is not None:
                             actor_reservation = {**reservation, "session_id": AGENT_SESSION_PREFIX + str(uuid4())}
                         if checkpoint is not None and self.direct_mode:
-                            # 升级前的直发回执由固定 321 产生；活进程本身已经冻结所选程序。
-                            receipt_cli = self.checkpoints.cli_version(actor_key, revision) or '2.1.321'
+                            # 已退役 2.1.321 与缺少版本记录的存量回执统一落回 2.1.293，保留 2.1.354。
+                            stored_cli = self.checkpoints.cli_version(actor_key, revision)
+                            receipt_cli = stored_cli if stored_cli in ("2.1.293", "2.1.354") else "2.1.293"
                         if receipt_cli is not None and self.direct_mode:
                             actor_reservation = {**actor_reservation, 'cli_version': receipt_cli}
                         actor = _Actor(

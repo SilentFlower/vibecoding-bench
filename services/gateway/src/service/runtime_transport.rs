@@ -3456,12 +3456,11 @@ pub(super) async fn prepare_tui(
             if direct_required
                 && (!reservation.oauth_file
                     || !tui_projection_marker(response.headers(), TUI_DIRECT_HTTPS, "1")
-                    || (matches!(input.cli_version, TuiCliVersion::V293 | TuiCliVersion::V354)
-                        && !tui_projection_marker(
-                            response.headers(),
-                            TUI_CLI_PREFERENCE,
-                            input.cli_version.as_str(),
-                        )))
+                    || !tui_projection_marker(
+                        response.headers(),
+                        TUI_CLI_PREFERENCE,
+                        input.cli_version.as_str(),
+                    ))
             {
                 super::diagnostics::error_stage(TUI_DIRECT_UNAVAILABLE);
                 return Err(TuiV2Unavailable::DirectUnavailable.into_error());
@@ -8406,8 +8405,8 @@ mod tests {
                 reply.insert(TUI_DIRECT_HTTPS, HeaderValue::from_static("1"));
                 if body.as_ref() == b"ack-354" {
                     reply.insert(TUI_CLI_PREFERENCE, HeaderValue::from_static("2.1.354"));
-                } else if body.as_ref() == b"ack-321" {
-                    reply.insert(TUI_CLI_PREFERENCE, HeaderValue::from_static("2.1.321"));
+                } else if body.as_ref() == b"ack-293" {
+                    reply.insert(TUI_CLI_PREFERENCE, HeaderValue::from_static("2.1.293"));
                 }
                 (StatusCode::NO_CONTENT, reply)
             }),
@@ -8415,7 +8414,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        for (body, allowed) in [("missing-ack", false), ("ack-321", false), ("ack-354", true)] {
+        for (body, allowed) in [("missing-ack", false), ("ack-293", false), ("ack-354", true)] {
             let binding = TransportBinding {
                 account_id: 12,
                 environment_id: "a".repeat(32),

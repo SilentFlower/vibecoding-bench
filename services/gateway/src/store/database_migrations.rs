@@ -2274,9 +2274,10 @@ mod tests {
         let store = AccountStore::new(database.clone(), "sqlite".into());
         let template = store.get_by_id(71).await.unwrap();
         assert_eq!(template.tui_cli_version, TuiCliVersion::V293);
-        assert_eq!(store.get_by_id(72).await.unwrap().tui_cli_version, TuiCliVersion::V321);
+        // 历史已退役的 2.1.321 存量行读出时平滑降级至 2.1.293，不破坏旧库升级兼容性。
+        assert_eq!(store.get_by_id(72).await.unwrap().tui_cli_version, TuiCliVersion::V293);
 
-        // 1. AccountStore::create 原子双写 V354（基础列 2.1.321 + 覆盖列 2.1.354）。
+        // 1. AccountStore::create 原子双写 V354（基础列 2.1.293 + 覆盖列 2.1.354），回滚旧网关直接落回 2.1.293。
         let mut created = template.clone();
         created.id = 0;
         created.name = "new354".into();
@@ -2291,20 +2292,20 @@ mod tests {
         .fetch_one(&database)
         .await
         .unwrap();
-        assert_eq!(cols, ("2.1.321".into(), "2.1.354".into()));
+        assert_eq!(cols, ("2.1.293".into(), "2.1.354".into()));
         assert_eq!(
             store.get_by_id(created.id).await.unwrap().tui_cli_version,
             TuiCliVersion::V354
         );
 
-        // 2. AccountStore::update 不含 tui_cli_version 时保留覆盖列；update_with_system_prompt 含时原子切换。
+        // 2. AccountStore::update 不含 tui_cli_version 时保留覆盖列；update_with_system_prompt 切回 293 时清空覆盖列。
         created.name = "renamed354".into();
         store.update(&created).await.unwrap();
         assert_eq!(
             store.get_by_id(created.id).await.unwrap().tui_cli_version,
             TuiCliVersion::V354
         );
-        created.tui_cli_version = TuiCliVersion::V321;
+        created.tui_cli_version = TuiCliVersion::V293;
         store
             .update_with_system_prompt(&created, &["tui_cli_version"])
             .await
@@ -2316,7 +2317,7 @@ mod tests {
         .fetch_one(&database)
         .await
         .unwrap();
-        assert_eq!(cols, ("2.1.321".into(), "".into()));
+        assert_eq!(cols, ("2.1.293".into(), "".into()));
         let is_null: i64 = sqlx::query_scalar(
             "SELECT tui_cli_version_override IS NULL FROM accounts WHERE id=$1",
         )
@@ -2327,7 +2328,7 @@ mod tests {
         assert_eq!(is_null, 1);
         assert_eq!(
             store.get_by_id(created.id).await.unwrap().tui_cli_version,
-            TuiCliVersion::V321
+            TuiCliVersion::V293
         );
 
         // 3. AccountStore::update_options 原子双写 V354。
@@ -2341,8 +2342,8 @@ mod tests {
             TuiCliVersion::V354
         );
 
-        // 4. 模拟回滚旧网关后先切回 2.1.293 再切回 2.1.321（旧网关仅写基础列），触发器须已持久清空覆盖列。
-        sqlx::query("UPDATE accounts SET tui_cli_version='2.1.293' WHERE id=$1")
+        // 4. 模拟回滚旧网关后改写基础列为 2.1.321 再切回 2.1.293（旧网关仅写基础列），触发器须已持久清空覆盖列。
+        sqlx::query("UPDATE accounts SET tui_cli_version='2.1.321' WHERE id=$1")
             .bind(created.id)
             .execute(&database)
             .await
@@ -2359,15 +2360,15 @@ mod tests {
             store.get_by_id(created.id).await.unwrap().tui_cli_version,
             TuiCliVersion::V293
         );
-        // 旧网关再次改选 2.1.321 后重升新网关，不得将残留覆盖值误还原为 2.1.354。
-        sqlx::query("UPDATE accounts SET tui_cli_version='2.1.321' WHERE id=$1")
+        // 旧网关再改回 2.1.293 后重升新网关，不得将残留覆盖值误还原为 2.1.354。
+        sqlx::query("UPDATE accounts SET tui_cli_version='2.1.293' WHERE id=$1")
             .bind(created.id)
             .execute(&database)
             .await
             .unwrap();
         assert_eq!(
             store.get_by_id(created.id).await.unwrap().tui_cli_version,
-            TuiCliVersion::V321
+            TuiCliVersion::V293
         );
 
         // 5. 新网关从 2.1.293 直接切 2.1.354（同语句双写两列），触发器不得误清空新的覆盖值。
@@ -2385,5 +2386,50 @@ mod tests {
             store.get_by_id(created.id).await.unwrap().tui_cli_version,
             TuiCliVersion::V354
         );
+        // 6. 预发布旧双写行 ('2.1.321', '2.1.354') 经两个更新入口再次保存 V354 时，须原子转换为 ('2.1.293', '2.1.354') 且不得触发清理。
+        for use_options in [false, true] {
+            sqlx::query("UPDATE accounts SET tui_cli_version_override=NULL WHERE id=$1")
+                .bind(created.id)
+                .execute(&database)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE accounts SET tui_cli_version='2.1.321', tui_cli_version_override='2.1.354' WHERE id=$1",
+            )
+            .bind(created.id)
+            .execute(&database)
+            .await
+            .unwrap();
+            assert_eq!(
+                store.get_by_id(created.id).await.unwrap().tui_cli_version,
+                TuiCliVersion::V354
+            );
+            created.tui_cli_version = TuiCliVersion::V354;
+            if use_options {
+                store
+                    .update_options(&created, &["tui_cli_version"])
+                    .await
+                    .unwrap();
+            } else {
+                store
+                    .update_with_system_prompt(&created, &["tui_cli_version"])
+                    .await
+                    .unwrap();
+            }
+            let migrated: (String, String) = sqlx::query_as(
+                "SELECT tui_cli_version, COALESCE(tui_cli_version_override, '') FROM accounts WHERE id=$1",
+            )
+            .bind(created.id)
+            .fetch_one(&database)
+            .await
+            .unwrap();
+            assert_eq!(migrated, ("2.1.293".into(), "2.1.354".into()));
+            assert_eq!(
+                store.get_by_id(created.id).await.unwrap().tui_cli_version,
+                TuiCliVersion::V354
+            );
+        }
+        // 7. 拒绝反序列化已退役的 2.1.321 写入值。
+        assert!(serde_json::from_str::<TuiCliVersion>("\"2.1.321\"").is_err());
     }
 }

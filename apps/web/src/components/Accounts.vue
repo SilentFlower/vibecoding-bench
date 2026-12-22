@@ -436,7 +436,7 @@ const form = ref({
   expires_at: '',
   proxy_url: '',
   request_backend: 'native293' as RequestBackend,
-  tui_cli_version: '2.1.293' as '2.1.293' | '2.1.321' | '2.1.354',
+  tui_cli_version: '2.1.293' as '2.1.293' | '2.1.354',
   account_uuid: '',
   organization_uuid: '',
   subscription_type: '',
@@ -748,7 +748,7 @@ function openCreate() {
     expires_at: '',
     proxy_url: '',
     request_backend: 'native293' as RequestBackend,
-    tui_cli_version: '2.1.293' as '2.1.293' | '2.1.321' | '2.1.354',
+    tui_cli_version: '2.1.293' as '2.1.293' | '2.1.354',
     account_uuid: '',
     organization_uuid: '',
     subscription_type: '',
@@ -1809,7 +1809,7 @@ function applyOAuthResult() {
     expires_at: (!isSetupToken && r.expires_at) ? String(r.expires_at * 1000) : '',
     proxy_url: '',
     request_backend: 'native293' as RequestBackend,
-    tui_cli_version: '2.1.293' as '2.1.293' | '2.1.321' | '2.1.354',
+    tui_cli_version: '2.1.293' as '2.1.293' | '2.1.354',
     account_uuid: r.account_uuid || '',
     organization_uuid: r.organization_uuid || '',
     subscription_type: '',
@@ -2104,7 +2104,7 @@ async function copyText(text: string, event?: MouseEvent) {
                 :options="backendOptions" @update:model-value="value => form.request_backend = value as RequestBackend" />
               <ChoiceSelect v-if="form.request_backend === 'tui_v2'" v-model="form.tui_cli_version"
                 label="V2 新会话的 Claude Code 版本" :options="[
-                  { value: '2.1.293', label: '2.1.293（默认）' }, { value: '2.1.321', label: '2.1.321' }, { value: '2.1.354', label: '2.1.354' }
+                  { value: '2.1.293', label: '2.1.293（默认）' }, { value: '2.1.354', label: '2.1.354' }
                 ]" />
               <template v-if="editing?.request_backend_revision !== undefined">
                 <p class="form-help">当前生效 {{ backendName(editing.request_backend) }}</p>

@@ -38,7 +38,7 @@ STARTUP_READS = {'/policy-limits': POLICY_PATH, '/oauth-profile': '/api/oauth/pr
                  '/managed-settings': '/api/claude_code/settings'}
 _HOP_HEADERS = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
                 'te', 'trailer', 'transfer-encoding', 'upgrade'}
-_PRELOAD_CLI_VERSIONS = frozenset({'2.1.293', '2.1.321'})
+_PRELOAD_CLI_VERSIONS = frozenset({'2.1.293'})
 _NON_MESSAGES_USAGE_KEYS = ('ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens', 'model')
 _OTLP_CACHE_LIMIT = 64
 _OTLP_WAIT_SECONDS = 0.35

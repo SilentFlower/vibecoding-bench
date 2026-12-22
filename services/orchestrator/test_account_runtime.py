@@ -2980,12 +2980,15 @@ class AccountRuntimeTests(unittest.TestCase):
             stop_roles(enabled)
             labels = self.client.images.get.return_value.attrs['Config']['Labels']
             labels[DEFAULT_DIRECT_LABEL] = '1'
+            before_direct_installs = len(install.call_args_list)
             direct, _ = self.runtime.ensure(account, prepare_tui=True)
             self.assertEqual(direct['generation'], enabled['generation'] + 1)
             sender = self.client.containers.run.call_args.kwargs
             self.assertEqual(sender['environment']['V3_TUI_DIRECT'], '1')
             self.assertNotIn(str(selector.parent), sender['volumes'])
-            self.assertEqual([item.args[1] for item in install.call_args_list[-2:]], ['2.1.321', '2.1.354'])
+            direct_installed = [item.args[1] for item in install.call_args_list[before_direct_installs:]]
+            self.assertEqual(direct_installed, ['2.1.293', '2.1.354'])
+            self.assertNotIn('2.1.321', [item.args[1] for item in install.call_args_list])
 
             selector.unlink()
             labels.pop(DEFAULT_DIRECT_LABEL)
@@ -3135,9 +3138,12 @@ class AccountRuntimeTests(unittest.TestCase):
                 self.assertEqual(entry.stat().st_mode & 0o777, 0o755 if entry.is_dir() else 0o444)
             self.assertIn({'Type': 'bind', 'Source': str(mount), 'Destination': MANAGED_MARKETPLACE_PATH, 'RW': False},
                           containers[row['sender_container_id']].attrs['Mounts'])
+            before_transport_installs = len(install.call_args_list)
             binding = self.runtime.transport(account, '', prepare_tui=True)
             self.assertEqual(binding, config['binding'])
-            self.assertEqual([item.args[1] for item in install.call_args_list[-2:]], ['2.1.321', '2.1.354'])
+            transport_installed = [item.args[1] for item in install.call_args_list[before_transport_installs:]]
+            self.assertEqual(transport_installed, ['2.1.293', '2.1.354'])
+            self.assertNotIn('2.1.321', [item.args[1] for item in install.call_args_list])
             self.assertEqual(self.client.containers.run.call_count, 3)
             self.assertEqual(self.gateway._request.return_value['request_backend'], 'native293')
             self.gateway._request.return_value['proxy_url'] = 'socks5://192.0.2.8:1080'

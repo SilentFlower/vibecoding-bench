@@ -34,8 +34,8 @@ import tui_workspace_launch
 
 
 VERSION = "2.1.293"
-PRELOAD_CLI_VERSIONS = frozenset({"2.1.293", "2.1.321"})
-# 历史已签 Mod 继续用于已有管理员明确发布的策略（仅 2.1.293/2.1.321）；发行自动策略核对本批钩子。
+PRELOAD_CLI_VERSIONS = frozenset({"2.1.293"})
+# 历史已签 Mod 继续用于已有管理员明确发布的策略（仅 2.1.293）；发行自动策略核对本批钩子。
 _PREVIOUS_MANAGED_DIRECT_HOOKS = frozenset({
     "ec3ed74088d5a767696c1d0106588f1ee24ebf39ae789cc04cc918f17b8bc8f8",
     "23dd5b6f87a69fe8786a0e7e140bae35288dd0d733e9679fe33bec27f3f96280",
@@ -104,9 +104,14 @@ def _direct_cli_versions() -> dict[str, str]:
 
 
 def _program_install(version=None) -> tuple[Path, str]:
+    if version == "2.1.321":
+        raise ValueError("V2 CLI 版本已退役")
     if direct_model_enabled():
         versions = _direct_cli_versions()
         if version is None:
+            # 旧宿主默认指向已退役的 2.1.321 时，无参就绪核验回落至默认基线 2.1.293。
+            if DIRECT_CLI_VERSION == "2.1.321":
+                return INSTALL, PROGRAM_SHA256
             return INSTALL.with_name(DIRECT_CLI_VERSION), versions[DIRECT_CLI_VERSION]
         if version in versions:
             return INSTALL.with_name(version), versions[version]
@@ -144,8 +149,8 @@ def supported_cli_versions() -> tuple[str, ...]:
         has_current_hook = False
     ready = []
     for version in candidates:
-        # 2.1.354 需要支持 /v1/messages/ 尾斜杠与受管环境变量注入的新版托管 engine.js，旧管理员钩子容器不得宣告 354。
-        if version not in PRELOAD_CLI_VERSIONS and not has_current_hook:
+        # 2.1.321 已退役；2.1.354 需要支持 /v1/messages/ 尾斜杠与受管环境变量注入的新版托管 engine.js，旧管理员钩子容器不得宣告 354。
+        if version == "2.1.321" or (version not in PRELOAD_CLI_VERSIONS and not has_current_hook):
             continue
         try:
             with _open_program(version):
@@ -681,7 +686,7 @@ def launch_session(
                 raise ValueError("独立传输回执仅用于原版 293")
             auth["FLOWER_TUI_PROCESS_EGRESS"] = transport_bearer
         if uses_preload:
-            # 2.1.293/2.1.321 沿用预加载旁读同一 CLI 的公开 SSE 计数；2.1.354 禁用 BUN_OPTIONS。
+            # 2.1.293 沿用预加载旁读同一 CLI 的公开 SSE 计数；2.1.354 禁用 BUN_OPTIONS。
             auth["BUN_OPTIONS"] = "--preload=" + str(mod / "hooks/opening-usage.cjs")
         elif otlp_bearer is not None:
             if not isinstance(otlp_bearer, str) or not otlp_bearer or any(

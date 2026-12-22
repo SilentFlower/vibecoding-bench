@@ -9,7 +9,8 @@ use crate::error::AppError;
 use crate::model::account::{
     Account, AccountPromptPlacement, AccountStatus, AgyClientExtensions, AgyProgressPrompt,
     DEFAULT_UPSTREAM_SESSION_POOL_SIZE, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
-    DEFAULT_UPSTREAM_SESSION_TTL_MINUTES, OAuthCredentialImport, TuiSystemPromptPolicy,
+    DEFAULT_UPSTREAM_SESSION_TTL_MINUTES, OAuthCredentialImport, TuiCliVersion,
+    TuiSystemPromptPolicy,
 };
 use crate::model::credential_ownership::CredentialOwnershipChange;
 use crate::service::version_profile::IdentityProfile;
@@ -701,7 +702,9 @@ impl AccountStore {
             self.now_expr()
         );
         let q = self.account_query(q, a);
-        sqlx::query(&q)
+        let normalize_v354 = prompt_fields.contains(&"tui_cli_version")
+            && a.tui_cli_version == TuiCliVersion::V354;
+        let update = sqlx::query(&q)
             .bind(&a.name)
             .bind(&a.email)
             .bind(a.status.to_string())
@@ -769,9 +772,21 @@ impl AccountStore {
                     .contains(&"tui_cli_version")
                     .then(|| a.tui_cli_version.override_column())
                     .unwrap_or_default(),
+            );
+        if normalize_v354 {
+            // 同事务内先清旧双写行 ('2.1.321', '2.1.354') 的覆盖列，避免主更新把基础列改回 '2.1.293' 时误触发旧网关清理触发器。
+            let mut tx = self.pool.begin().await?;
+            sqlx::query(
+                "UPDATE accounts SET tui_cli_version_override=NULL WHERE id=$1 AND tui_cli_version='2.1.321' AND tui_cli_version_override='2.1.354'",
             )
-            .execute(&self.pool)
+            .bind(a.id)
+            .execute(&mut *tx)
             .await?;
+            update.execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        update.execute(&self.pool).await?;
         Ok(())
     }
 
@@ -880,6 +895,19 @@ impl AccountStore {
             self.now_expr(),
             assignments.len() + 1
         );
+        if fields.contains(&"tui_cli_version") && account.tui_cli_version == TuiCliVersion::V354 {
+            // 同事务内先清旧双写行 ('2.1.321', '2.1.354') 的覆盖列，避免主更新触发旧网关清理触发器。
+            let mut tx = self.pool.begin().await?;
+            sqlx::query(
+                "UPDATE accounts SET tui_cli_version_override=NULL WHERE id=$1 AND tui_cli_version='2.1.321' AND tui_cli_version_override='2.1.354'",
+            )
+            .bind(account.id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query_with(&query, args).execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
         sqlx::query_with(&query, args).execute(&self.pool).await?;
         Ok(())
     }

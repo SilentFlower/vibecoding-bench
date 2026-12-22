@@ -2,8 +2,7 @@
 
 DIRECT_CLI_VERSION = '2.1.354'
 DIRECT_CLI_SHA256 = '90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5'
-# 保留旧直发版本摘要，保障账号灰度切换、一键回退与旧工具回执冷恢复。
+# 当前发行的受管直发版本清单（已退役 2.1.321，仅保留 2.1.354 与默认基线 2.1.293 共存）。
 DIRECT_CLI_VERSIONS = {
-    '2.1.321': '426c33815ca6645a772f722fbff10dbf2cbdb124a8aeab733c1365dbf8bbf61f',
     DIRECT_CLI_VERSION: DIRECT_CLI_SHA256,
 }

@@ -270,7 +270,7 @@ class AccountSource:
             state['cli_version_selection'] = 1
             if ready:
                 probe = getattr(driver, 'supported_cli_versions', None)
-                state['supported_cli_versions'] = list(probe()) if callable(probe) else ['2.1.293', '2.1.321']
+                state['supported_cli_versions'] = list(probe()) if callable(probe) else ['2.1.293']
             for incompatible in ('upstream_session_protocol',
                                  'title_session_mapping_protocol', 'capture_http_protocol'):
                 state.pop(incompatible)
@@ -293,19 +293,17 @@ class AccountSource:
             return
         reservation = prepared["reservation"]
         if direct:
-            supported = state.get("supported_cli_versions", ("2.1.293", "2.1.321"))
+            supported = state.get("supported_cli_versions", ("2.1.293",))
             if "preferred_cli_version" in prepared:
                 version = prepared["preferred_cli_version"]
                 if version not in supported:
                     return
                 reservation = {**reservation, "cli_version": version}
             elif "cli_version" not in reservation:
-                # 滚动升级或回滚期间旧网关未显式携带偏好头时，固定回落至旧直发基线 2.1.321（或 2.1.293），
-                # 绝不隐式启用 2.1.354 绕过能力协商。
-                legacy_default = "2.1.321" if "2.1.321" in supported else "2.1.293"
-                if legacy_default not in supported:
+                # 滚动升级或回滚期间旧网关未显式携带偏好头时，固定回落至 2.1.293，绝不隐式启用 2.1.354 绕过能力协商。
+                if "2.1.293" not in supported:
                     return
-                reservation = {**reservation, "cli_version": legacy_default}
+                reservation = {**reservation, "cli_version": "2.1.293"}
         if any(
             reservation[key] != proof[key]
             for key in ("account_id", "environment_id", "generation")

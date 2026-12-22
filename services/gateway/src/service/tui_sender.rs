@@ -791,7 +791,7 @@ impl TuiSender {
         let identity = Identity::decode(request.headers(), binding)?;
         let mut versions = request.headers().get_all(TUI_CLI_PREFERENCE).iter();
         let version = versions.next().map(|value| {
-            value.to_str().ok().filter(|v| matches!(*v, "2.1.293" | "2.1.321" | "2.1.354") && versions.next().is_none())
+            value.to_str().ok().filter(|v| matches!(*v, "2.1.293" | "2.1.354") && versions.next().is_none())
                 .map(str::to_owned).ok_or_else(invalid_identity)
         }).transpose()?;
         let mut reclaim = request.headers().get_all(TUI_PRESSURE_RECLAIM).iter();
@@ -4739,8 +4739,8 @@ mod tests {
     async fn v354_prepare_requires_supported_cli_versions_negotiation() {
         for (supported, expect_ok) in [
             (None, false),
-            (Some(json!(["2.1.293", "2.1.321"])), false),
-            (Some(json!(["2.1.293", "2.1.321", "2.1.354"])), true),
+            (Some(json!(["2.1.293"])), false),
+            (Some(json!(["2.1.293", "2.1.354"])), true),
         ] {
             let source = Source::new();
             let identity = source.identity();

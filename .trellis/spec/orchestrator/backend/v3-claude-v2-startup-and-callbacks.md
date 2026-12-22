@@ -110,7 +110,7 @@ triggers: [V2启动首错, 工具流停滞诊断, V2私有回调双向分段]
 ### 3. Contracts
 
 - `/begin` 与 `/results` 的 JSON 小回复保持原形；超过 256 Ki 字符时返回 `{reply:<临时编号>, part:<首段>, next:<下一字符偏移>}`。后续 `/reply` 使用同一 actor 回调令牌，返回 `{part, next}`，末段 `next=null`。客户端拼接后只解析和应用一次。末段删除缓存，下一模型步骤清空余段。
-- `2.1.354+` 的 `sec-default@builtin` 禁止 `user` 层插件修改 `CLAUDE_CODE_EXTRA_BODY`（仅放行 `appendPlugins` 托管插件）。因此无 preload 版本通过 `flower-direct.json` 置 `manage_env=true`，由 `engine.js` 在 `turn.step`（含 400 签名修复重入，此时 `/repair-history` 仅返回 `{managed:true}`）及 `tool.call`（仅限 `origin=flower-tui-session` 且 `query` 匹配的独立 `WebSearch`）经 `/direct/extra-body` 与 `/direct/reply`（同 256 Ki 字符分片，完结/换轮/中止时清空）读取 `extraBody`/`override`/`betas` 并于 `finally` 还原；`2.1.293`/`2.1.321` 拒绝 `/direct/{extra-body,reply}` 保持原路径。
+- `2.1.354+` 的 `sec-default@builtin` 禁止 `user` 层插件修改 `CLAUDE_CODE_EXTRA_BODY`（仅放行 `appendPlugins` 托管插件）。因此无 preload 版本通过 `flower-direct.json` 置 `manage_env=true`，由 `engine.js` 在 `turn.step`（含 400 签名修复重入，此时 `/repair-history` 仅返回 `{managed:true}`）及 `tool.call`（仅限 `origin=flower-tui-session` 且 `query` 匹配的独立 `WebSearch`）经 `/direct/extra-body` 与 `/direct/reply`（同 256 Ki 字符分片，完结/换轮/中止时清空）读取 `extraBody`/`override`/`betas` 并于 `finally` 还原；`2.1.293` 拒绝 `/direct/{extra-body,reply}` 保持原路径（`2.1.321` 已退役）。
 - 小正文沿原 `/direct/permit {url, body}`。大正文沿同一模型步骤依次交付 `{url, body_part:<字符串>, part:<从0递增的整数>, last:<布尔>}`。中间段返回 `{}`。最后一段拼接后执行原完整正文、归属、选项与单次许可核对，返回唯一 `{ticket}`。JS 分段保持 UTF-16 代理对完整，实际 CLI 的 HTTPS 正文保持原值。
 - 分段只适配私有传输，公开请求体与版本准入沿原规则。完整拼接前不发放模型许可。源端与两个 Mod 属于同一薄内核产物。
 - `abort` 保存首个错误。普通异常记录受控 `stage`、`reservation_id`、`exception_type`、`before_send`。业务正文与异常原文不写日志。`WireStep.claimed` 为假时回报 503、`error_source=tui_session_before_model`、`before_send=true`；已领用时回报 502、`tui_session_error`。已有 `ModelResponseError` 保持原值。

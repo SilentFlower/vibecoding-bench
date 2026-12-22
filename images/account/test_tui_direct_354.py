@@ -57,7 +57,7 @@ class Direct354LaunchTests(TestCase):
         return digest
 
     def test_launch_session_skips_bun_preload_and_enables_local_otlp_for_354(self):
-        """2.1.354 不注入 BUN_OPTIONS，启用回环 OTLP 日志；293/321 继续保留 BUN_OPTIONS。"""
+        """2.1.354 不注入 BUN_OPTIONS，启用回环 OTLP 日志；2.1.293 继续保留 BUN_OPTIONS。"""
         binding = {"account_id": 42, "environment_id": "a" * 32, "generation": 3}
         command = {"workspace": {"native_session_id": "e9067436-4d42-4582-bd00-e864bfc29d66"}}
         with TemporaryDirectory() as directory:
@@ -100,15 +100,14 @@ class Direct354LaunchTests(TestCase):
                 self.assertEqual(env_354["OTEL_EXPORTER_OTLP_HEADERS"], "Authorization=Bearer tok_354_abc")
                 self.assertEqual(env_354["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
 
-                # 2.1.321 与 2.1.293：保持 BUN_OPTIONS，不启用遥测出口。
-                for ver in ("2.1.293", "2.1.321"):
-                    launch.launch_session({**binding, "cli_version": ver}, command, oauth_file=True, **base_opts)
-                    env_old = workspace.call_args.kwargs["environment"]
-                    self.assertIn("BUN_OPTIONS", env_old)
-                    self.assertNotIn("CLAUDE_CODE_ENABLE_TELEMETRY", env_old)
+                # 2.1.293：保持 BUN_OPTIONS，不启用遥测出口；已退役的 2.1.321 拒绝启动。
+                launch.launch_session({**binding, "cli_version": "2.1.293"}, command, oauth_file=True, **base_opts)
+                env_old = workspace.call_args.kwargs["environment"]
+                self.assertIn("BUN_OPTIONS", env_old)
+                self.assertNotIn("CLAUDE_CODE_ENABLE_TELEMETRY", env_old)
 
     def test_supported_cli_versions_gates_354_on_current_hook_and_host_catalog(self):
-        """旧管理员 engine.js 摘要或旧宿主镜像不得宣告 2.1.354。"""
+        """旧管理员 engine.js 摘要或旧宿主镜像不得宣告 2.1.354，且已退役的 2.1.321 不再暴露。"""
         with TemporaryDirectory() as directory:
             root = Path(directory)
             self._make_install(root, "2.1.293", b"#!/bin/sh\necho 293\n")
@@ -125,7 +124,7 @@ class Direct354LaunchTests(TestCase):
                       "V3_TUI_DIRECT": "1", "V3_TUI_MANAGED_POLICY": "1",
                       "V3_SENDER_CONFIG": str(config),
                   })):
-                # 旧管理员手工策略（含上一版 354 初稿摘要，非 release_bundle）：允许 293/321，但禁止宣告或启动 354。
+                # 旧管理员手工策略（含上一版 354 初稿摘要，非 release_bundle）：允许 293，禁止宣告或启动 354，且不再暴露 321。
                 for legacy_hook in (
                     old_hook,
                     "cc5ee680d8adedde1b1a459c93784feed7686b0d3fbf10d3fda684ba34939228",
@@ -141,9 +140,9 @@ class Direct354LaunchTests(TestCase):
                     launch._check_direct_policy(cfg_doc)
                     with self.assertRaises(ValueError):
                         launch._check_direct_policy(cfg_doc, require_current_hook=True)
-                    self.assertEqual(launch.supported_cli_versions(), ("2.1.293", "2.1.321"))
+                    self.assertEqual(launch.supported_cli_versions(), ("2.1.293",))
 
-                # 新托管 engine.js 策略：三版本全部就绪，且连续两次探测命中按版本 inode 缓存不再重复计算 SHA256。
+                # 新托管 engine.js 策略：293 与 354 就绪，且连续两次探测命中按版本 inode 缓存不再重复计算 SHA256。
                 config.write_text(json.dumps({
                     "binding": binding, "tui_direct": True,
                     "tui_managed_policy": {
@@ -154,17 +153,28 @@ class Direct354LaunchTests(TestCase):
                 }))
                 with (patch.object(launch, "_verified_program", None),
                       patch.object(launch, "file_digest", wraps=launch.file_digest) as digest_mock):
-                    self.assertEqual(launch.supported_cli_versions(), ("2.1.293", "2.1.321", "2.1.354"))
-                    self.assertEqual(digest_mock.call_count, 3)
-                    self.assertEqual(launch.supported_cli_versions(), ("2.1.293", "2.1.321", "2.1.354"))
-                    self.assertEqual(digest_mock.call_count, 3)
+                    self.assertEqual(launch.supported_cli_versions(), ("2.1.293", "2.1.354"))
+                    self.assertEqual(digest_mock.call_count, 2)
+                    self.assertEqual(launch.supported_cli_versions(), ("2.1.293", "2.1.354"))
+                    self.assertEqual(digest_mock.call_count, 2)
 
-                # 旧宿主缺少 DIRECT_CLI_VERSIONS（仅暴露 2.1.321）：不得宣告 2.1.354。
+                # 已退役的 2.1.321 直接打开安装应失败。
+                with self.assertRaises(ValueError):
+                    with launch._open_program("2.1.321"):
+                        pass
+
+                # 旧宿主缺少 DIRECT_CLI_VERSIONS（仅暴露 2.1.321）且盘上仅有 2.1.293：
+                # 无参 official_program() 须回落 2.1.293 就绪，supported_cli_versions 只宣告 2.1.293，显式 321 拒绝。
+                import shutil
+                shutil.rmtree(root / "cli/2.1.321")
                 legacy_host = SimpleNamespace(DIRECT_CLI_VERSION="2.1.321", DIRECT_CLI_SHA256="0" * 64)
                 with (patch.object(launch, "tui_direct_version", legacy_host),
                       patch.object(launch, "DIRECT_CLI_VERSION", "2.1.321"),
                       patch.object(launch, "DIRECT_CLI_SHA256", "0" * 64)):
-                    self.assertEqual(launch.supported_cli_versions(), ("2.1.293", "2.1.321"))
+                    self.assertEqual(launch.official_program(), (root / "cli/2.1.293/node_modules/.bin/claude").resolve())
+                    self.assertEqual(launch.supported_cli_versions(), ("2.1.293",))
+                    with self.assertRaisesRegex(ValueError, "已退役"):
+                        launch._program_install("2.1.321")
 
 
 class Direct354BehaviorTests(TestCase):
@@ -712,6 +722,59 @@ class Direct354RecoveryAndWebSearchTests(TestCase):
                         with self.assertRaisesRegex(ValueError, "outstanding_tool"):
                             restarted.prepare(identity, returned)
 
+    def test_legacy_321_checkpoint_recovers_and_forks_as_293_while_354_preserved(self):
+        """显式记录 2.1.321 的持久化工具回执在重启冷恢复与历史分叉时均归一化回落 2.1.293，2.1.354 原样保留。"""
+        import test_tui_session
+        group = [{"type": "tool_use", "id": "legacy_tool", "name": "Bash", "input": {}}]
+        fixture = test_tui_session.SessionTests()
+        for stored_ver, expected_ver in (("2.1.321", "2.1.293"), ("2.1.354", "2.1.354")):
+            with self.subTest(stored=stored_ver), TemporaryDirectory() as folder:
+                origin_identity = {
+                    **fixture._identity("ckpt-" + stored_ver),
+                    "cli_version": stored_ver,
+                    "native_cold_history": True,
+                    "reservation_id": f"res-orig-{stored_ver}",
+                }
+                recover_identity = {
+                    **origin_identity,
+                    "cli_version": "2.1.354",
+                    "reservation_id": f"res-ckpt-{stored_ver}",
+                }
+                body = {
+                    **fixture._body(), "stream": True,
+                    "tools": [{"name": "Bash", "description": "run", "input_schema": {"type": "object"}}],
+                }
+                returned = fixture._returning(body, group, "legacy_tool")
+                # 1. 经真实 _offered 写入带显式 cli_version 的持久化回执检查点（模拟旧进程退场后重启）。
+                with closing(fixture._driver()) as driver:
+                    driver.checkpoints = ReceiptCheckpoints(folder)
+                    driver.managed_oauth = driver.direct_mode = True
+                    actor = fixture._offered(driver.prepare(origin_identity, encode(body)), *group)
+                    self.assertEqual(driver.checkpoints.cli_version(actor.identity, actor.receipt_revision), stored_ver)
+
+                # 2. 冷恢复：显式 2.1.321 必须归一化为 2.1.293 并消费单次恢复；2.1.354 保持 2.1.354。
+                with closing(fixture._driver()) as restarted:
+                    restarted.checkpoints = ReceiptCheckpoints(folder)
+                    restarted.managed_oauth = restarted.direct_mode = True
+                    with closing(restarted.prepare(recover_identity, returned)) as recovered:
+                        self.assertEqual(recovered.kind, "recovered")
+                        self.assertEqual(recovered.actor.cli_version, expected_ver)
+                        recovered.send({})
+                        with recovered.actor.changed:
+                            recovered.actor._claim_model_step(WireStep([]))
+                    with self.assertRaisesRegex(ValueError, "recovery_used"):
+                        restarted.prepare(recover_identity, returned)
+
+                    # 3. 历史导入分叉（网关重启后以 continuation_only=False 沿公开历史重导同一工具回执）：同样归一化继承版本。
+                    fork_id = {
+                        **recover_identity,
+                        "continuation_only": False,
+                        "reservation_id": f"res-fork-{stored_ver}",
+                        "receipt_fork_session_protocol": True,
+                    }
+                    with closing(restarted.prepare(fork_id, returned)) as forked:
+                        self.assertEqual(forked.actor.cli_version, expected_ver)
+
     def test_354_web_search_otlp_exact_usage_and_placeholder_fallback_and_missing_id_502(self):
         """无 preload WebSearch：有 OTLP 精确 6 项计量，无 OTLP 占位未知计量，缺 ID 报错 502。"""
         ws = WebSearch.from_request({
@@ -803,7 +866,7 @@ class Direct354RecoveryAndWebSearchTests(TestCase):
         self.assertEqual(json.loads(actor.failure.private_body)["error"].get("code"), "cyber_policy")
 
     def test_tui_source_model_head_forwards_json_placeholder_and_supported_versions(self):
-        """tui_source 为 JSON 占位响应发出 opening_usage_placeholder，旧无偏好预留固定落回 2.1.321。"""
+        """tui_source 为 JSON 占位响应发出 opening_usage_placeholder，旧无偏好预留固定落回 2.1.293。"""
         import socket
         from uuid import uuid4
 
@@ -815,7 +878,7 @@ class Direct354RecoveryAndWebSearchTests(TestCase):
         self.assertTrue(head["opening_usage_placeholder"])
         self.assertEqual(head["cli_version"], "2.1.354")
 
-        # 经真实 AccountSource 协议验证：缺少 preferred_cli_version 的旧预留固定使用 2.1.321 而非隐式进 2.1.354。
+        # 经真实 AccountSource 协议验证：缺少 preferred_cli_version 的旧预留固定使用 2.1.293 而非隐式进 2.1.354。
         with TemporaryDirectory() as folder:
             cfg = Path(folder) / "sender.json"
             binding = {"account_id": 1, "environment_id": "a" * 32, "generation": 1, "release_id": "rel-1", "secret": "s"}
@@ -829,13 +892,13 @@ class Direct354RecoveryAndWebSearchTests(TestCase):
                 def ready(self): return True
                 def idle(self): return True
                 def close(self): pass
-                def supported_cli_versions(self): return ("2.1.293", "2.1.321", "2.1.354")
+                def supported_cli_versions(self): return ("2.1.293", "2.1.354")
                 def prepare(self, reservation, _body, cancel_event=None):
                     seen_reservations.append(dict(reservation))
                     return SimpleNamespace(kind="new", actor=SimpleNamespace(oauth_file=True, cli_version=reservation["cli_version"]), close=lambda: None)
 
             source = tui_source.AccountSource(cfg, lambda _c: FakeDriver())
-            for preferred, expected in ((None, "2.1.321"), ("2.1.354", "2.1.354")):
+            for preferred, expected in ((None, "2.1.293"), ("2.1.354", "2.1.354")):
                 client, server = socket.socketpair()
                 with client, server:
                     nonce = str(uuid4())
@@ -846,7 +909,7 @@ class Direct354RecoveryAndWebSearchTests(TestCase):
                     proof = {"protocol": 1, "account_id": 1, "environment_id": "a" * 32, "generation": 1, "release_id": "rel-1", "nonce": nonce}
                     cw.write((json.dumps({**proof, "action": "bind"}) + "\n").encode()); cw.flush()
                     state = json.loads(cr.readline())
-                    self.assertEqual(state["supported_cli_versions"], ["2.1.293", "2.1.321", "2.1.354"])
+                    self.assertEqual(state["supported_cli_versions"], ["2.1.293", "2.1.354"])
                     body = b"{}"
                     prep = {
                         **proof, "action": "prepare", "oauth_file_protocol": 1, "direct_https_protocol": 1,
@@ -924,30 +987,30 @@ class Direct354RecoveryAndWebSearchTests(TestCase):
     def test_managed_extra_body_turn_retry_web_search_chunking_and_preload_isolation(self):
         """核验 2.1.354 的 /direct/extra-body、/direct/reply 分片、签名修复、WebSearch 与旧版隔离。"""
         future = time_ns() // 1_000_000 + 60_000
-        # 1. 旧版 2.1.321（uses_preload=True）：拒绝受管层回调，/begin 与 WebSearch 保持旧语义。
-        res_321 = {"account_id": 1, "environment_id": "a" * 32, "generation": 1,
-                   "reservation_id": "r-321", "session_id": "s1", "deadline_unix_ms": future, "cli_version": "2.1.321"}
+        # 1. 基线 2.1.293（uses_preload=True）：拒绝受管层回调，/begin 与 WebSearch 保持旧语义。
+        res_293 = {"account_id": 1, "environment_id": "a" * 32, "generation": 1,
+                   "reservation_id": "r-293", "session_id": "s1", "deadline_unix_ms": future, "cli_version": "2.1.293"}
         driver = SimpleNamespace(lock=Condition(), launcher=SimpleNamespace(
             direct_proxy=Mock(return_value="socks5h://192.0.2.8:1090"),
         ), managed_oauth=True, direct_mode=True)
-        actor_321 = _Actor(driver, (1, "a" * 32, 1, 1, "s1"), res_321, {"model": "claude-sonnet-4-6", "max_tokens": 1024}, "hi", Mock())
-        actor_321.oauth_file = True
-        actor_321.direct.started.set()
-        actor_321.step = WireStep([])
-        actor_321.claim = SimpleNamespace(
+        actor_293 = _Actor(driver, (1, "a" * 32, 1, 1, "s1"), res_293, {"model": "claude-sonnet-4-6", "max_tokens": 1024}, "hi", Mock())
+        actor_293.oauth_file = True
+        actor_293.direct.started.set()
+        actor_293.step = WireStep([])
+        actor_293.claim = SimpleNamespace(
             account_token="tok", expires_at=future, kind="new", stream=True,
             direct_options={"temperature": 0.2}, model_betas=["effort-2025-11-24"],
-            quota_headers={}, opening_usage_placeholder=False, reservation=res_321, sent=True,
+            quota_headers={}, opening_usage_placeholder=False, reservation=res_293, sent=True,
         )
-        begin_321 = actor_321.callback("/begin", {"turn": "t321", "step": 0, "model": "claude-sonnet-4-6"})
-        self.assertEqual(begin_321, {"modelOptions": {"temperature": 0.2}, "modelBetas": ["effort-2025-11-24"]})
+        begin_293 = actor_293.callback("/begin", {"turn": "t293", "step": 0, "model": "claude-sonnet-4-6"})
+        self.assertEqual(begin_293, {"modelOptions": {"temperature": 0.2}, "modelBetas": ["effort-2025-11-24"]})
         with self.assertRaises(DirectRejected):
-            actor_321.direct.extra_body({"kind": "turn", "turn": "t321", "step": 0})
+            actor_293.direct.extra_body({"kind": "turn", "turn": "t293", "step": 0})
         with self.assertRaises(DirectRejected):
-            actor_321.direct.reply({"reply": "any", "offset": 0})
+            actor_293.direct.reply({"reply": "any", "offset": 0})
 
         # 2. 2.1.354 主对话：/begin 不下发 modelOptions，/direct/extra-body 支持超 256KB Unicode 分片与重试覆盖。
-        res_354 = {**res_321, "reservation_id": "r-354", "cli_version": "2.1.354"}
+        res_354 = {**res_293, "reservation_id": "r-354", "cli_version": "2.1.354"}
         actor = _Actor(driver, (1, "a" * 32, 1, 1, "s1"), res_354, {"model": "claude-sonnet-4-6", "max_tokens": 1024}, "hi", Mock())
         actor.oauth_file = True
         actor.startup_complete.set()
