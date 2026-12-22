@@ -420,7 +420,8 @@ class _Callback(BaseHTTPRequestHandler):
         except (ValueError, TypeError, KeyError, OSError, RuntimeError) as error:
             stage = target.path if target.path in (
                 "/begin", "/results", "/end", "/complete", "/failed", "/reply",
-                "/transport/offer", "/transport/status", "/direct/permit", "/direct/response",
+                "/transport/offer", "/transport/status",
+                "/direct/permit", "/direct/response", "/direct/extra-body", "/direct/reply",
             ) else "callback"
             actor.abort(error, stage=stage)
             self.close_connection = True
@@ -562,6 +563,7 @@ class _Actor:
         with self.changed:
             if self.direct is not None:
                 self.direct.cancel_startup_tunnels()
+                self.direct.outgoing_replies.clear()
             if self.failure is None and failure is not None:
                 if (self.direct is not None and not isinstance(failure, ModelResponseError)
                         and (pending := self.direct.consume_pending_error()) is not None):
@@ -822,6 +824,7 @@ class _Actor:
                         self.direct.opening_path = home / ".claude/flower-agent-opening.json"
                         atomic_text(direct_binding, _json({'endpoint': endpoint, 'bearer': self.direct.bearer,
                                                           'authorize_turn': bool(self.direct.transport_bearer),
+                                                          'manage_env': not self.direct.uses_preload,
                                                           'controlPath': str(self.control_path),
                                                           'failurePath': str(self.control_failure_paths[1][1]),
                                                           'startupTracePath': str(home / '.claude/flower-startup-https.json')}))
@@ -1106,6 +1109,10 @@ class _Actor:
                 return self.direct.permit(data)
             if path == '/direct/response':
                 return self.direct.response(data)
+            if path == '/direct/extra-body':
+                return self.direct.extra_body(data)
+            if path == '/direct/reply':
+                return self.direct.reply(data)
             if path in ('/direct-chunk', '/direct-signed'):
                 return self.direct.observe(data, signed=path == '/direct-signed')
             if path == '/repair-history':
@@ -1171,7 +1178,7 @@ class _Actor:
                 self.step.native_model = data.get("model")
                 self.expected = None
                 self.wait_until = None
-                if self.claim.direct_options:
+                if self.claim.direct_options and (self.direct is None or self.direct.uses_preload):
                     return {"modelOptions": self.claim.direct_options, "modelBetas": self.claim.model_betas}
             elif path == "/end":
                 if (
@@ -1877,6 +1884,8 @@ class _Actor:
             self.agent_offers = {}
             self.step = WireStep(handle.tools)
             self.outgoing_replies.clear()
+            if self.direct is not None:
+                self.direct.outgoing_replies.clear()
             self.continuation_retry = (
                 (self.receipt_revision, handle.request_digest, handle.native_stream_limit,
                  handle.reservation.get("reservation_id"))

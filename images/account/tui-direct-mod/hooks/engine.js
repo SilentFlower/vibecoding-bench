@@ -28,6 +28,16 @@ async function controlFetch($, binding, scope, url, init) {
   }
 }
 
+async function reportFailure($, binding, scope, action, error) {
+  if (!scope || typeof binding.failurePath !== 'string') return
+  try {
+    let prior
+    try { prior = JSON.parse(await $.fs.read(binding.failurePath)) } catch {}
+    if (prior?.id !== scope.id) await $.fs.write(binding.failurePath,
+      JSON.stringify({id:scope.id, at:Date.now(), action, error:String(error)}))
+  } catch {}
+}
+
 async function post($, binding, scope, action, payload) {
   let response
   try { response = await controlFetch($, binding, scope, binding.endpoint + '/direct/' + action, {
@@ -37,22 +47,79 @@ async function post($, binding, scope, action, payload) {
   })
     if (!response.ok) throw new Error(`直发回调 ${action} 返回 HTTP ${response.status}`)
   } catch (error) {
-    if (scope && typeof binding.failurePath === 'string') {
-      try {
-        let prior
-        try { prior = JSON.parse(await $.fs.read(binding.failurePath)) } catch {}
-        if (prior?.id !== scope.id) await $.fs.write(binding.failurePath,
-          JSON.stringify({id:scope.id, at:Date.now(), action, error:String(error)}))
-      } catch {}
-    }
+    await reportFailure($, binding, scope, action, error)
     throw error
   }
-  return JSON.parse(response.text)
+  const reply = JSON.parse(response.text)
+  if (typeof reply.reply !== 'string') return reply
+  // 大工具表或签名修复历史沿同一受管回调分段读取，完整参数仍只应用一次。
+  if (typeof reply.part !== 'string') {
+    const error = new Error('直发回调分段缺少首段')
+    await reportFailure($, binding, scope, action, error)
+    throw error
+  }
+  const parts = [reply.part]
+  let offset = reply.next
+  while (Number.isSafeInteger(offset)) {
+    const more = await post($, binding, scope, 'reply', { reply: reply.reply, offset })
+    if (typeof more.part !== 'string' || (more.next !== null && (!Number.isSafeInteger(more.next) || more.next <= offset))) {
+      const error = new Error('直发回调分段无效')
+      await reportFailure($, binding, scope, 'reply', error)
+      throw error
+    }
+    parts.push(more.part)
+    offset = more.next
+  }
+  return JSON.parse(parts.join(''))
+}
+
+/** 在受管 append 层设置本步受保护环境变量，并返回恢复闭包。
+ * @param $ 官方 Mod 上下文。
+ * @param binding 直发绑定配置。
+ * @param scope 当前控制作用域。
+ * @param options 服务端下发的 extraBody、override 与 betas。
+ * @return 恢复受管环境变量的异步函数。
+ */
+async function applyExtraEnv($, binding, scope, options) {
+  const hasExtra = Boolean(options?.extraBody && Object.keys(options.extraBody).length)
+  const hasOverride = Boolean(options?.override && Object.keys(options.override).length)
+  const hasBetas = Array.isArray(options?.betas) && options.betas.length > 0
+  let originalExtra, originalBetas, changedExtra = false, changedBetas = false
+  try {
+    if (hasExtra || hasOverride) {
+      originalExtra = await $.env.get('CLAUDE_CODE_EXTRA_BODY')
+      const admin = originalExtra === undefined ? {} : JSON.parse(originalExtra)
+      const merged = { ...(options.extraBody ?? {}), ...admin, ...(options.override ?? {}) }
+      const change = await $.env.set('CLAUDE_CODE_EXTRA_BODY', JSON.stringify(merged))
+      if (change?.deny) throw new Error('本轮模型参数与管理员设置冲突')
+      changedExtra = true
+    }
+    if (hasBetas) {
+      originalBetas = await $.env.get('ANTHROPIC_BETAS')
+      const configured = (originalBetas ?? '').split(',').map(value => value.trim()).filter(Boolean)
+      const change = await $.env.set('ANTHROPIC_BETAS', [...new Set([...configured, ...options.betas])].join(','))
+      if (change?.deny) throw new Error('本轮原生能力与管理员设置冲突')
+      changedBetas = true
+    }
+  } catch (error) {
+    // 若第二个受管变量设置失败，先回滚已写入的 CLAUDE_CODE_EXTRA_BODY，避免污染同进程后续轮次。
+    if (changedExtra) await $.env.set('CLAUDE_CODE_EXTRA_BODY', originalExtra)
+    await reportFailure($, binding, scope, 'extra-body', error)
+    throw error
+  }
+  return async () => {
+    try {
+      if (changedBetas) await $.env.set('ANTHROPIC_BETAS', originalBetas)
+    } finally {
+      if (changedExtra) await $.env.set('CLAUDE_CODE_EXTRA_BODY', originalExtra)
+    }
+  }
 }
 
 /** 在正式托管策略中注册模型引擎的单次许可。@param on 官方 Mod 注册器。@return 无。 */
 export function register(on) {
   let scopedBinding
+  let manageEnvBinding
   on('session.start', async ($, e, next) => {
     const path = await $.env.get('FLOWER_TUI_DIRECT_BINDING')
     try {
@@ -61,6 +128,7 @@ export function register(on) {
         const binding = JSON.parse(await $.fs.read(path))
         await post($, binding, await controlScope($, binding), 'ready', {})
         if (binding.authorize_turn === true) scopedBinding = binding
+        if (binding.manage_env === true) manageEnvBinding = binding
       }
       return result
     } catch (error) {
@@ -75,16 +143,41 @@ export function register(on) {
     }
   })
   on('turn.step', async function* ($, e, next) {
-    if (!scopedBinding) return yield* next(e)
+    const binding = scopedBinding ?? manageEnvBinding
+    if (!binding) return yield* next(e)
     if (e.agentId || next.origin?.plugin !== 'engine' || next.origin?.tier !== 'core') {
       throw new Error('只允许原版 CLI 的主模型步骤申请账号传输')
     }
     const scope = {turn: e.turnId, step: e.index}
-    const control = await controlScope($, scopedBinding)
-    await post($, scopedBinding, control, 'turn', scope)
-    try { return yield* next(e) }
-    finally { await post($, scopedBinding, control, 'turn', {...scope, close: true}) }
+    const control = await controlScope($, binding)
+    if (scopedBinding) await post($, scopedBinding, control, 'turn', scope)
+    let restore
+    try {
+      if (manageEnvBinding) {
+        // 2.1.354 sec-default@builtin 仅放行 append 层修改 CLAUDE_CODE_EXTRA_BODY；重入重试时同样经此注入修复历史。
+        const options = await post($, manageEnvBinding, control, 'extra-body', { kind: 'turn', ...scope })
+        restore = await applyExtraEnv($, manageEnvBinding, control, options)
+      }
+      return yield* next(e)
+    } finally {
+      try {
+        if (restore) await restore()
+      } finally {
+        if (scopedBinding) await post($, scopedBinding, control, 'turn', {...scope, close: true})
+      }
+    }
   })
+  on('tool.call', async ($, e, next) => {
+    // 2.1.354 下仅允许已核准的 session 插件发起的独立 WebSearch 在 append 层注入受管搜索参数。
+    if (!manageEnvBinding || e.agentId || e.tool !== 'WebSearch' || next.origin?.plugin !== 'flower-tui-session') {
+      return next(e)
+    }
+    const control = await controlScope($, manageEnvBinding)
+    const options = await post($, manageEnvBinding, control, 'extra-body', { kind: 'web_search', query: e.query })
+    const restore = await applyExtraEnv($, manageEnvBinding, control, options)
+    try { return await next(e) }
+    finally { await restore() }
+  }).catch(() => ({ deny: '当前搜索请求的受管参数注入失败' }))
   on('http.fetch', { url: /^https?:\/\/(?:[^/?#]*@)?api\.anthropic\.com\.?(?::\d+)?(?:[/?#]|$)/i }, async ($, e, next) => {
     const address = String(e.url ?? e.init?.url)
     if (!/^https?:\/\/(?:[^/?#]*@)?api\.anthropic\.com\.?(?::\d+)?(?:[/?#]|$)/i.test(address)) return next(e)

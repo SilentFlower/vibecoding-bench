@@ -62,14 +62,18 @@ async function post($, scope, action, value = {}) {
 
 // 由原版 SDK 用本轮选项组装正文及签名。发送仍由 CLI 的受管出站许可控制。
 async function search($, scope, webSearch) {
-  const original = await $.env.get('CLAUDE_CODE_EXTRA_BODY')
-  const originalBetas = await $.env.get('ANTHROPIC_BETAS')
+  const hasOptions = Boolean(webSearch.options && Object.keys(webSearch.options).length)
+  const hasBetas = Boolean(webSearch.betas?.length)
+  const original = hasOptions ? await $.env.get('CLAUDE_CODE_EXTRA_BODY') : undefined
+  const originalBetas = hasBetas ? await $.env.get('ANTHROPIC_BETAS') : undefined
   let result, failed = false
   try {
-    const options = { ...webSearch.options, ...JSON.parse(original ?? '{}') }
-    const change = await $.env.set('CLAUDE_CODE_EXTRA_BODY', JSON.stringify(options))
-    if (change?.deny) throw new Error('搜索参数与账号策略冲突')
-    if (webSearch.betas.length) {
+    if (hasOptions) {
+      const options = { ...webSearch.options, ...JSON.parse(original ?? '{}') }
+      const change = await $.env.set('CLAUDE_CODE_EXTRA_BODY', JSON.stringify(options))
+      if (change?.deny) throw new Error('搜索参数与账号策略冲突')
+    }
+    if (hasBetas) {
       const configured = (originalBetas ?? '').split(',').map(value => value.trim()).filter(Boolean)
       const change = await $.env.set('ANTHROPIC_BETAS', [...new Set([...configured, ...webSearch.betas])].join(','))
       if (change?.deny) throw new Error('搜索能力与账号策略冲突')
@@ -80,8 +84,8 @@ async function search($, scope, webSearch) {
   } catch {
     failed = true
   } finally {
-    await $.env.set('CLAUDE_CODE_EXTRA_BODY', original)
-    if (webSearch.betas.length) await $.env.set('ANTHROPIC_BETAS', originalBetas)
+    if (hasOptions) await $.env.set('CLAUDE_CODE_EXTRA_BODY', original)
+    if (hasBetas) await $.env.set('ANTHROPIC_BETAS', originalBetas)
   }
   await post($, scope, 'web-search-result', { failed, receipt: result })
 }
@@ -224,6 +228,15 @@ export function register(on) {
       async function retryHistory() {
         if (!direct || retrying) return false
         const repair = await post($, scope, 'repair-history', {turn:directStep.turn, step:directStep.step})
+        if (repair?.managed === true) {
+          // 2.1.354 下由 append 层受管钩子在重入的核心步骤写入修复历史，避免 user 层触碰受管环境变量。
+          retrying = true
+          directStep.errorText = null
+          directStep.errorTextTruncated = false
+          callback?.retry()
+          stream = next(e)
+          return true
+        }
         let messages = repair.messages
         if (typeof repair.part === 'string') {
           const parts = [repair.part]

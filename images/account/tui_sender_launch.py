@@ -35,10 +35,11 @@ import tui_workspace_launch
 
 VERSION = "2.1.293"
 PRELOAD_CLI_VERSIONS = frozenset({"2.1.293", "2.1.321"})
-# 上两版已签 Mod 继续用于已有管理员明确发布的策略（仅 2.1.293/2.1.321）；发行自动策略核对本批钩子。
+# 历史已签 Mod 继续用于已有管理员明确发布的策略（仅 2.1.293/2.1.321）；发行自动策略核对本批钩子。
 _PREVIOUS_MANAGED_DIRECT_HOOKS = frozenset({
     "ec3ed74088d5a767696c1d0106588f1ee24ebf39ae789cc04cc918f17b8bc8f8",
     "23dd5b6f87a69fe8786a0e7e140bae35288dd0d733e9679fe33bec27f3f96280",
+    "cc5ee680d8adedde1b1a459c93784feed7686b0d3fbf10d3fda684ba34939228",
 })
 PROGRAM_SHA256 = "8968405e26db478af44eabc4635ab5ca557057b702a54460a59c13e1b253e978"
 INSTALL = Path("/cli") / VERSION
@@ -143,7 +144,7 @@ def supported_cli_versions() -> tuple[str, ...]:
         has_current_hook = False
     ready = []
     for version in candidates:
-        # 2.1.354 需要支持 /v1/messages/ 尾斜杠的新版托管 engine.js，旧管理员钩子容器不得宣告 354。
+        # 2.1.354 需要支持 /v1/messages/ 尾斜杠与受管环境变量注入的新版托管 engine.js，旧管理员钩子容器不得宣告 354。
         if version not in PRELOAD_CLI_VERSIONS and not has_current_hook:
             continue
         try:

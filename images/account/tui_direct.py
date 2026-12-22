@@ -385,6 +385,7 @@ class DirectModel:
         self.permit_step = None
         self.permit_parts = []
         self.permit_bytes = 0
+        self.outgoing_replies = {}
 
     def observe_otlp_logs(self, data):
         """解析本会话回环 OTLP /v1/logs 载荷，按 request_id 索引模型用量与 400 诊断。
@@ -677,7 +678,87 @@ class DirectModel:
         step.native_model = actor.settings["model"]
         self._current(sending=True)
         self.authorized_turn = (step, step.native)
-        return actor.web_search.invocation(self._web_search_options(handle), handle.model_betas)
+        invocation = actor.web_search.invocation(self._web_search_options(handle), handle.model_betas)
+        if not self.uses_preload:
+            # 2.1.354 下 user 层禁止修改 CLAUDE_CODE_EXTRA_BODY，参数与 beta 交由 append 层经 /direct/extra-body 注入。
+            return {"arguments": invocation["arguments"], "options": {}, "betas": []}
+        return invocation
+
+    def _chunk_reply(self, reply):
+        text = json.dumps(reply, ensure_ascii=False, separators=(',', ':'))
+        if len(text) <= 256 * 1024:
+            return reply
+        while len(self.outgoing_replies) >= 4:
+            self.outgoing_replies.pop(next(iter(self.outgoing_replies)))
+        ticket = uuid4().hex
+        self.outgoing_replies[ticket] = text
+        return {'reply': ticket, 'part': text[:256 * 1024], 'next': 256 * 1024}
+
+    def extra_body(self, data):
+        """在无 preload 版本下向 append 层受管钩子下发本步的额外请求体与 beta 声明。
+
+        @param data 含 kind（turn 或 web_search）及步骤/查询标识的受管回调载荷。
+        @return 含可选 extraBody、override、betas 的字典（超 256KB 时返回分段首段）。
+        """
+        actor = self.actor
+        with actor.changed:
+            if self.uses_preload:
+                raise DirectRejected('当前 CLI 版本不使用受管层环境变量下发')
+            kind = data.get('kind')
+            if kind == 'turn':
+                step, handle = self._current(sending=True)
+                if getattr(actor, 'web_search', None) is not None:
+                    raise DirectRejected('独立搜索会话不接受普通模型步骤参数读取')
+                if step.native != (data.get('turn'), data.get('step')):
+                    raise DirectRejected('受管参数读取与当前原生步骤不符')
+                reply = {}
+                if step.claimed:
+                    if self.step is not step or self.retry_history is None or self.retry_attempt is None:
+                        raise DirectRejected('当前模型步骤已认领，无权重新读取参数')
+                    if handle.direct_options:
+                        reply['extraBody'] = handle.direct_options
+                    reply['override'] = {'messages': self.retry_history}
+                elif handle.direct_options:
+                    reply['extraBody'] = handle.direct_options
+                if getattr(handle, 'model_betas', None):
+                    reply['betas'] = handle.model_betas
+                return self._chunk_reply(reply)
+            if kind == 'web_search':
+                self._current(sending=True)
+                step, handle = self.current_web_search()
+                if step.claimed:
+                    raise DirectRejected('当前搜索步骤已认领，无权重新读取参数')
+                if not isinstance(data.get('query'), str) or data['query'] != actor.web_search.query:
+                    raise DirectRejected('受管搜索参数读取与当前查询不符')
+                invocation = actor.web_search.invocation(self._web_search_options(handle), handle.model_betas)
+                reply = {}
+                if invocation['options']:
+                    reply['extraBody'] = invocation['options']
+                if invocation['betas']:
+                    reply['betas'] = invocation['betas']
+                return self._chunk_reply(reply)
+            raise DirectRejected('未知的受管参数读取类型')
+
+    def reply(self, data):
+        """按字符偏移分段交付受管直发的大参数回执。
+
+        @param data 含 reply 票据与 offset 字符偏移的请求载荷。
+        @return 当前分段文本与下一偏移（末段 next 为 None）。
+        """
+        with self.actor.changed:
+            if self.uses_preload or self.actor.dead.is_set() or not self.started.is_set():
+                raise DirectRejected('当前会话不允许读取受管分段回执')
+            ticket = data.get('reply')
+            offset = data.get('offset')
+            if not isinstance(ticket, str) or ticket not in self.outgoing_replies:
+                raise DirectRejected('受管分段回执标识无效')
+            text = self.outgoing_replies[ticket]
+            if type(offset) is not int or not 0 <= offset < len(text):
+                raise DirectRejected('受管分段回执偏移无效')
+            end = min(len(text), offset + 256 * 1024)
+            if end == len(text):
+                del self.outgoing_replies[ticket]
+            return {'part': text[offset:end], 'next': end if end < len(text) else None}
 
     def _web_search_options(self, handle):
         options = {key: handle.direct_options[key] for key in (
@@ -889,6 +970,10 @@ class DirectModel:
             step, _ = self._current(sending=True)
             if self.step is not step or step.native != (data.get('turn'), data.get('step')):
                 raise DirectRejected('签名恢复与当前原生步骤不符')
+            if not self.uses_preload:
+                # 2.1.354 下 user 层禁止修改 CLAUDE_CODE_EXTRA_BODY，仅通知 session.js 重入核心步骤，
+                # 由 append 层在重入的 turn.step 经 /direct/extra-body 写入修复后的历史。
+                return {'managed': True}
             if self.history_text is None:
                 return {'messages': self.retry_history}
             # CLI Mod 单次 HTTP 回复有上限。按字符切片，中文或转义字符也能完整接续。
@@ -1287,7 +1372,7 @@ class DirectModel:
                 repaired, self.retry_attempt = restored
                 self.original_rejection = sanitized
                 self.retry_history = json.loads(repaired)['messages']
-                self.history_text = encode(self.retry_history).decode() if len(repaired) >= 3 * 1024 * 1024 else None
+                self.history_text = None
                 self.request_id = None
                 return {'repair': True}
             self.original_rejection = None
@@ -1378,6 +1463,7 @@ class DirectModel:
         self.retry_history = self.history_text = self.original_rejection = None
         self.pending_error = self.stream_interrupted_tool = None
         self.permit_step, self.permit_parts, self.permit_bytes = None, [], 0
+        self.outgoing_replies.clear()
 
     def interrupted_tool(self, step):
         """核对原进程旁读或二次 permit 拦截的截断标记。@param step 已退场的投影步骤。@return 是否为同一 HTTPS 响应。"""

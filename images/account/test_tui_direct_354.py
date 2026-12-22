@@ -125,15 +125,23 @@ class Direct354LaunchTests(TestCase):
                       "V3_TUI_DIRECT": "1", "V3_TUI_MANAGED_POLICY": "1",
                       "V3_SENDER_CONFIG": str(config),
                   })):
-                # 旧管理员手工策略（非 release_bundle）：允许 293/321，但禁止宣告 354。
-                config.write_text(json.dumps({
-                    "binding": binding, "tui_direct": True,
-                    "tui_managed_policy": {
-                        "account_id": 1, "environment_id": "b" * 32,
-                        "managed_order": True, "direct_hook_sha256": old_hook,
-                    },
-                }))
-                self.assertEqual(launch.supported_cli_versions(), ("2.1.293", "2.1.321"))
+                # 旧管理员手工策略（含上一版 354 初稿摘要，非 release_bundle）：允许 293/321，但禁止宣告或启动 354。
+                for legacy_hook in (
+                    old_hook,
+                    "cc5ee680d8adedde1b1a459c93784feed7686b0d3fbf10d3fda684ba34939228",
+                ):
+                    cfg_doc = {
+                        "binding": binding, "tui_direct": True,
+                        "tui_managed_policy": {
+                            "account_id": 1, "environment_id": "b" * 32,
+                            "managed_order": True, "direct_hook_sha256": legacy_hook,
+                        },
+                    }
+                    config.write_text(json.dumps(cfg_doc))
+                    launch._check_direct_policy(cfg_doc)
+                    with self.assertRaises(ValueError):
+                        launch._check_direct_policy(cfg_doc, require_current_hook=True)
+                    self.assertEqual(launch.supported_cli_versions(), ("2.1.293", "2.1.321"))
 
                 # 新托管 engine.js 策略：三版本全部就绪，且连续两次探测命中按版本 inode 缓存不再重复计算 SHA256。
                 config.write_text(json.dumps({
@@ -912,3 +920,485 @@ class Direct354RecoveryAndWebSearchTests(TestCase):
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2)
+
+    def test_managed_extra_body_turn_retry_web_search_chunking_and_preload_isolation(self):
+        """核验 2.1.354 的 /direct/extra-body、/direct/reply 分片、签名修复、WebSearch 与旧版隔离。"""
+        future = time_ns() // 1_000_000 + 60_000
+        # 1. 旧版 2.1.321（uses_preload=True）：拒绝受管层回调，/begin 与 WebSearch 保持旧语义。
+        res_321 = {"account_id": 1, "environment_id": "a" * 32, "generation": 1,
+                   "reservation_id": "r-321", "session_id": "s1", "deadline_unix_ms": future, "cli_version": "2.1.321"}
+        driver = SimpleNamespace(lock=Condition(), launcher=SimpleNamespace(
+            direct_proxy=Mock(return_value="socks5h://192.0.2.8:1090"),
+        ), managed_oauth=True, direct_mode=True)
+        actor_321 = _Actor(driver, (1, "a" * 32, 1, 1, "s1"), res_321, {"model": "claude-sonnet-4-6", "max_tokens": 1024}, "hi", Mock())
+        actor_321.oauth_file = True
+        actor_321.direct.started.set()
+        actor_321.step = WireStep([])
+        actor_321.claim = SimpleNamespace(
+            account_token="tok", expires_at=future, kind="new", stream=True,
+            direct_options={"temperature": 0.2}, model_betas=["effort-2025-11-24"],
+            quota_headers={}, opening_usage_placeholder=False, reservation=res_321, sent=True,
+        )
+        begin_321 = actor_321.callback("/begin", {"turn": "t321", "step": 0, "model": "claude-sonnet-4-6"})
+        self.assertEqual(begin_321, {"modelOptions": {"temperature": 0.2}, "modelBetas": ["effort-2025-11-24"]})
+        with self.assertRaises(DirectRejected):
+            actor_321.direct.extra_body({"kind": "turn", "turn": "t321", "step": 0})
+        with self.assertRaises(DirectRejected):
+            actor_321.direct.reply({"reply": "any", "offset": 0})
+
+        # 2. 2.1.354 主对话：/begin 不下发 modelOptions，/direct/extra-body 支持超 256KB Unicode 分片与重试覆盖。
+        res_354 = {**res_321, "reservation_id": "r-354", "cli_version": "2.1.354"}
+        actor = _Actor(driver, (1, "a" * 32, 1, 1, "s1"), res_354, {"model": "claude-sonnet-4-6", "max_tokens": 1024}, "hi", Mock())
+        actor.oauth_file = True
+        actor.startup_complete.set()
+        actor.direct.started.set()
+        actor.step = WireStep([])
+        large_desc = "工具说明🪷" * 60_000
+        large_options = {
+            "tools": [{"name": "BigTool", "description": large_desc, "input_schema": {"type": "object"}}],
+            "temperature": 0.3,
+        }
+        actor.claim = SimpleNamespace(
+            account_token="tok", expires_at=future, kind="new", stream=True,
+            direct_options=large_options, model_betas=["effort-2025-11-24"],
+            quota_headers={}, opening_usage_placeholder=False, reservation=res_354, sent=True,
+            body_source=None, tools=[],
+        )
+        # /begin 不返回 modelOptions/modelBetas，避免 user 层 session.js 触碰受管环境变量。
+        self.assertEqual(actor.callback("/begin", {"turn": "t354", "step": 0, "model": "claude-sonnet-4-6"}), {})
+
+        # 首次读取：超 256KB 自动分片，拼装后与原选项及 betas 完全一致，末段消费后自动删除票据。
+        first = actor.direct.extra_body({"kind": "turn", "turn": "t354", "step": 0})
+        self.assertIn("reply", first)
+        ticket = first["reply"]
+        parts = [first["part"]]
+        offset = first["next"]
+        while offset is not None:
+            chunk = actor.direct.reply({"reply": ticket, "offset": offset})
+            parts.append(chunk["part"])
+            offset = chunk["next"]
+        assembled = json.loads("".join(parts))
+        self.assertEqual(assembled["extraBody"], large_options)
+        self.assertEqual(assembled["betas"], ["effort-2025-11-24"])
+        self.assertEqual(actor.direct.outgoing_replies, {})
+        with self.assertRaises(DirectRejected):
+            actor.direct.reply({"reply": ticket, "offset": 0})
+
+        # 错误步骤或未知 kind 拒绝。
+        with self.assertRaises(DirectRejected):
+            actor.direct.extra_body({"kind": "turn", "turn": "wrong", "step": 0})
+        with self.assertRaises(DirectRejected):
+            actor.direct.extra_body({"kind": "unknown"})
+
+        # 已认领且无签名修复重试时，严禁重读 extra-body。
+        actor.step.claimed = True
+        actor.direct.step = actor.step
+        with self.assertRaises(DirectRejected):
+            actor.direct.extra_body({"kind": "turn", "turn": "t354", "step": 0})
+
+        # 获准签名修复重试后：/repair-history 仅返回 managed=True，/direct/extra-body 下发 override.messages。
+        repaired_messages = [{"role": "user", "content": "修复历史🪷" * 20}]
+        actor.direct.retry_history = repaired_messages
+        actor.direct.retry_attempt = "repair-354-1"
+        self.assertEqual(actor.direct.recovery({"turn": "t354", "step": 0}), {"managed": True})
+        retry_first = actor.direct.extra_body({"kind": "turn", "turn": "t354", "step": 0})
+        retry_parts = [retry_first["part"]]
+        retry_offset = retry_first["next"]
+        while retry_offset is not None:
+            chunk = actor.direct.reply({"reply": retry_first["reply"], "offset": retry_offset})
+            retry_parts.append(chunk["part"])
+            retry_offset = chunk["next"]
+        retry_assembled = json.loads("".join(retry_parts))
+        self.assertEqual(retry_assembled["extraBody"], large_options)
+        self.assertEqual(retry_assembled["override"], {"messages": repaired_messages})
+        self.assertEqual(retry_assembled["betas"], ["effort-2025-11-24"])
+
+        # 中途未读完的分片在 abort 时立即回收，防止内存滞留。
+        leaked = actor.direct.extra_body({"kind": "turn", "turn": "t354", "step": 0})
+        self.assertIn(leaked["reply"], actor.direct.outgoing_replies)
+        actor.abort(RuntimeError("测试中止"))
+        self.assertEqual(actor.direct.outgoing_replies, {})
+
+        # 3. 2.1.354 独立 WebSearch：begin_web_search 不向 session.js 下发 options/betas，extra_body 校验 query 并带 tools。
+        ws = WebSearch.from_request({
+            "messages": [{"role": "user", "content": "Perform a web search for the query: rust tls"}],
+            "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 3}],
+        })
+        actor_ws = _Actor(driver, (1, "a" * 32, 1, 1, "s2"), res_354, {"model": "claude-sonnet-4-6", "max_tokens": 2048}, "rust tls", Mock())
+        actor_ws.oauth_file = True
+        actor_ws.web_search = ws
+        actor_ws.control_id = "ctrl-ws"
+        actor_ws.direct.started.set()
+        actor_ws.step = WireStep([])
+        actor_ws.claim = SimpleNamespace(
+            account_token="tok", expires_at=future, kind="new", stream=True,
+            direct_options={"temperature": 0.1}, model_betas=["effort-2025-11-24"],
+            quota_headers={}, opening_usage_placeholder=False, reservation=res_354, sent=True,
+        )
+        inv = actor_ws.direct.begin_web_search()
+        self.assertEqual(inv["arguments"]["query"], "rust tls")
+        self.assertEqual(inv["options"], {})
+        self.assertEqual(inv["betas"], [])
+        with self.assertRaises(DirectRejected):
+            actor_ws.direct.extra_body({"kind": "turn", "turn": "ctrl-ws", "step": 0})
+        with self.assertRaises(DirectRejected):
+            actor_ws.direct.extra_body({"kind": "web_search", "query": "other"})
+        ws_env = actor_ws.direct.extra_body({"kind": "web_search", "query": "rust tls"})
+        self.assertEqual(ws_env["extraBody"], {"temperature": 0.1, "max_tokens": 2048, "tools": [ws.tool]})
+        self.assertEqual(ws_env["betas"], ["effort-2025-11-24"])
+        actor_ws.step.claimed = True
+        with self.assertRaises(DirectRejected):
+            actor_ws.direct.extra_body({"kind": "web_search", "query": "rust tls"})
+
+    def test_real_engine_and_session_js_under_sec_default_policy(self):
+        """用 Node 真实执行 engine.js + session.js，模拟 sec-default 禁止 user 层写 CLAUDE_CODE_EXTRA_BODY。"""
+        from http.server import ThreadingHTTPServer
+        from shutil import which
+        from subprocess import run
+        from tui_session import _Callback
+
+        node = which("node")
+        if node is None:
+            self.skipTest("本机没有 Node")
+
+        future = time_ns() // 1_000_000 + 60_000
+        res = {"account_id": 1, "environment_id": "a" * 32, "generation": 1,
+               "reservation_id": "r-js", "session_id": "s-js", "deadline_unix_ms": future, "cli_version": "2.1.354"}
+        driver = SimpleNamespace(lock=Condition(), launcher=SimpleNamespace(
+            direct_proxy=Mock(return_value="socks5h://192.0.2.8:1090"),
+        ), managed_oauth=True, direct_mode=True)
+        actor = _Actor(driver, (1, "a" * 32, 1, 1, "s-js"), res, {"model": "claude-sonnet-4-6", "max_tokens": 1024}, "hi", Mock())
+        actor.oauth_file = True
+        actor.startup_complete.set()
+        actor.process = SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+        actor._main_request = Mock(return_value=True)
+        actor._claim_model_step = MethodType(_Actor._claim_model_step, actor)
+        actor._publish = lambda _batch: None
+        actor._observe = lambda step, frame: step.observe(frame)
+
+        large_tool_desc = "参数🪷" * 95_000
+        large_options = {
+            "tools": [{"name": "Read", "description": large_tool_desc, "input_schema": {"type": "object"}}],
+            "temperature": 0.4,
+        }
+        repaired_text = "修复历史🪷" * 60_000
+        repaired_messages = [{"role": "user", "content": repaired_text}]
+
+        def fake_sig_exchange(_orig, _rej):
+            return encode({"model": "claude-sonnet-4-6", "stream": True, "messages": repaired_messages}), "rep-js-1"
+
+        actor.step = WireStep([])
+        actor.claim = SimpleNamespace(
+            account_token="tok", expires_at=future, kind="new", stream=True,
+            direct_options=large_options, model_betas=["effort-2025-11-24"],
+            quota_headers={}, opening_usage_placeholder=False, reservation=res, sent=True,
+            body_source=None, tools=[], signature_exchange=fake_sig_exchange,
+        )
+        # 第二台 HTTP 服务专用于独立 WebSearch 场景验证。
+        ws = WebSearch.from_request({
+            "messages": [{"role": "user", "content": "Perform a web search for the query: flower test"}],
+            "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 2}],
+        })
+        actor_ws = _Actor(driver, (1, "a" * 32, 1, 1, "s-ws"), res, {"model": "claude-sonnet-4-6", "max_tokens": 512}, "flower test", Mock())
+        actor_ws.oauth_file = True
+        actor_ws.web_search = ws
+        actor_ws.control_id = "ctrl-ws-js"
+        actor_ws.marker = "MARKER_WS"
+        actor_ws.prompt = "flower test"
+        actor_ws.step = WireStep([])
+        actor_ws.claim = SimpleNamespace(
+            account_token="tok", expires_at=future, kind="new", stream=True,
+            direct_options={"temperature": 0.2}, model_betas=["effort-2025-11-24"],
+            quota_headers={}, opening_usage_placeholder=False, reservation=res, sent=True,
+            body_source=None, tools=[],
+        )
+        actor_ws._finish_web_search = Mock()
+
+        srv_main = ThreadingHTTPServer(("127.0.0.1", 0), _Callback)
+        srv_main.actor = actor
+        srv_ws = ThreadingHTTPServer(("127.0.0.1", 0), _Callback)
+        srv_ws.actor = actor_ws
+        t1 = Thread(target=srv_main.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t2 = Thread(target=srv_ws.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t1.start()
+        t2.start()
+
+        try:
+            with TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                src_base = Path(__file__).parent
+                session_src = (src_base / "tui-mod/hooks/session.js").read_text()
+                mod_main = tmp_path / "tui-mod-main/hooks"
+                mod_ws = tmp_path / "tui-mod-ws/hooks"
+                mod_main.mkdir(parents=True)
+                mod_ws.mkdir(parents=True)
+                (mod_main / "session.js").write_text(session_src)
+                (mod_ws / "session.js").write_text(session_src)
+
+                def write_case_files(prefix, srv, target_actor):
+                    ep = f"http://127.0.0.1:{srv.server_address[1]}"
+                    ctrl = tmp_path / f"{prefix}-control.json"
+                    fail_s = tmp_path / f"{prefix}-session-fail.json"
+                    fail_d = tmp_path / f"{prefix}-direct-fail.json"
+                    start_s = tmp_path / f"{prefix}-start-fail.json"
+                    trace = tmp_path / f"{prefix}-trace.json"
+                    direct_bind = tmp_path / f"{prefix}-direct.json"
+                    ctrl.write_text(json.dumps({"id": prefix, "cancelled": False, "deadline_unix_ms": future}))
+                    trace.write_text("{}")
+                    direct_bind.write_text(json.dumps({
+                        "endpoint": ep, "bearer": target_actor.direct.bearer,
+                        "authorize_turn": False, "manage_env": True,
+                        "controlPath": str(ctrl), "failurePath": str(fail_d), "startupTracePath": str(trace),
+                    }))
+                    return {
+                        "endpoint": ep, "bearer": target_actor.bearer, "direct": True,
+                        "startupFailurePath": str(start_s), "controlPath": str(ctrl),
+                        "failurePath": str(fail_s), "startupTracePath": str(trace),
+                        "directBinding": str(direct_bind), "directFailPath": str(fail_d),
+                    }
+
+                main_meta = write_case_files("main", srv_main, actor)
+                ws_meta = write_case_files("ws", srv_ws, actor_ws)
+
+                script = r"""
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const [enginePath, modMainDir, modWsDir, mainJson, wsJson] = process.argv.slice(2)
+const mainMeta = JSON.parse(mainJson)
+const wsMeta = JSON.parse(wsJson)
+
+async function loadPlugin(jsPath) {
+  const mod = await import(pathToFileURL(jsPath).href + '?t=' + Math.random())
+  const handlers = new Map()
+  const on = (name, a, b) => {
+    const fn = typeof a === 'function' ? a : b
+    const filter = typeof a === 'function' ? null : a
+    const list = handlers.get(name) ?? []
+    const entry = { filter, fn, catchFn: null }
+    list.push(entry)
+    handlers.set(name, list)
+    return { catch(c) { entry.catchFn = c } }
+  }
+  mod.register(on)
+  return handlers
+}
+
+function makeCtx(tier, envMap, extra = {}) {
+  return {
+    env: {
+      get: async k => envMap.get(k),
+      set: async (k, v) => {
+        if (tier === 'user' && k === 'CLAUDE_CODE_EXTRA_BODY') {
+          throw new Error('HooksError: flower-tui-session: $.env.set: env (managed): CLAUDE_CODE_EXTRA_BODY is not for plugins outside policy to change')
+        }
+        if (extra.denyKey === k) return { deny: 'policy denied ' + k }
+        if (v === undefined) envMap.delete(k)
+        else envMap.set(k, v)
+        return {}
+      },
+    },
+    fs: {
+      read: p => fs.readFile(p, 'utf8'),
+      write: (p, t) => fs.writeFile(p, t, 'utf8'),
+    },
+    http: {
+      fetch: async (url, init) => {
+        if (extra.onFetch) extra.onFetch(url)
+        const res = await globalThis.fetch(url, init)
+        return { ok: res.ok, status: res.status, text: await res.text() }
+      },
+    },
+    tool: extra.tool ?? { call: async () => ({ result: null }) },
+  }
+}
+
+// === 场景 1：主对话大工具表分片 + 管理员覆盖优先 + 400 签名修复重试 ===
+await fs.writeFile(path.join(modMainDir, 'binding.js'), [
+  `export const endpoint = ${JSON.stringify(mainMeta.endpoint)}`,
+  `export const bearer = ${JSON.stringify(mainMeta.bearer)}`,
+  `export const direct = true`,
+  `export const startupFailurePath = ${JSON.stringify(mainMeta.startupFailurePath)}`,
+  `export const controlPath = ${JSON.stringify(mainMeta.controlPath)}`,
+  `export const failurePath = ${JSON.stringify(mainMeta.failurePath)}`,
+  `export const startupTracePath = ${JSON.stringify(mainMeta.startupTracePath)}`,
+].join('\n'))
+
+const env1 = new Map([
+  ['FLOWER_TUI_DIRECT_BINDING', mainMeta.directBinding],
+  ['CLAUDE_CODE_EXTRA_BODY', JSON.stringify({ admin_flag: 'from_admin', messages: [{ role: 'user', content: 'admin_msg' }] })],
+  ['ANTHROPIC_BETAS', 'existing-beta'],
+])
+const replyCalls = []
+const userCtx = makeCtx('user', env1)
+const appendCtx = makeCtx('append', env1, {
+  onFetch: url => {
+    if (url.endsWith('/direct/reply')) replyCalls.push(attempt)
+  },
+})
+const engineH = await loadPlugin(enginePath)
+const sessionH = await loadPlugin(path.join(modMainDir, 'session.js'))
+
+await engineH.get('session.start')[0].fn(appendCtx, {}, async () => ({}))
+await sessionH.get('session.start')[0].fn(userCtx, {}, async () => ({}))
+
+const observedEnvs = []
+let attempt = 0
+const coreNext = async function* () {
+  attempt++
+  const rawExtra = env1.get('CLAUDE_CODE_EXTRA_BODY')
+  const parsed = JSON.parse(rawExtra)
+  observedEnvs.push({
+    attempt,
+    admin_flag: parsed.admin_flag,
+    temperature: parsed.temperature,
+    toolsLen: parsed.tools.length,
+    descLen: parsed.tools[0].description.length,
+    messages: parsed.messages,
+    betas: env1.get('ANTHROPIC_BETAS'),
+  })
+  // 通过真实 engine.js http.fetch 模拟第 1 次 400 签名错误 -> 第 2 次 200 成功。
+  const fetchHook = engineH.get('http.fetch')[0].fn
+  const fakeModelBody = JSON.stringify({
+    model: 'claude-sonnet-4-6', stream: true,
+    tools: parsed.tools, temperature: parsed.temperature,
+    messages: attempt === 1
+      ? [{ role: 'assistant', content: [{ type: 'thinking', thinking: 't', signature: 'bad' }] }]
+      : parsed.messages,
+  })
+  const fetchNext = async () => attempt === 1
+    ? { value: { status: 400, isStreaming: false, headers: [['request-id', 'req_01JS400']] } }
+    : { value: { status: 200, isStreaming: true, headers: [['request-id', 'req_01JS200']] } }
+  fetchNext.origin = { plugin: 'engine', tier: 'core' }
+  const httpRes = await fetchHook(appendCtx, {
+    url: 'https://api.anthropic.com/v1/messages/',
+    init: { method: 'POST', body: fakeModelBody },
+  }, fetchNext)
+  assert.equal(httpRes.deny, undefined)
+  if (attempt === 1) {
+    // 2.1.354 经 session.append 交付 400 渲染文本。
+    const appendResp = sessionH.get('session.append').find(h => h.filter?.door === 'response').fn
+    await appendResp(userCtx, {
+      message: { role: 'assistant', content: [{ type: 'text', text: 'API Error: 400 messages.0.content.0: Invalid `signature` in `thinking` block' }] },
+    }, async () => ({}))
+    return { stopReason: null, answer: '', usage: null, serverToolUses: [] }
+  }
+  const usage = { input_tokens: 10, output_tokens: 5 }
+  yield { kind: 'text', index: 0, text: 'repaired' }
+  yield { kind: 'stop', stopReason: 'end_turn', usage }
+  return { stopReason: 'end_turn', answer: 'repaired', usage, serverToolUses: [] }
+}
+coreNext.origin = { plugin: 'engine', tier: 'core' }
+
+const appendTurnNext = (e) => engineH.get('turn.step')[0].fn(appendCtx, e, coreNext)
+const stepGen = sessionH.get('turn.step')[0].fn(userCtx, { turnId: 'turn-js-1', index: 0, model: 'claude-sonnet-4-6' }, appendTurnNext)
+for await (const _ of stepGen) {}
+
+assert.equal(observedEnvs.length, 2)
+// 第 1 次：保留管理员已有键，大工具表真实经由 /direct/reply 分片拼装无损到达。
+assert.equal(observedEnvs[0].admin_flag, 'from_admin')
+assert.equal(observedEnvs[0].temperature, 0.4)
+assert.equal(observedEnvs[0].descLen, '参数🪷'.length * 95000)
+assert.equal(observedEnvs[0].betas, 'existing-beta,effort-2025-11-24')
+// 第 2 次（签名修复重试）：超 256KB 修复历史与工具表经 /direct/reply 分片拼装，override.messages 覆盖 admin 与 extraBody。
+assert.equal(observedEnvs[1].messages.length, 1)
+assert.equal(observedEnvs[1].messages[0].content, '修复历史🪷'.repeat(60000))
+assert.equal(observedEnvs[1].admin_flag, 'from_admin')
+assert.equal(observedEnvs[1].temperature, 0.4)
+// 确认首轮（attempt===0 进 core 前）与重试（attempt===1 进 core 前）均真实触发了 /direct/reply 分片拉取。
+assert.ok(replyCalls.filter(a => a === 0).length >= 1, '首轮未触发 /direct/reply 分片')
+assert.ok(replyCalls.filter(a => a === 1).length >= 2, '签名修复重试未触发 /direct/reply 多段分片')
+// 结束后两个环境变量均严格还原为原始管理员值。
+assert.equal(env1.get('CLAUDE_CODE_EXTRA_BODY'), JSON.stringify({ admin_flag: 'from_admin', messages: [{ role: 'user', content: 'admin_msg' }] }))
+assert.equal(env1.get('ANTHROPIC_BETAS'), 'existing-beta')
+
+// === 场景 2：独立 WebSearch（user 层绝不写 CLAUDE_CODE_EXTRA_BODY，append 层 tool.call 注入并还原）===
+await fs.writeFile(path.join(modWsDir, 'binding.js'), [
+  `export const endpoint = ${JSON.stringify(wsMeta.endpoint)}`,
+  `export const bearer = ${JSON.stringify(wsMeta.bearer)}`,
+  `export const direct = true`,
+  `export const startupFailurePath = ${JSON.stringify(wsMeta.startupFailurePath)}`,
+  `export const controlPath = ${JSON.stringify(wsMeta.controlPath)}`,
+  `export const failurePath = ${JSON.stringify(wsMeta.failurePath)}`,
+  `export const startupTracePath = ${JSON.stringify(wsMeta.startupTracePath)}`,
+].join('\n'))
+
+const env2 = new Map([['FLOWER_TUI_DIRECT_BINDING', wsMeta.directBinding]])
+const engineWs = await loadPlugin(enginePath)
+const sessionWs = await loadPlugin(path.join(modWsDir, 'session.js'))
+const appendWsCtx = makeCtx('append', env2)
+let wsSeenEnv = null
+let foreignToolCalled = false
+const userWsCtx = makeCtx('user', env2, {
+  tool: {
+    call: async (args) => {
+      const toolNext = async () => {
+        wsSeenEnv = {
+          extra: JSON.parse(env2.get('CLAUDE_CODE_EXTRA_BODY')),
+          betas: env2.get('ANTHROPIC_BETAS'),
+        }
+        return { result: { query: args.query, searchCount: 1, results: [] } }
+      }
+      toolNext.origin = { plugin: 'flower-tui-session', tier: 'user' }
+      return engineWs.get('tool.call')[0].fn(appendWsCtx, args, toolNext)
+    },
+  },
+})
+
+await engineWs.get('session.start')[0].fn(appendWsCtx, {}, async () => ({}))
+await sessionWs.get('session.start')[0].fn(userWsCtx, {}, async () => ({}))
+const promptRes = await sessionWs.get('prompt.submit')[0].fn(userWsCtx, { text: 'MARKER_WS' }, async () => ({}))
+assert.equal(promptRes.drop, 'WebSearch 已接收')
+assert.equal(wsSeenEnv.extra.max_tokens, 512)
+assert.equal(wsSeenEnv.extra.temperature, 0.2)
+assert.equal(wsSeenEnv.extra.tools[0].max_uses, 2)
+assert.equal(wsSeenEnv.betas, 'effort-2025-11-24')
+assert.equal(env2.has('CLAUDE_CODE_EXTRA_BODY'), false)
+assert.equal(env2.has('ANTHROPIC_BETAS'), false)
+
+// 非 flower-tui-session 来源的 tool.call 绝不触发 /direct/extra-body。
+const foreignNext = async () => { foreignToolCalled = true; return { ok: true } }
+foreignNext.origin = { plugin: 'other-plugin', tier: 'user' }
+await engineWs.get('tool.call')[0].fn(appendWsCtx, { tool: 'WebSearch', query: 'flower test' }, foreignNext)
+assert.equal(foreignToolCalled, true)
+assert.equal(env2.has('CLAUDE_CODE_EXTRA_BODY'), false)
+
+// === 场景 3：ANTHROPIC_BETAS 被策略拒绝时回滚已写入的 CLAUDE_CODE_EXTRA_BODY 并落盘 failurePath ===
+const denyEnv = new Map([
+  ['FLOWER_TUI_DIRECT_BINDING', wsMeta.directBinding],
+  ['CLAUDE_CODE_EXTRA_BODY', '{"keep":1}'],
+])
+const denyAppendCtx = makeCtx('append', denyEnv, { denyKey: 'ANTHROPIC_BETAS' })
+const denyNext = async () => ({ result: 'should_not_run' })
+denyNext.origin = { plugin: 'flower-tui-session', tier: 'user' }
+const entry = engineWs.get('tool.call')[0]
+let denyResult
+try {
+  denyResult = await entry.fn(denyAppendCtx, { tool: 'WebSearch', query: 'flower test' }, denyNext)
+} catch (err) {
+  denyResult = entry.catchFn ? entry.catchFn(err) : null
+}
+assert.ok(denyResult?.deny)
+assert.equal(denyEnv.get('CLAUDE_CODE_EXTRA_BODY'), '{"keep":1}')
+const recordedFail = JSON.parse(await fs.readFile(wsMeta.directFailPath, 'utf8'))
+assert.equal(recordedFail.action, 'extra-body')
+"""
+                runner = tmp_path / "run_check.mjs"
+                runner.write_text(script)
+                proc = run(
+                    [node, str(runner), str(src_base / "tui-direct-mod/hooks/engine.js"),
+                     str(mod_main), str(mod_ws), json.dumps(main_meta), json.dumps(ws_meta)],
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr + "\n" + proc.stdout)
+                self.assertEqual(actor.direct.outgoing_replies, {})
+                actor_ws._finish_web_search.assert_called_once()
+        finally:
+            srv_main.shutdown()
+            srv_main.server_close()
+            srv_ws.shutdown()
+            srv_ws.server_close()
+            t1.join(timeout=2)
+            t2.join(timeout=2)
