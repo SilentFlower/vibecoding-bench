@@ -1322,6 +1322,16 @@ impl GatewayService {
         self.reload_access_profile_config().await
     }
 
+    /// 将 2.1.352+ 代理/自定义 CA 客户端可能发出的 `/v1/messages/` 归一化为标准 `/v1/messages`。
+    /// @param path 原始 HTTP 请求路径。@return 归一化后的路径。
+    fn normalize_messages_path(path: &str) -> &str {
+        if path == "/v1/messages/" {
+            "/v1/messages"
+        } else {
+            path
+        }
+    }
+
     /// 执行已鉴权的公开请求，并允许已提交的 V2 工具轮等待首次响应头。
     /// @param req 入口请求。@param token 真实令牌。@return 公开网关响应。
     pub async fn handle_authenticated(
@@ -1330,7 +1340,7 @@ impl GatewayService {
         token: ApiToken,
     ) -> Response {
         if req.method() != Method::POST
-            || req.uri().path() != "/v1/messages"
+            || Self::normalize_messages_path(req.uri().path()) != "/v1/messages"
             || !runtime_transport::tui_runtime_configured()
         {
             return self.handle_request(req, Some(&token)).await;
@@ -1383,7 +1393,7 @@ impl GatewayService {
         let Some(store) = self
             .diagnostics_store
             .as_ref()
-            .filter(|_| req.uri().path() == "/v1/messages")
+            .filter(|_| Self::normalize_messages_path(req.uri().path()) == "/v1/messages")
         else {
             return match self
                 .handle_request_inner(req, api_token, full_rejected_ingress)
@@ -1891,7 +1901,7 @@ impl GatewayService {
     ) -> Result<Response, AppError> {
         let req_start = std::time::Instant::now();
         let method = req.method().clone();
-        let path = req.uri().path().to_string();
+        let path = Self::normalize_messages_path(req.uri().path()).to_string();
         let query = req.uri().query().unwrap_or("").to_string();
         let messages_request = method == Method::POST && path == "/v1/messages";
         let metadata_request = runtime_transport::direct_claude_metadata_request(method.as_str(), &path)
@@ -2015,16 +2025,24 @@ impl GatewayService {
                 return Ok(response);
             }
             use gemini::MessagesAuxiliary;
-            let warmup = match auxiliary {
-                MessagesAuxiliary::JsonTitle => Some(WarmupInterceptType::JsonTitle),
-                MessagesAuxiliary::TextTitle => Some(WarmupInterceptType::TextTitle),
-                MessagesAuxiliary::Suggestion => Some(WarmupInterceptType::Suggestion),
-                MessagesAuxiliary::AwaySummary => Some(WarmupInterceptType::AwaySummary),
-                MessagesAuxiliary::None
-                | MessagesAuxiliary::Compaction
-                | MessagesAuxiliary::QuotaProbe
-                | MessagesAuxiliary::SideQuery => None,
-            };
+            let client_type = detect_client_type(&ua, &path, &body_map);
+            let warmup = detect_auto_mode_classifier_request("/v1/messages", &body_map, client_type)
+                .or_else(|| match auxiliary {
+                    MessagesAuxiliary::JsonTitle => Some(WarmupInterceptType::JsonTitle),
+                    MessagesAuxiliary::TextTitle => Some(WarmupInterceptType::TextTitle),
+                    MessagesAuxiliary::Suggestion => Some(WarmupInterceptType::Suggestion),
+                    MessagesAuxiliary::AwaySummary => Some(WarmupInterceptType::AwaySummary),
+                    MessagesAuxiliary::QuotaProbe
+                        if client_type == ClientType::ClaudeCode
+                            && single_user_text(&body_map).is_some() =>
+                    {
+                        Some(WarmupInterceptType::HaikuProbe)
+                    }
+                    MessagesAuxiliary::None
+                    | MessagesAuxiliary::Compaction
+                    | MessagesAuxiliary::QuotaProbe
+                    | MessagesAuxiliary::SideQuery => None,
+                });
             if token.status == ApiTokenStatus::Active
                 && let Some(kind) = warmup
                 && let Some(response) = self.preprocess_warmup(kind, &body_map).await?
@@ -2115,9 +2133,9 @@ impl GatewayService {
             .as_deref()
                 == original_session
         {
-            if is_tui_session_title(&body_map, false, TITLE_SYSTEM_SHA) {
+            if is_tui_session_title(&body_map, false, TITLE_SYSTEM_SHAS) {
                 Some(TITLE_SESSION_PREFIX)
-            } else if is_tui_prompt_suggestion(&body_map, false, SUGGESTION_SHA)
+            } else if is_tui_prompt_suggestion(&body_map, false, SUGGESTION_SHAS)
                 || is_tui_away_summary(&body_map, false)
             {
                 // 离席摘要与建议同样复用主会话历史与工具声明且仅返回纯文本，复用既有前缀以兼容运行中 CC V2 发送器与容器。
@@ -7108,15 +7126,21 @@ fn detect_warmup_intercept(
     if client_type != ClientType::ClaudeCode {
         return None;
     }
-    // 离席回看摘要保留主会话历史与工具声明以命中缓存，需在无工具门控前按固定指令全文精确识别。
+    // 离席回看摘要与现代建议模式均保留主会话历史与工具声明以命中缓存，需在无工具门控前按固定指令精确识别。
     if is_tui_away_summary(body, true) {
         return Some(WarmupInterceptType::AwaySummary);
+    }
+    if is_tui_prompt_suggestion(body, true, SUGGESTION_SHAS) {
+        return Some(WarmupInterceptType::Suggestion);
     }
     if !messages_without_tools(body) {
         return None;
     }
     if is_legacy_suggestion_request(body) {
         return Some(WarmupInterceptType::Suggestion);
+    }
+    if is_tui_session_title(body, true, TITLE_SYSTEM_SHAS) {
+        return Some(WarmupInterceptType::JsonTitle);
     }
     // 标题和 Warmup 是独立请求。普通对话历史中的同名文字没有辅助语义。
     let user_text = single_user_text(body)?;
@@ -7781,13 +7805,28 @@ fn is_json_title_request(body: &serde_json::Value, profile: &ClaudeCodeProfile) 
 }
 
 const TITLE_SYSTEM_SHA: &str = "765b5ba2fa0a315a3c749c7e54bf5cef450084a745eb01e66371b8b6359d4752";
+const TITLE_SYSTEM_SHA_2_1_354: &str =
+    "aabdbcecc30249c1fd8dc08f00322640cf1c1654b2ad003e266d5f3b74fc58e8";
+const TITLE_SYSTEM_SHAS: &[&str] = &[TITLE_SYSTEM_SHA, TITLE_SYSTEM_SHA_2_1_354];
 const SUGGESTION_SHA: &str = "848ab6d7d37cb9e01ff58d81467438a21ff26e5287bbf510e76d387df592fb0d";
+const SUGGESTION_SHA_2_1_354: &str =
+    "b89856a998f995b61d3202756caaf44414cf64b2ca6da19759f795c2684ca015";
+const SUGGESTION_PROBABILITY_SHA_2_1_354: &str =
+    "9389d4a06fbe662f9fa1e07a4842e28245523e8f147f3a6b97296da8981ae116";
+const SUGGESTION_SHAS: &[&str] = &[
+    SUGGESTION_SHA,
+    SUGGESTION_SHA_2_1_354,
+    SUGGESTION_PROBABILITY_SHA_2_1_354,
+];
 const AWAY_SUMMARY_PROMPT: &str = "The user stepped away and is coming back. Recap in under 40 words, 1-2 plain sentences, no markdown. Lead with the overall goal and current task, then the one next action. Skip root-cause narrative, fix internals, secondary to-dos, and em-dash tangents.";
+const AWAY_SUMMARY_PROMPT_2_1_354: &str = "The user stepped away and is coming back. Recap in under 40 words and 400 characters, 1-2 plain sentences, no markdown. Lead with the overall goal and current task, then the one next action. If plans or questions wait for the user, spend most of the words on naming each one by subject, not number, and where to read it, as a path from the project root, after the next action. Give PRs and artifacts as URLs if you have seen the URL. Skip root-cause narrative, fix internals, secondary to-dos, and em-dash tangents.";
+const AWAY_SUMMARY_PROMPTS: &[&str] = &[AWAY_SUMMARY_PROMPT, AWAY_SUMMARY_PROMPT_2_1_354];
 
-/// 核对固定客户端自动生成的结构化标题。@param body 公开 Messages。
-/// @param forwarded 是否兼容省略传输元数据的转发形态。@param instruction_sha 固定标题指令摘要。
+/// 核对固定客户端自动生成的结构化标题（兼容 2.1.293 与 2.1.354 多版本摘要）。
+/// @param body 公开 Messages。@param forwarded 是否兼容省略传输元数据的转发形态。
+/// @param instruction_shas 已核验的标题系统提示词 SHA-256 列表。
 /// @return 是否可使用不拥有主轮的标题预留。
-fn is_tui_session_title(body: &JsonValue, forwarded: bool, instruction_sha: &str) -> bool {
+fn is_tui_session_title(body: &JsonValue, forwarded: bool, instruction_shas: &[&str]) -> bool {
     if (!forwarded && body["stream"] != true) || !messages_without_tools(body) {
         return false;
     }
@@ -7802,7 +7841,8 @@ fn is_tui_session_title(body: &JsonValue, forwarded: bool, instruction_sha: &str
     if !is_claude_code_identity_system_block(identity)
         || title_system["type"] != "text"
         || !title_system["text"].as_str().is_some_and(|text| {
-            format!("{:x}", Sha256::digest(text.as_bytes())) == instruction_sha
+            let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+            instruction_shas.contains(&digest.as_str())
         })
         || !single_user_text(body).is_some_and(|text| {
             text.strip_prefix("<session>\n")
@@ -7827,10 +7867,14 @@ fn is_tui_session_title(body: &JsonValue, forwarded: bool, instruction_sha: &str
         })
 }
 
-/// 核对固定建议请求。@param body 公开 Messages。
-/// @param forwarded 是否兼容非流式转发。@param instruction_sha 固定建议指令摘要。
+/// 核对固定建议请求（兼容 2.1.293 与 2.1.354 多版本摘要）。@param body 公开 Messages。
+/// @param forwarded 是否兼容非流式转发。@param instruction_shas 已核验的建议指令 SHA-256 列表。
 /// @return 是否为已经观测的独立建议输入。
-fn is_tui_prompt_suggestion(body: &JsonValue, forwarded: bool, instruction_sha: &str) -> bool {
+fn is_tui_prompt_suggestion(
+    body: &JsonValue,
+    forwarded: bool,
+    instruction_shas: &[&str],
+) -> bool {
     let Some((last, history)) = body["messages"]
         .as_array()
         .and_then(|rows| rows.split_last())
@@ -7845,12 +7889,15 @@ fn is_tui_prompt_suggestion(body: &JsonValue, forwarded: bool, instruction_sha: 
             .get("content")
             .and_then(strict_single_text_content)
             .is_some_and(|text| {
-                text.starts_with("[SUGGESTION MODE:")
-                    && format!("{:x}", Sha256::digest(text.as_bytes())) == instruction_sha
+                if !text.starts_with("[SUGGESTION MODE:") {
+                    return false;
+                }
+                let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+                instruction_shas.contains(&digest.as_str())
             })
 }
 
-/// 核对固定离席回看摘要请求。
+/// 核对固定离席回看摘要请求（兼容 2.1.293 与 2.1.354 固定模板）。
 ///
 /// @param body 公开 Messages 请求正文。
 /// @param forwarded 是否兼容非流式转发形态。
@@ -7872,7 +7919,10 @@ fn is_tui_away_summary(body: &JsonValue, forwarded: bool) -> bool {
         && !tui_tool_history::has_result(body)
         && last["role"] == "user"
         && history.last().is_some_and(|row| row["role"] == "assistant")
-        && last.get("content").and_then(strict_single_text_content) == Some(AWAY_SUMMARY_PROMPT)
+        && last
+            .get("content")
+            .and_then(strict_single_text_content)
+            .is_some_and(|text| AWAY_SUMMARY_PROMPTS.contains(&text))
 }
 
 fn agy_warmup(headers: &HeaderMap, body: &JsonValue) -> Option<gemini::MessagesAuxiliary> {
@@ -7882,10 +7932,10 @@ fn agy_warmup(headers: &HeaderMap, body: &JsonValue) -> Option<gemini::MessagesA
     if tui_tool_history::has_result(body) || body.get("stream").is_some_and(|v| !v.is_boolean()) {
         return None;
     }
-    if is_tui_session_title(body, true, TITLE_SYSTEM_SHA) {
+    if is_tui_session_title(body, true, TITLE_SYSTEM_SHAS) {
         return Some(MessagesAuxiliary::JsonTitle);
     }
-    if is_tui_prompt_suggestion(body, true, SUGGESTION_SHA) {
+    if is_tui_prompt_suggestion(body, true, SUGGESTION_SHAS) {
         return Some(MessagesAuxiliary::Suggestion);
     }
     if is_tui_away_summary(body, true) {
@@ -15171,7 +15221,33 @@ mod tests {
             }
         }
         assert_eq!(state.requests.lock().await.len(), 14);
-        for path in ["/v1/messages/", "/v1/%6dessages", "/v1/messages/batches", "/v1/complete"] {
+        // 2.1.352+ 代理/自定义 CA 客户端可能向 `/v1/messages/` 发起标准 Messages 请求，须与 `/v1/messages` 进入相同原生分支。
+        let standard = service
+            .handle_request(
+                profile_request(
+                    "/v1/messages",
+                    Some("claude-code/2.1.293"),
+                    profile_messages_payload_for("2.1.293"),
+                ),
+                None,
+            )
+            .await;
+        let trailing = service
+            .handle_request(
+                profile_request(
+                    "/v1/messages/",
+                    Some("claude-code/2.1.293"),
+                    profile_messages_payload_for("2.1.293"),
+                ),
+                None,
+            )
+            .await;
+        assert_eq!(trailing.status(), standard.status());
+        assert_eq!(
+            body::to_bytes(trailing.into_body(), 1024 * 1024).await.unwrap(),
+            body::to_bytes(standard.into_body(), 1024 * 1024).await.unwrap()
+        );
+        for path in ["/v1/%6dessages", "/v1/messages/batches", "/v1/complete"] {
             let response = service.handle_request(
                 profile_request(path, Some("claude-code/2.1.293"), profile_messages_payload_for("2.1.293")),
                 None,
@@ -17938,8 +18014,8 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
             "output_config": {"effort":"high"},
             "messages": [{"role":"user","content":[{"type":"text","text":"<session>\n合成历史\n</session>\n\n生成标题"}]}],
         });
-        assert!(is_tui_session_title(&forwarded, true, &title_sha));
-        assert!(!is_tui_session_title(&forwarded, false, &title_sha));
+        assert!(is_tui_session_title(&forwarded, true, &[title_sha.as_str()]));
+        assert!(!is_tui_session_title(&forwarded, false, &[title_sha.as_str()]));
         for (field, value) in [
             (
                 "system",
@@ -17957,12 +18033,12 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
         ] {
             let mut mixed = forwarded.clone();
             mixed[field] = value;
-            assert!(!is_tui_session_title(&mixed, true, &title_sha));
+            assert!(!is_tui_session_title(&mixed, true, &[title_sha.as_str()]));
         }
         assert!(!is_tui_session_title(
             &forwarded,
             true,
-            super::TITLE_SYSTEM_SHA
+            &[super::TITLE_SYSTEM_SHA]
         ));
         let billing = json!({"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.311.abc; cc_entrypoint=cli;"});
         forwarded["system"]
@@ -17973,27 +18049,27 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
             "type":"object","properties":{"title":{"type":"string"}},
             "required":["title"],"additionalProperties":false,
         }});
-        assert!(is_tui_session_title(&forwarded, true, &title_sha));
-        assert!(is_tui_session_title(&forwarded, false, &title_sha));
+        assert!(is_tui_session_title(&forwarded, true, &[title_sha.as_str()]));
+        assert!(is_tui_session_title(&forwarded, false, &[title_sha.as_str()]));
         forwarded["output_config"]["format"]["schema"]["required"] = json!(["different"]);
-        assert!(!is_tui_session_title(&forwarded, true, &title_sha));
+        assert!(!is_tui_session_title(&forwarded, true, &[title_sha.as_str()]));
 
         let suggestion = "[SUGGESTION MODE: 合成固定建议]";
         let suggestion_sha = format!("{:x}", Sha256::digest(suggestion.as_bytes()));
         let mut request = json!({"stream":true,"messages":[
             {"role":"assistant","content":"合成回答"}, {"role":"user","content":suggestion},
         ]});
-        assert!(is_tui_prompt_suggestion(&request, false, &suggestion_sha));
+        assert!(is_tui_prompt_suggestion(&request, false, &[suggestion_sha.as_str()]));
         request["system"] = json!([billing]);
-        assert!(is_tui_prompt_suggestion(&request, true, &suggestion_sha));
+        assert!(is_tui_prompt_suggestion(&request, true, &[suggestion_sha.as_str()]));
         request["stream"] = json!(false);
-        assert!(is_tui_prompt_suggestion(&request, true, &suggestion_sha));
-        assert!(!is_tui_prompt_suggestion(&request, false, &suggestion_sha));
+        assert!(is_tui_prompt_suggestion(&request, true, &[suggestion_sha.as_str()]));
+        assert!(!is_tui_prompt_suggestion(&request, false, &[suggestion_sha.as_str()]));
         request.as_object_mut().unwrap().remove("stream");
-        assert!(is_tui_prompt_suggestion(&request, true, &suggestion_sha));
+        assert!(is_tui_prompt_suggestion(&request, true, &[suggestion_sha.as_str()]));
         request["messages"][1]["content"] =
             json!([{"type":"text","text":format!("{suggestion} 用户问题")}]);
-        assert!(!is_tui_prompt_suggestion(&request, true, &suggestion_sha));
+        assert!(!is_tui_prompt_suggestion(&request, true, &[suggestion_sha.as_str()]));
     }
 
     /// 已鉴权的 AGY 标题和建议共用拦截设置。@return 无。
@@ -18220,6 +18296,281 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
             assert!(!is_tui_away_summary(&invalid, false), "{invalid}");
             assert!(!is_tui_away_summary(&invalid, true), "{invalid}");
         }
+    }
+
+    /// 核对 2.1.352+ `/v1/messages/` 尾斜杠归一化、2.1.354 辅助模板兼容，以及零账号池下本地模拟直接返回 200（不走选号 503）。@return 无。
+    #[tokio::test]
+    async fn claude_code_354_trailing_slash_and_auxiliary_templates_work_for_cc_and_agy() {
+        use axum::http::Method;
+        use serde_json::Value as JsonValue;
+        use super::{
+            AWAY_SUMMARY_PROMPT_2_1_354, AutoModeClassifierMode, SUGGESTION_PROBABILITY_SHA_2_1_354,
+            SUGGESTION_SHA, SUGGESTION_SHA_2_1_354, SUGGESTION_SHAS, TITLE_SYSTEM_SHA,
+            TITLE_SYSTEM_SHA_2_1_354, TITLE_SYSTEM_SHAS, WarmupInterceptConfig,
+            WarmupInterceptType, agy_warmup, detect_warmup_intercept, gemini::MessagesAuxiliary,
+            is_tui_away_summary, is_tui_prompt_suggestion, is_tui_session_title,
+        };
+        use crate::service::version_profile::default_profile;
+
+        // 1. 仅归一化精确 `/v1/messages/`，不误改子路径或双斜杠。
+        assert_eq!(GatewayService::normalize_messages_path("/v1/messages"), "/v1/messages");
+        assert_eq!(GatewayService::normalize_messages_path("/v1/messages/"), "/v1/messages");
+        assert_eq!(
+            GatewayService::normalize_messages_path("/v1/messages/count_tokens"),
+            "/v1/messages/count_tokens"
+        );
+        assert_eq!(GatewayService::normalize_messages_path("/v1/messages//"), "/v1/messages//");
+
+        // 2. 2.1.354 摘要清单包含全部已核验版本且互不重复（含概率返回建议模板）。
+        assert_eq!(TITLE_SYSTEM_SHAS, &[TITLE_SYSTEM_SHA, TITLE_SYSTEM_SHA_2_1_354]);
+        assert_eq!(
+            SUGGESTION_SHAS,
+            &[
+                SUGGESTION_SHA,
+                SUGGESTION_SHA_2_1_354,
+                SUGGESTION_PROBABILITY_SHA_2_1_354,
+            ]
+        );
+        assert_ne!(TITLE_SYSTEM_SHA, TITLE_SYSTEM_SHA_2_1_354);
+        assert_ne!(SUGGESTION_SHA, SUGGESTION_SHA_2_1_354);
+        assert_ne!(SUGGESTION_SHA_2_1_354, SUGGESTION_PROBABILITY_SHA_2_1_354);
+
+        // 3. 验证多摘要切片匹配器：命中旧或新摘要时放行，未知文本拒绝。
+        let custom_title = "synthetic 354 title prompt";
+        let custom_title_sha = format!("{:x}", Sha256::digest(custom_title.as_bytes()));
+        let title_req = json!({
+            "stream": true,
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.354.7b7; cc_entrypoint=cli;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+                {"type": "text", "text": custom_title},
+            ],
+            "messages": [{"role": "user", "content": "<session>\nhello\n</session>\n\nWrite the title."}],
+            "output_config": {"format": {"type": "json_schema", "schema": {
+                "type": "object", "properties": {"title": {"type": "string"}},
+                "required": ["title"], "additionalProperties": false,
+            }}},
+        });
+        assert!(is_tui_session_title(&title_req, false, &[TITLE_SYSTEM_SHA, &custom_title_sha]));
+        assert!(!is_tui_session_title(&title_req, false, &[TITLE_SYSTEM_SHA]));
+
+        let custom_sug = "[SUGGESTION MODE: synthetic 354 suggestion]";
+        let custom_sug_sha = format!("{:x}", Sha256::digest(custom_sug.as_bytes()));
+        let sug_req = json!({
+            "stream": true,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "assistant", "content": "done"},
+                {"role": "user", "content": custom_sug},
+            ],
+        });
+        assert!(is_tui_prompt_suggestion(&sug_req, false, &[SUGGESTION_SHA, &custom_sug_sha]));
+        assert!(!is_tui_prompt_suggestion(&sug_req, false, &[SUGGESTION_SHA]));
+
+        // 4. 2.1.354 离席摘要同时命中 CC 与 AGY 辅助识别，篡改正文仍拒绝。
+        let away_354 = json!({
+            "model": "claude-sonnet-5-6",
+            "max_tokens": 128,
+            "stream": false,
+            "messages": [
+                {"role": "user", "content": "排查任务"},
+                {"role": "assistant", "content": "已完成"},
+                {"role": "user", "content": AWAY_SUMMARY_PROMPT_2_1_354},
+            ],
+        });
+        assert!(is_tui_away_summary(&away_354, true));
+        assert_eq!(
+            detect_warmup_intercept(&away_354, ClientType::ClaudeCode, default_profile()),
+            Some(WarmupInterceptType::AwaySummary)
+        );
+        assert!(matches!(
+            agy_warmup(&HeaderMap::new(), &away_354),
+            Some(MessagesAuxiliary::AwaySummary)
+        ));
+        let mut tampered = away_354.clone();
+        tampered["messages"][2]["content"] = json!(format!("{AWAY_SUMMARY_PROMPT_2_1_354} extra"));
+        assert!(!is_tui_away_summary(&tampered, true));
+
+        // 5. 端到端验证：零账号池 + 经中转剥离会话头 + POST /v1/messages/ 尾斜杠，本地模拟均直接返回 200（不走选号 503）。
+        let gateway = Arc::new(test_gateway_service().await);
+        gateway
+            .settings_store
+            .upsert_many(&HashMap::from([
+                ("allowed_claude_code_versions".into(), "2.1.89-2.1.354".into()),
+            ]))
+            .await
+            .unwrap();
+        gateway.reload_access_policy().await.unwrap();
+        *gateway.warmup_intercept_config.write().await = WarmupInterceptConfig {
+            title_enabled: true,
+            suggestion_enabled: true,
+            away_summary_enabled: true,
+            haiku_probe_enabled: true,
+            auto_mode_classifier_stage1_mode: AutoModeClassifierMode::MockAllow,
+            auto_mode_classifier_stage2_mode: AutoModeClassifierMode::MockAllow,
+        };
+
+        let send_without_accounts = |uri: &str, payload: &JsonValue| {
+            let gateway = gateway.clone();
+            let raw = serde_json::to_vec(payload).unwrap();
+            let uri = uri.to_string();
+            async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header("user-agent", "claude-cli/2.1.354 (external, cli)")
+                    .header("content-type", "application/json")
+                    .body(Body::from(raw))
+                    .unwrap();
+                let resp = gateway.handle_request(req, None).await;
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                (status, bytes)
+            }
+        };
+
+        // 离席摘要（2.1.354 + /v1/messages/ 尾斜杠 + 零账号）
+        let (status, body) = send_without_accounts("/v1/messages/?beta=true", &away_354).await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["id"], "msg_mock_away_summary");
+
+        // 带完整工具列表的现代 Suggestion Mode（中转无 x-claude-code-session-id）识别逻辑核验
+        assert!(is_tui_prompt_suggestion(
+            &sug_req,
+            true,
+            &[SUGGESTION_SHA, &custom_sug_sha]
+        ));
+        // 旧版单行 Suggestion Mode 在零账号下同样直接返回本地 mock（不落入 503 选号）
+        let legacy_suggestion = json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 128,
+            "stream": true,
+            "messages": [
+                {"role": "assistant", "content": "已完成修改"},
+                {"role": "user", "content": "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]"},
+            ],
+        });
+        let (status, body) = send_without_accounts("/v1/messages", &legacy_suggestion).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("msg_mock_suggestion"));
+
+        // Haiku 探测（零账号）
+        let haiku_probe = json!({
+            "model": "claude-haiku-5-5",
+            "max_tokens": 1,
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let (status, body) = send_without_accounts("/v1/messages", &haiku_probe).await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["id"], "msg_mock_haiku_probe");
+
+        // Auto Mode Stage 1 / Stage 2（零账号）
+        let (status, body) = send_without_accounts("/v1/messages", &classifier_body(64, "测试命令")).await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["id"], "msg_mock_auto_mode_classifier_stage1");
+
+        let (status, body) = send_without_accounts("/v1/messages", &severity_classifier_body(4096, "测试命令")).await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["id"], "msg_mock_auto_mode_classifier_stage2");
+
+        // AGY 路径在零账号下同样先返回本地 mock（Auto Mode Stage 1、2.1.354 离席摘要、以及 gemini-4-neon 额度探测 + 尾斜杠）
+        let gemini = Arc::new(super::GeminiService::new(gateway.account_svc.tui_database()));
+        let agy_token = ApiToken {
+            id: 99,
+            name: "零账号AGY测试".into(),
+            token: "synthetic-zero-account-agy-token".into(),
+            allowed_accounts: String::new(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let mut agy_stage1 = classifier_body(64, "AGY测试命令");
+        agy_stage1["model"] = json!("gemini-4-neon");
+        let mut agy_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages/?beta=true")
+            .header("user-agent", "claude-cli/2.1.354 (external, cli)")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&agy_stage1).unwrap()))
+            .unwrap();
+        agy_req.extensions_mut().insert(gemini.clone());
+        let agy_resp = gateway.handle_request(agy_req, Some(&agy_token)).await;
+        assert_eq!(agy_resp.status(), StatusCode::OK);
+        let agy_body = axum::body::to_bytes(agy_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let agy_parsed: JsonValue = serde_json::from_slice(&agy_body).unwrap();
+        assert_eq!(agy_parsed["id"], "msg_mock_auto_mode_classifier_stage1");
+
+        let mut agy_away = away_354.clone();
+        agy_away["model"] = json!("gemini-4-neon");
+        let mut agy_away_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages/")
+            .header("user-agent", "claude-cli/2.1.354 (external, cli)")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&agy_away).unwrap()))
+            .unwrap();
+        agy_away_req.extensions_mut().insert(gemini.clone());
+        let agy_away_resp = gateway.handle_request(agy_away_req, Some(&agy_token)).await;
+        assert_eq!(agy_away_resp.status(), StatusCode::OK);
+        let agy_away_body = axum::body::to_bytes(agy_away_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let agy_away_parsed: JsonValue = serde_json::from_slice(&agy_away_body).unwrap();
+        assert_eq!(agy_away_parsed["id"], "msg_mock_away_summary");
+
+        // AGY 真实模型 gemini-4-neon 的 Claude Code 主会话额度探测（max_tokens=1）在零账号下返回本地 mock。
+        let agy_sid = "11111111-1111-4111-8111-111111111111";
+        let agy_probe = json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 1,
+            "stream": false,
+            "metadata": {"user_id": json!({"device_id": "a".repeat(64), "account_uuid": "", "session_id": agy_sid}).to_string()},
+            "messages": [{"role": "user", "content": "quota"}],
+        });
+        let mut agy_probe_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages/")
+            .header("user-agent", "claude-cli/2.1.354 (external, cli)")
+            .header("x-claude-code-session-id", agy_sid)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&agy_probe).unwrap()))
+            .unwrap();
+        agy_probe_req.extensions_mut().insert(gemini.clone());
+        let agy_probe_resp = gateway.handle_request(agy_probe_req, Some(&agy_token)).await;
+        assert_eq!(agy_probe_resp.status(), StatusCode::OK);
+        let agy_probe_body = axum::body::to_bytes(agy_probe_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let agy_probe_parsed: JsonValue = serde_json::from_slice(&agy_probe_body).unwrap();
+        assert_eq!(agy_probe_parsed["id"], "msg_mock_haiku_probe");
+
+        // 反例：普通无会话头的单 Token 业务请求不得被误拦为 AGY QuotaProbe 本地 mock（零账号时应进入 AGY 返回 503）。
+        let ordinary_single_token = json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 1,
+            "stream": false,
+            "messages": [{"role": "user", "content": "yes or no"}],
+        });
+        let mut ordinary_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages")
+            .header("user-agent", "claude-cli/2.1.354 (external, cli)")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&ordinary_single_token).unwrap()))
+            .unwrap();
+        ordinary_req.extensions_mut().insert(gemini);
+        let ordinary_resp = gateway.handle_request(ordinary_req, Some(&agy_token)).await;
+        assert_eq!(ordinary_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// 核对离席回看摘要在 AGY 下的无绑定隔离分类、配置热加载以及开关开/关下的 SSE/JSON mock 响应。@return 无。

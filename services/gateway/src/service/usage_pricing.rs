@@ -295,7 +295,7 @@ mod tests {
         assert!(calculate_cost("claude-fable-99", "", usage).is_none());
         assert!(calculate_cost("claude-fable-5", "unknown", usage).is_none());
         assert_eq!(cache_write_tokens(usage), 1_000_000);
-        assert_eq!(price_version(), "model-price-repo-7d9f0ab97-sub2api-main");
+        assert_eq!(price_version(), "model-price-repo-7d9f0ab97-sub2api-main-cc354");
     }
 
     #[test]
@@ -363,6 +363,33 @@ mod tests {
             },
             0.2,
         );
+        // 2.1.354 新增 5.6 与 Fable 5.2 快速档位按官方费率表精确计价。
+        let full_usage = MessageUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 100_000,
+            cache_read_input_tokens: 2_000_000,
+            cache_creation_input_tokens: 1_000_000,
+            cache_creation_ephemeral_5m_input_tokens: 600_000,
+            cache_creation_ephemeral_1h_input_tokens: 400_000,
+        };
+        // Opus 5.6: 4 + 2 + 0.4 + 3 + 3.2 = 12.6；fast 2x = 25.2
+        assert_cost("claude-opus-5-6", "", full_usage, 12.6);
+        assert_cost("claude-opus-5-6[1m]", "fast", full_usage, 25.2);
+        // Sonnet 5.6: 2 + 1 + 0.2(0.1/MTok) + 1.5 + 1.6 = 6.3
+        assert_cost("claude-sonnet-5-6", "", full_usage, 6.3);
+        assert_cost(
+            "claude-sonnet-5-6",
+            "",
+            MessageUsage {
+                cache_read_input_tokens: 1_000_000,
+                ..Default::default()
+            },
+            0.1,
+        );
+        // Fable 5.2 / Mythos 5.2: 8 + 4 + 0.4 + 6 + 6.4 = 24.8；fast 2x = 49.6
+        assert_cost("claude-fable-5-2", "", full_usage, 24.8);
+        assert_cost("claude-fable-5-2", "fast", full_usage, 49.6);
+        assert_cost("claude-mythos-5-2", "priority", full_usage, 49.6);
     }
 
     #[test]

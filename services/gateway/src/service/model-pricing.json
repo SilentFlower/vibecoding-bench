@@ -1,6 +1,6 @@
 {
-  "version": "model-price-repo-7d9f0ab97-sub2api-main",
-  "source": "Wei-Shaw/model-price-repo@7d9f0ab97 (SHA-256 9c7f6fa104c9c10b561c4ff622ff7fb57a53643f03b7616a10e831261dc0927c). Wei-Shaw/sub2api@aa5d53fe81509314f371d53e3b3aa6495ac88b00 (main, billing_service.go GPT-OSS). Claude 兼容快照 sub2api-9e070a1ff-e1566496.",
+  "version": "model-price-repo-7d9f0ab97-sub2api-main-cc354",
+  "source": "Wei-Shaw/model-price-repo@7d9f0ab97 (SHA-256 9c7f6fa104c9c10b561c4ff622ff7fb57a53643f03b7616a10e831261dc0927c). Wei-Shaw/sub2api@aa5d53fe81509314f371d53e3b3aa6495ac88b00 (main, billing_service.go GPT-OSS). Claude 兼容快照 sub2api-9e070a1ff-e1566496 + Claude Code 2.1.354 (opus-5-6, sonnet-5-6, fable-5-2/mythos-5-2 fast).",
   "prices": {
     "claude-3-7-sonnet": {
       "input_cost_per_token": 3e-06,
@@ -97,14 +97,24 @@
       "output_cost_per_token": 4e-05,
       "cache_creation_input_token_cost": 1e-05,
       "cache_read_input_token_cost": 2e-07,
-      "cache_creation_input_token_cost_above_1hr": 1.6e-05
+      "cache_creation_input_token_cost_above_1hr": 1.6e-05,
+      "input_cost_per_token_priority": 1.6e-05,
+      "output_cost_per_token_priority": 8e-05,
+      "cache_creation_input_token_cost_priority": 2e-05,
+      "cache_read_input_token_cost_priority": 4e-07,
+      "fast_multiplier": 2
     },
     "claude-fable-latest": {
       "input_cost_per_token": 8e-06,
       "output_cost_per_token": 4e-05,
       "cache_creation_input_token_cost": 1e-05,
       "cache_read_input_token_cost": 2e-07,
-      "cache_creation_input_token_cost_above_1hr": 1.6e-05
+      "cache_creation_input_token_cost_above_1hr": 1.6e-05,
+      "input_cost_per_token_priority": 1.6e-05,
+      "output_cost_per_token_priority": 8e-05,
+      "cache_creation_input_token_cost_priority": 2e-05,
+      "cache_read_input_token_cost_priority": 4e-07,
+      "fast_multiplier": 2
     },
     "claude-haiku-4-5": {
       "input_cost_per_token": 1e-06,
@@ -159,7 +169,12 @@
       "output_cost_per_token": 4e-05,
       "cache_creation_input_token_cost": 1e-05,
       "cache_read_input_token_cost": 2e-07,
-      "cache_creation_input_token_cost_above_1hr": 1.6e-05
+      "cache_creation_input_token_cost_above_1hr": 1.6e-05,
+      "input_cost_per_token_priority": 1.6e-05,
+      "output_cost_per_token_priority": 8e-05,
+      "cache_creation_input_token_cost_priority": 2e-05,
+      "cache_read_input_token_cost_priority": 4e-07,
+      "fast_multiplier": 2
     },
     "claude-mythos-preview": {
       "input_cost_per_token": 1e-05,
@@ -271,6 +286,18 @@
       "cache_read_input_token_cost_priority": 4e-07,
       "fast_multiplier": 2
     },
+    "claude-opus-5-6": {
+      "input_cost_per_token": 4e-06,
+      "output_cost_per_token": 2e-05,
+      "cache_creation_input_token_cost": 5e-06,
+      "cache_read_input_token_cost": 2e-07,
+      "cache_creation_input_token_cost_above_1hr": 8e-06,
+      "input_cost_per_token_priority": 8e-06,
+      "output_cost_per_token_priority": 4e-05,
+      "cache_creation_input_token_cost_priority": 1e-05,
+      "cache_read_input_token_cost_priority": 4e-07,
+      "fast_multiplier": 2
+    },
     "claude-opus-latest": {
       "input_cost_per_token": 4e-06,
       "output_cost_per_token": 2e-05,
@@ -353,6 +380,13 @@
       "output_cost_per_token": 1e-05,
       "cache_creation_input_token_cost": 2.5e-06,
       "cache_read_input_token_cost": 2e-07,
+      "cache_creation_input_token_cost_above_1hr": 4e-06
+    },
+    "claude-sonnet-5-6": {
+      "input_cost_per_token": 2e-06,
+      "output_cost_per_token": 1e-05,
+      "cache_creation_input_token_cost": 2.5e-06,
+      "cache_read_input_token_cost": 1e-07,
       "cache_creation_input_token_cost_above_1hr": 4e-06
     },
     "claude-sonnet-latest": {

@@ -566,7 +566,10 @@ pub async fn middleware(mut request: Request, next: Next) -> Response {
     // 先订阅再登记，避免请求跨越关闭准入与发布信号之间的窗口。
     let path = request.uri().path();
     let inference = request.method() == Method::POST
-        && (matches!(path, "/v1/messages" | "/v1/messages/count_tokens")
+        && (matches!(
+            path,
+            "/v1/messages" | "/v1/messages/" | "/v1/messages/count_tokens"
+        )
             || path.strip_prefix("/v1beta/models/").is_some_and(|action| {
                 action.ends_with(":generateContent") || action.ends_with(":streamGenerateContent")
             }));

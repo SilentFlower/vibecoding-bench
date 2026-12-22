@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::model::account::AgyClientExtensions;
-use crate::service::agent_summary::{describe_action, summary_previous};
+use crate::service::agent_summary::{describe_action, observer_summary_previous, summary_previous};
 use crate::service::tui_tool_history::compacted_summary;
 
 use super::websearch::SEARCH_TOOL;
@@ -119,7 +119,30 @@ fn model_identity_line(line: &str) -> bool {
 
 /// AGY V2 默认省略的 Claude Code 专属内置辅助技能名称。
 const BUILTIN_CLAUDE_SKILLS: [&str; 3] = ["update-config", "keybindings-help", "claude-api"];
-const SKILL_LIST_HEADER: &str = "The following skills are available for use with the Skill tool:";
+const SKILL_LIST_PREFIX: &str = "The following skills are ";
+const SKILL_LIST_ALSO_PREFIX: &str = "The following skills are also ";
+const SKILL_LIST_DIRECT_BODY: &str = "available for use with the Skill tool";
+const SKILL_LIST_CODE_MODE_BODY: &str = "available; a script loads one with `await tools.Skill({skill: \"name\"})`, and its instructions arrive as a message right after the script's result";
+const SKILL_LIST_INCREMENTAL_SUFFIX: &str =
+    ". This list adds to the skills listed earlier in this conversation and is not the full list:";
+
+/// 识别 Claude Code 2.1.293–2.1.354 的技能清单标题行（含增量补充与 Code Mode 变体）。
+/// @param line 不含换行符的单行正文。@return 命中官方技能清单标题时为真。
+fn is_skill_list_header(line: &str) -> bool {
+    let Some(rest) = line
+        .strip_prefix(SKILL_LIST_ALSO_PREFIX)
+        .or_else(|| line.strip_prefix(SKILL_LIST_PREFIX))
+    else {
+        return false;
+    };
+    let Some(tail) = rest
+        .strip_prefix(SKILL_LIST_DIRECT_BODY)
+        .or_else(|| rest.strip_prefix(SKILL_LIST_CODE_MODE_BODY))
+    else {
+        return false;
+    };
+    tail == ":" || tail == SKILL_LIST_INCREMENTAL_SUFFIX
+}
 
 /// 识别技能清单中的指定内置辅助技能条目，仅匹配精确名称前缀。
 /// @param line 不含换行符的单行正文。@return 命中默认省略的三项内置技能时为真。
@@ -235,7 +258,7 @@ fn append_extension_text<'a>(
         }
         if in_code || fence.is_some() {
             skill_list = SkillListState::None;
-        } else if content == SKILL_LIST_HEADER {
+        } else if is_skill_list_header(content) {
             if !options.builtin_claude_skills && skill_list_all_omitted(lines.clone()) {
                 // 清单里只有被省略的内置技能时，一并跳过标题及自带分隔空行。
                 filtered.get_or_insert_with(|| text[start..offset].to_owned());
@@ -695,7 +718,7 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
         contents.push(json!({"role": role, "parts": parts}));
     }
     // 当轮系统补充文本会追加到用户消息尾部。先用已校验的客户端消息识别摘要。
-    let summary = agent_summary(&contents);
+    let summary = agent_summary(request, &system, &contents);
     // 非工具会话可以由独立提醒唤醒。工具回填后的提醒属于原轮元数据，不能据此再次生成。
     let user_followup = super::has_followup_after_results(&contents, &[])
         || !turn_has_tool_result && super::has_user_suffix(&contents, &[], is_system_reminder_part);
@@ -722,7 +745,7 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
                 body["systemInstruction"]["parts"][index]["text"].as_str().is_some_and(|text| {
                     text.lines().any(|line| line == "# Environment"
                         || line.starts_with("SessionStart hook additional context: ")
-                        || line == "The following skills are available for use with the Skill tool:")
+                        || is_skill_list_header(line))
                 })
             })
         })
@@ -934,15 +957,31 @@ fn fallback_summary(previous: Option<&str>) -> String {
     }
 }
 
-/// 识别已校验 Messages 历史中的后台动作摘要，并优先描述紧邻的完整工具动作。
+/// 识别已校验 Messages 历史中的后台动作摘要（含 2.1.321–2.1.354 独立观察者摘要），并优先描述紧邻的完整工具动作。
+/// @param request 原始请求（用于校验独立观察者无工具声明）。@param system 已投影的系统段。
 /// @param contents 客户端消息投影。@return 精确匹配官方模板且无未配对半截工具结果时的简短状态。
-fn agent_summary(contents: &[Value]) -> Option<String> {
+fn agent_summary(request: &Value, system: &[Value], contents: &[Value]) -> Option<String> {
     let (last, history) = contents.split_last()?;
     let (prompt, parts) = last["parts"].as_array()?.split_last()?;
     if last["role"] != "user" {
         return None;
     }
-    let previous = summary_previous(prompt["text"].as_str()?)?;
+    let prompt_text = prompt["text"].as_str()?;
+    let Some(previous) = summary_previous(prompt_text) else {
+        // 2.1.321–2.1.354 独立观察者（zd）以无工具单条用户消息发送带笔记前缀的摘要请求；
+        // 命中专用 system 提示词时本地返回保守状态，避免穿透到子代理活跃 AGY 会话触发 busy / 409。
+        let no_tools = request
+            .get("tools")
+            .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
+            && request.get("tool_choice").is_none();
+        if history.is_empty() && parts.is_empty() && no_tools {
+            let system_texts = system.iter().filter_map(|part| part["text"].as_str());
+            if let Some(observer_previous) = observer_summary_previous(system_texts, prompt_text) {
+                return Some(fallback_summary(observer_previous));
+            }
+        }
+        return None;
+    };
     // SDK 可把摘要追加到工具结果所在的 user 块，也可单独发送一个 user 块。
     // 若紧邻存在工具结果块，则严格要求整批回执完整配对，不把未收齐的半截调用编造为已完成。
     if has_function_response(parts) {
