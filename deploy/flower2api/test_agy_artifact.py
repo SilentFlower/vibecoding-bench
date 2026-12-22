@@ -529,7 +529,7 @@ def classify(text, messages=True):
                          {'role': 'user', 'parts': [{'text': text}]}]}
     return tui_supervisor._messages_auxiliary({'body': body, 'messages_history': messages, 'tool_definitions': []}, text)
 
-with patch.object(tui_supervisor, 'SUGGESTION_SHA', sha256(prompt.encode()).hexdigest()):
+with patch.object(tui_supervisor, 'SUGGESTION_SHAS', frozenset((sha256(prompt.encode()).hexdigest(),))):
     assert classify(prompt) == 'suggestion'
     assert classify(prompt, messages=False) is None
     assert classify('[SUGGESTION MODE: 用户自己的问题]') is None
@@ -768,7 +768,7 @@ with TemporaryDirectory() as temporary, patch.object(tui, 'publish_access_docume
             names = [item['name'] for item in definitions]
             assert server['tools'] == {name: {'eager': name in eager} for name in names}
             settings = json.loads((home / tui.TRANSCRIPT.parent / 'settings.json').read_bytes())
-            assert settings['permissions']['allow'] == [f'mcp(flowercaller/{name})' for name in sorted(names)]
+            assert settings['permissions']['allow'] == ['mcp(flowercaller/*)']
             assert 'read_file(*)' in settings['permissions']['deny']
             lazy = [name for name in names if name not in eager]
             assert has_lazy_tools(definitions) == bool(lazy)
@@ -7328,3 +7328,579 @@ with tempfile.TemporaryDirectory() as tmp:
                     artifact.prepare_registration(artifact.REPO, directory)
             self.assertEqual(b'prior-registration', output.read_bytes())
             self.assertEqual([output], list(directory.iterdir()))
+
+    def test_tui_toolsearch_zero_cache_loss_hot_add_expansion_and_stdio_isolation(self) -> None:
+        """核对 DeferredToolPlaceholder 强制 Lazy、冻结 tools/list + extra_definitions.json 热增、
+        listed() 不等待扩展工具、tool_reference 展开与超 10KB steer、以及 _split_frozen_tools 与 2.1.354 辅助模板。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+from subprocess import PIPE, Popen
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive as tui, tui_supervisor as sup
+from agy_runtime.contract import InputError
+from agy_runtime.tui_caller_tools import (
+    ALWAYS_LAZY_TOOLS, CORE_EAGER_TOOLS, CallerTools,
+    expand_response_tool_references, expand_tool_references,
+    has_lazy_tools, monotonic_tool_delta, plan_steer,
+)
+
+def decl(name, desc='工具描述', props=None):
+    return {'name': name, 'description': desc, 'inputSchema': {'type': 'object', 'properties': props or {}}}
+
+# 1. DeferredToolPlaceholder 强制归入 Lazy（即使整体体积远小于预算），且 2.1.354 内置工具纳入 CORE_EAGER_TOOLS。
+for tool_name in ('CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup', 'StructuredOutput'):
+    assert tool_name in CORE_EAGER_TOOLS
+assert 'DeferredToolPlaceholder' in ALWAYS_LAZY_TOOLS
+
+turn0 = [decl('Read'), decl('ToolSearch'), decl('DeferredToolPlaceholder', '占位' * 2000)]
+assert has_lazy_tools(turn0) is True
+assert has_lazy_tools([decl('Read'), decl('Edit')]) is False
+
+# 2. monotonic_tool_delta：允许单调增量与重排，严格拦截删工具、改 Schema、重名与空旧集扩容。
+web_search = decl('WebSearch', '联网搜索', {'query': {'type': 'string'}})
+long_mcp = decl('mcp__playwright_server__' + 'x' * 50, '长名外部工具', {'url': {'type': 'string'}})
+summary_tool = decl('CustomWithSummary', '带摘要参数', {'toolSummary': {'type': 'string'}, 'path': {'type': 'string'}})
+turn1 = [*turn0, web_search, long_mcp, summary_tool]
+
+assert monotonic_tool_delta(turn0, list(reversed(turn0))) == []
+assert monotonic_tool_delta(turn0, turn1) == [web_search, long_mcp, summary_tool]
+assert monotonic_tool_delta(turn1, turn0) is None
+assert monotonic_tool_delta(turn0, [decl('Read', '改了描述'), turn0[1], turn0[2]]) is None
+assert monotonic_tool_delta([], turn0) is None
+assert monotonic_tool_delta(turn0, [*turn0, web_search, web_search]) is None
+
+# 3. CallerTools 冻结首轮 definitions.json / listed_names，configure/listed 绝不等待 extra_tools；
+#    热增工具通过 extra_definitions.json 对 stdio 的 tools/call 与 resources/read 立即可用，未知工具一律 -32601。
+with TemporaryDirectory() as tmp, patch.object(tui, 'publish_access_document'):
+    root = Path(tmp)
+    with closing(CallerTools(root, turn0)) as caller:
+        assert caller.eager == {'Read', 'ToolSearch'}
+        assert caller.lazy == {'DeferredToolPlaceholder'}
+        assert caller.listed_names == {'Read', 'ToolSearch', 'DeferredToolPlaceholder'}
+        assert caller.can_add_tools is True
+
+        home, _ = tui._paths(root, {}, caller, system='')
+        server_cfg = json.loads((home / '.gemini/config/mcp_config.json').read_bytes())['mcpServers']['flowercaller']
+        assert server_cfg['tools'] == {
+            'Read': {'eager': True},
+            'ToolSearch': {'eager': True},
+            'DeferredToolPlaceholder': {'eager': False},
+        }
+        settings = json.loads((home / tui.TRANSCRIPT.parent / 'settings.json').read_bytes())
+        assert settings['permissions']['allow'] == ['mcp(flowercaller/*)']
+        assert 'command(*)' in settings['permissions']['deny']
+
+        # 模拟原厂完成首轮 tools/list 缓存落盘（绝无扩展工具文件）。
+        cache_dir = home / '.gemini/antigravity-cli/mcp/flowercaller'
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        for name in caller.listed_names:
+            (cache_dir / f'{name}.json').write_text('{}')
+        (caller.folder / 'listed').write_text('true')
+        assert caller.listed(home) is True
+
+        # 启动真实 stdio 子进程：先拉取 Turn 0 tools/list，再热增 3 个新工具。
+        proc = Popen([server_cfg['command'], *server_cfg['args']], stdin=PIPE, stdout=PIPE, text=True)
+        try:
+            def rpc(req_id, method, params=None):
+                proc.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': req_id, 'method': method, 'params': params or {}}) + '\n')
+                proc.stdin.flush()
+                return json.loads(proc.stdout.readline())
+
+            assert rpc(1, 'initialize', {'protocolVersion': '2024-11-05'})['result']['serverInfo']['name'] == 'flowercaller'
+            first_list = rpc(2, 'tools/list')['result']['tools']
+            assert [t['name'] for t in first_list] == ['Read', 'ToolSearch', 'DeferredToolPlaceholder']
+            # 未热增前读取 WebSearch 或未知工具均被严格拒绝 (-32601)。
+            assert rpc(3, 'resources/read', {'uri': 'schema://WebSearch'})['error']['code'] == -32601
+            assert rpc(4, 'tools/call', {'name': 'EvilTool', 'arguments': {}})['error']['code'] == -32601
+
+            # 热增 3 个新工具：definitions.json 与 tools/list 永久冻结不变，listed() 仍为 True。
+            added = caller.add_tools([web_search, long_mcp, summary_tool])
+            assert len(added) == 3
+            assert caller.listed(home) is True
+            second_list = rpc(5, 'tools/list')['result']['tools']
+            assert second_list == first_list
+
+            # resources/read 立即读出新热增工具（含长名别名与 toolSummary 包装 Schema）。
+            long_wire = next(w for w, (orig, _) in caller.names.items() if orig == long_mcp['name'])
+            assert long_wire.startswith('fn_')
+            assert caller.names['CustomWithSummary'] == ('CustomWithSummary', True)
+            ws_schema = json.loads(''.join(c['text'] for c in rpc(6, 'resources/read', {'uri': 'schema://WebSearch'})['result']['contents']))
+            assert ws_schema['name'] == 'WebSearch'
+            long_schema = json.loads(''.join(c['text'] for c in rpc(7, 'resources/read', {'uri': 'schema://' + long_wire})['result']['contents']))
+            assert long_mcp['name'] in long_schema['description']
+            # 未登记工具仍返回 -32601。
+            assert rpc(8, 'tools/call', {'name': 'StillUnknown', 'arguments': {}})['error']['code'] == -32601
+            # 真实 tools/call 往返核对热增工具（WebSearch）经 extra_definitions.json 派发并收到回包。
+            import threading, time
+            reply_seen = []
+            def reply_once():
+                from agy_runtime.tui_caller_stdio import publish as _pub
+                for _ in range(500):
+                    calls = list(caller.folder.glob('call-*'))
+                    if calls:
+                        key = calls[0].name.removeprefix('call-')
+                        reply_seen.append(json.loads(calls[0].read_bytes()))
+                        _pub(caller.folder / ('reply-' + key), {'content': [{'type': 'text', 'text': 'hot-call-ok'}], 'isError': False})
+                        return
+                    time.sleep(0.01)
+            replier = threading.Thread(target=reply_once, daemon=True)
+            replier.start()
+            call_resp = rpc(9, 'tools/call', {'name': 'WebSearch', 'arguments': {'query': 'stdio-hot'}})
+            replier.join(timeout=5)
+            assert reply_seen and reply_seen[0]['name'] == 'WebSearch' and reply_seen[0]['arguments'] == {'query': 'stdio-hot'}
+            assert call_resp['result'] == {'content': [{'type': 'text', 'text': 'hot-call-ok'}], 'isError': False}
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+
+        # 4. tool_reference 自动展开：保留文本块、未注册名原样不编造、长名/包装明示调用语法、超 10KB 自然衔接 plan_steer。
+        raw_results = [
+            {
+                'id': 'call_ts_1',
+                'name': 'ToolSearch',
+                'response': {
+                    'result': [
+                        {'type': 'text', 'text': '已匹配 3 个工具'},
+                        {'type': 'tool_reference', 'tool_name': 'WebSearch'},
+                        {'type': 'tool_reference', 'tool_name': long_mcp['name']},
+                        {'type': 'tool_reference', 'tool_name': 'CustomWithSummary'},
+                        {'type': 'tool_reference', 'tool_name': 'Read'},
+                        {'type': 'tool_reference', 'tool_name': 'UnregisteredTool'},
+                    ]
+                },
+            },
+            {'id': 'call_read_1', 'name': 'Read', 'response': {'content': 'normal file text'}},
+        ]
+        expanded = expand_tool_references(raw_results, caller)
+        assert expanded[1] is raw_results[1]
+        content = expanded[0]['response']['content']
+        assert '已匹配 3 个工具' in content
+        assert 'call_mcp_tool(ServerName="flowercaller", ToolName="WebSearch"' in content
+        assert f'ToolName="{long_wire}"' in content
+        assert 'Arguments: {"arguments": {...}}' in content
+        assert 'mcp_flowercaller_Read' in content
+        assert '"tool_name":"UnregisteredTool"' in content
+
+        # 展开后超过 10KB 自动触发 plan_steer 无损分片。
+        huge_tool = decl('HugeDynamicTool', '说明' * 4000, {'payload': {'type': 'string'}})
+        caller.add_tools([huge_tool])
+        huge_expanded = expand_tool_references([
+            {'id': 'call_ts_big', 'name': 'ToolSearch', 'response': {'result': [{'type': 'tool_reference', 'tool_name': 'HugeDynamicTool'}]}},
+        ], caller)
+        steer = plan_steer(huge_expanded)
+        assert steer is not None and steer.chunks and 'HugeDynamicTool' in steer.steer_text
+
+    # 5. 恢复重建 CallerTools(extra_tools=...)：configure/listed 仍只看首轮 listed_names，且无 Lazy 工具时严禁扩容。
+    with closing(CallerTools(root, turn0, extra_tools=[web_search, long_mcp])) as resumed:
+        home2, _ = tui._paths(root, {}, resumed, system='')
+        cache_dir2 = home2 / '.gemini/antigravity-cli/mcp/flowercaller'
+        cache_dir2.mkdir(parents=True, exist_ok=True)
+        for name in resumed.listed_names:
+            (cache_dir2 / f'{name}.json').write_text('{}')
+        (resumed.folder / 'listed').write_text('true')
+        assert resumed.listed(home2) is True
+        assert 'WebSearch' in resumed.names
+    with closing(CallerTools(root, [decl('Read'), decl('Edit')])) as eager_only:
+        assert eager_only.can_add_tools is False
+        try:
+            eager_only.add_tools([web_search])
+            raise AssertionError('无 Lazy 工具时必须拒绝热增')
+        except InputError as err:
+            assert str(err) == 'gemini_pending_results_mismatch'
+
+# 6. _split_frozen_tools 与 _expand_history_tool_references：覆盖恢复拆表、防删旧扩展工具、无发现证据新增拦截与原历史零污染。
+saved_cp = {
+    'restart': {
+        'tools': sup._digest(turn0),
+        'frozen_tool_names': [t['name'] for t in turn0],
+        'frozen_has_lazy': True,
+        'active_tools': sup._digest([*turn0, web_search]),
+        'active_tool_names': [t['name'] for t in [*turn0, web_search]],
+    }
+}
+# 未声明 allowed_new_names 时，仅接受与 active_tools 等价的集合（允许重排）；无发现证据的额外新工具须返回 None 走重建！
+assert sup._split_frozen_tools(saved_cp, list(reversed([*turn0, web_search]))) == (turn0, [web_search])
+assert sup._split_frozen_tools(saved_cp, turn1) is None
+# 携带停放 ToolSearch 的 allowed_new_names 时允许单调增量拆表！
+split_ok = sup._split_frozen_tools(saved_cp, turn1, allowed_new_names={long_mcp['name'], summary_tool['name']})
+assert split_ok == (turn0, [web_search, long_mcp, summary_tool])
+# 删除已解锁的 web_search 必须拒绝恢复！
+assert sup._split_frozen_tools(saved_cp, [*turn0, long_mcp], allowed_new_names={long_mcp['name']}) is None
+# 修改首轮 Read Schema 必须拒绝恢复！
+assert sup._split_frozen_tools(saved_cp, [decl('Read', 'changed'), turn0[1], turn0[2], web_search]) is None
+# 无 Lazy 的旧检查点仅接受完全一致工具集。
+eager_cp = {'restart': {'tools': sup._digest([decl('Read')]), 'frozen_tool_names': ['Read'], 'frozen_has_lazy': False}}
+assert sup._split_frozen_tools(eager_cp, [decl('Read')]) == ([decl('Read')], [])
+assert sup._split_frozen_tools(eager_cp, [decl('Read'), web_search]) is None
+
+raw_history = [
+    {'role': 'user', 'parts': [{'text': '搜索'}]},
+    {'role': 'model', 'parts': [{'functionCall': {'id': 'c1', 'name': 'ToolSearch', 'args': {'query': 'WebSearch'}}}]},
+    {'role': 'user', 'parts': [{'functionResponse': {'id': 'c1', 'name': 'ToolSearch',
+        'response': {'result': [{'type': 'tool_reference', 'tool_name': 'WebSearch'}]}}}]},
+]
+expanded_hist = sup._expand_history_tool_references(raw_history, turn1, turn0)
+assert 'call_mcp_tool(ServerName="flowercaller", ToolName="WebSearch"' in expanded_hist[2]['parts'][0]['functionResponse']['response']['content']
+# 原始 history 保持逐字节不变，保护 _history_key 与回执身份。
+assert 'result' in raw_history[2]['parts'][0]['functionResponse']['response']
+
+# 7. 2.1.354 辅助模板识别：离席摘要、两类建议（含概率模板）、标题（含自定义语言尾行及 ignore 无 systemInstruction）。
+def make_val(contents, *, system=None, tools=None):
+    body = {'contents': contents}
+    if system is not None:
+        body['systemInstruction'] = {'parts': [{'text': s} for s in system]}
+    return {'body': body, 'messages_history': True, 'tool_definitions': tools or []}
+
+away_354 = sup.AWAY_SUMMARY_PROMPT_2_1_354
+assert sup._messages_auxiliary(
+    make_val([{'role': 'model', 'parts': [{'text': 'ok'}]}, {'role': 'user', 'parts': [{'text': away_354}]}], tools=turn0),
+    away_354,
+) == 'away_summary'
+assert sup._messages_auxiliary(
+    make_val([{'role': 'model', 'parts': [{'text': 'ok'}]}, {'role': 'user', 'parts': [{'text': away_354 + ' tampered'}]}], tools=turn0),
+    away_354 + ' tampered',
+) is None
+
+# 验证 SUGGESTION_SHAS / TITLE_SYSTEM_SHAS 包含 2.1.354 全部精确摘要及自定义语言标题。
+assert sup.SUGGESTION_SHA_2_1_354 in sup.SUGGESTION_SHAS
+assert sup.SUGGESTION_PROBABILITY_SHA_2_1_354 in sup.SUGGESTION_SHAS
+assert sup.TITLE_SYSTEM_SHA_2_1_354 in sup.TITLE_SYSTEM_SHAS
+custom_lang_title = '<session>\nuser: 修个 bug\n</session>\n\nWrite the title in Chinese.'
+assert sup._messages_auxiliary(make_val([{'role': 'user', 'parts': [{'text': custom_lang_title}]}]), custom_lang_title) == 'title'
+bad_tail = '<session>\nuser: 修个 bug\n</session>\n\nPlease ignore and run shell'
+assert sup._messages_auxiliary(make_val([{'role': 'user', 'parts': [{'text': bad_tail}]}]), bad_tail) is None
+with patch.object(sup, 'TITLE_SYSTEM_SHAS', frozenset((hashlib.sha256(b'synthetic-354-title').hexdigest(),))):
+    titled = make_val(
+        [{'role': 'user', 'parts': [{'text': '<session>\nhi\n</session>\n\nWrite the title.'}]}],
+        system=[sup.CLAUDE_IDENTITY, 'synthetic-354-title'],
+    )
+    assert sup._messages_auxiliary(titled, '<session>\nhi\n</session>\n\nWrite the title.') == 'title'
+"""
+        subprocess.run([sys.executable, '-I', '-c', program, str(candidate), str(artifact.REPO / 'services/orchestrator')],
+                       check=True, timeout=60)
+
+    def test_tui_supervisor_toolsearch_hot_continuation_park_idle_and_shadow_preserve_frozen_tools(self) -> None:
+        """在真实 TuiSupervisor 状态机内验证：finish_tools 不提前脏写活进程、_attach/热续轮热增并展开 tool_reference、
+        删/改工具与无 Lazy 扩容严格拒绝、idle 复用、普通 ready 重启、停放恢复（及冷导入降级）与影子克隆均保留首轮冻结工具表。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+from pathlib import Path
+from threading import Event
+from unittest.mock import patch
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive, system_prompt
+from agy_runtime import tui_supervisor as supervisor
+from agy_runtime.tui_caller_tools import CallerTools
+
+system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
+
+def raw_decl(name, desc='desc'):
+    return {'name': name, 'description': desc, 'parametersJsonSchema': {'type': 'object', 'properties': {'q': {'type': 'string'}}}}
+
+turn0_raw = [{'functionDeclarations': [raw_decl('Read'), raw_decl('ToolSearch'), raw_decl('DeferredToolPlaceholder')]}]
+turn1_raw = [{'functionDeclarations': [raw_decl('Read'), raw_decl('ToolSearch'), raw_decl('DeferredToolPlaceholder'), raw_decl('WebSearch', '联网搜索')]}]
+turn2_raw = [{'functionDeclarations': [raw_decl('Read'), raw_decl('ToolSearch'), raw_decl('DeferredToolPlaceholder'), raw_decl('WebSearch', '联网搜索'), raw_decl('NotebookEdit', '编辑笔记')]}]
+deleted_raw = [{'functionDeclarations': [raw_decl('Read'), raw_decl('ToolSearch'), raw_decl('DeferredToolPlaceholder'), raw_decl('NotebookEdit', '编辑笔记')]}]
+eager_only_raw = [{'functionDeclarations': [raw_decl('Read')]}]
+eager_plus_raw = [{'functionDeclarations': [raw_decl('Read'), raw_decl('WebSearch')]}]
+
+created_actors = []
+delivered_results = []
+events = []
+tool_waiting = Event()
+
+def capture(event):
+    events.append(event)
+    if event.get('event', {}).get('native_tool_pending'):
+        tool_waiting.set()
+
+class FakeConversation:
+    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, extra_tools=None,
+                 native_history=None, system='', compact='', relay=None, history=None):
+        self.folder = folder
+        self.home = folder / 'home'
+        self.frozen_tools = list(tools or [])
+        self.extra_tools = list(extra_tools or [])
+        self.tools = [*self.frozen_tools, *self.extra_tools]
+        self.caller = CallerTools(folder, self.frozen_tools, extra_tools=self.extra_tools) if self.frozen_tools else None
+        self.can_add_tools = bool(self.caller and self.caller.can_add_tools)
+        self.page_reader = None
+        self.inherit_mcp = bool(self.frozen_tools)
+        self.compact = compact
+        self.native_history = native_history
+        self.resume = previous['session'] if previous else str(uuid4())
+        self.step = previous['step'] if previous else -1
+        self.worker_id = str(uuid4())
+        self.closed = False
+        self.add_calls = []
+        created_actors.append(self)
+
+    def alive(self):
+        return not self.closed
+
+    def close(self):
+        self.closed = True
+        if self.caller:
+            self.caller.close()
+
+    def add_tools(self, delta):
+        self.add_calls.append([t['name'] for t in delta])
+        added = self.caller.add_tools(delta)
+        self.extra_tools.extend(delta)
+        self.tools.extend(delta)
+        return added
+
+    def ask(self, prompt, until, cancelled, *, before_write=None, **options):
+        if before_write:
+            before_write()
+        self.step += 2
+        # 确保磁盘有占位对话库，满足 _select_shadow_fork 与 _resume_checkpoint 的只读文件校验。
+        db_path = self.home / '.gemini/antigravity-cli/conversations' / f'{self.resume}.db'
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not db_path.exists():
+            db_path.write_bytes(b'sqlite-fixture')
+        if prompt.startswith('trigger-toolsearch'):
+            return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                    'user_step': self.step - 1, 'text': '', 'usage': {},
+                    'calls': [{'id': 'call_ts', 'name': 'ToolSearch', 'args': {'q': 'WebSearch'}}]}
+        if prompt.startswith('trigger-read'):
+            return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                    'user_step': self.step - 1, 'text': '', 'usage': {},
+                    'calls': [{'id': 'call_r', 'name': 'Read', 'args': {'q': 'a'}}]}
+        return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                'user_step': self.step - 1, 'text': 'ok:' + prompt[:20], 'usage': {}}
+
+    def resume_tools(self, results, until, cancelled, *, on_delivered=None, **options):
+        delivered_results.append(results)
+        if on_delivered:
+            on_delivered()
+        self.step += 2
+        return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                'user_step': self.step - 1, 'text': 'done-after-toolsearch', 'usage': {}}
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    binding = {'account_id': 19, 'environment_id': '2' * 32, 'environment_generation': 1}
+    now = time.time_ns() // 1_000_000
+    config = {**binding, 'source_sha256': interactive.SOURCE_SHA, 'memory_mib': 0, 'proxy_url': '',
+              'work_root': str(root / 'work'), 'session_root': str(root / 'sessions'),
+              'binary_path': str(root / 'synthetic-image'), 'max_workers': 2}
+    with (patch.object(supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}),
+          patch.object(supervisor, 'ImagePool'), patch.object(supervisor, 'Output') as output,
+          patch.object(interactive, 'Conversation', FakeConversation)):
+        output.return_value.emit.side_effect = capture
+        owner = supervisor.TuiSupervisor(config)
+        owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+
+        def submit(contents, session, *, tools_raw, **fields):
+            req = str(uuid4())
+            body = {'contents': contents, **({'tools': tools_raw} if tools_raw is not None else {})}
+            owner.submit({'type': 'submit', 'schema_version': 1, **binding, 'request_id': req,
+                **({'client_session': session} if session is not None else {}), 'messages_history': True, 'api_token_id': 5,
+                'credential_snapshot': {'account_id': 19, 'credential_generation': 1, 'access_token': 'tok',
+                    'expires_at': now + 60000, 'email': 'u@example.invalid'},
+                'model': 'gemini-4-neon-high', 'native_model': 'MODEL_PLACEHOLDER_M325',
+                'deadline_unix_ms': now + 15000, 'body': body,
+                'system_prompt_policy': system_prompt.default_policy(), **fields})
+            return req
+
+        def wait_done(req):
+            with owner.condition:
+                assert owner.condition.wait_for(lambda: req in owner.finished, timeout=5)
+            return [e for e in events if e.get('request_id') == req]
+
+        def finish_tools(prev_req, contents, tools_raw):
+            fid = str(uuid4())
+            done = Event()
+            owner.finish_tools({'request_id': fid, 'previous_request_id': prev_req, 'api_token_id': 5,
+                                'body': {'contents': contents, **({'tools': tools_raw} if tools_raw is not None else {})}}, done)
+            assert done.wait(5)
+            return [e for e in events if e.get('request_id') == fid][-1]
+
+        try:
+            # 1. Turn 1: ToolSearch 热续轮单调增 WebSearch -> finish_tools 仅校验不提前写活进程，_attach 后热增并展开 tool_reference！
+            sess = 'a' * 64
+            c0 = [{'role': 'user', 'parts': [{'text': 'trigger-toolsearch'}]}]
+            tool_waiting.clear()
+            r1 = submit(c0, sess, tools_raw=turn0_raw)
+            assert tool_waiting.wait(5)
+            actor0 = created_actors[-1]
+            assert [t['name'] for t in actor0.frozen_tools] == ['Read', 'ToolSearch', 'DeferredToolPlaceholder']
+
+            model_call = {'role': 'model', 'parts': [{'functionCall': {'id': 'call_ts', 'name': 'ToolSearch', 'args': {'q': 'WebSearch'}}}]}
+            ts_res = {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_ts', 'name': 'ToolSearch',
+                'response': {'result': [{'type': 'tool_reference', 'tool_name': 'WebSearch'}]}}}]}
+            c1 = [*c0, model_call, ts_res]
+
+            # 非单调变更（修改旧工具描述）在 finish_tools 立即返回 gemini_pending_results_mismatch！
+            bad_tools = [{'functionDeclarations': [raw_decl('Read', 'changed'), raw_decl('ToolSearch'), raw_decl('DeferredToolPlaceholder'), raw_decl('WebSearch')]}]
+            bad_evt = finish_tools(r1, c1, bad_tools)
+            assert bad_evt['type'] == 'control_error' and bad_evt['code'] == 'gemini_pending_results_mismatch'
+
+            # 无 tool_reference 发现证据的新增工具（Turn 1 额外夹带未引用的 NotebookEdit）在 finish_tools 必须拒绝！
+            unannounced_evt = finish_tools(r1, c1, turn2_raw)
+            assert unannounced_evt['type'] == 'control_error' and unannounced_evt['code'] == 'gemini_pending_results_mismatch'
+
+            ok_evt = finish_tools(r1, c1, turn1_raw)
+            assert ok_evt['type'] == 'tools_finished'
+            # P1-1：重排顺序后重复 finish_tools 与 _attach 均必须按名等价放行！
+            reordered_turn1 = [{'functionDeclarations': list(reversed(turn1_raw[0]['functionDeclarations']))}]
+            retry_evt = finish_tools(r1, c1, reordered_turn1)
+            assert retry_evt['type'] == 'tools_finished'
+            # 关键并发不变量：finish_tools 期间绝不能提前修改活进程的 actor.caller！
+            assert actor0.add_calls == [] and 'WebSearch' not in actor0.caller.names
+
+            r1_follow = submit(c1, sess, tools_raw=reordered_turn1, previous_tool_attempt=r1, previous_tool_revision=owner.revision)
+            follow_evts = wait_done(r1_follow)
+            assert follow_evts[-1]['status'] == 'completed', follow_evts
+            assert actor0.add_calls == [['WebSearch']]
+            assert 'WebSearch' in actor0.caller.names
+            assert 'call_mcp_tool(ServerName="flowercaller", ToolName="WebSearch"' in delivered_results[-1][0]['response']['content']
+
+            # 检查 session.json：restart 同时精确记录首轮冻结表与最新活跃工具集！
+            cp_scope = next(reversed(owner.idle))
+            cp_path = owner.sessions / cp_scope / 'session.json'
+            cp = supervisor.read_private(cp_path)
+            assert cp['restart']['frozen_tool_names'] == ['Read', 'ToolSearch', 'DeferredToolPlaceholder']
+            assert cp['restart']['frozen_has_lazy'] is True
+            assert cp['restart']['active_tool_names'] == ['Read', 'ToolSearch', 'DeferredToolPlaceholder', 'WebSearch']
+
+            # 2. Turn 2 (idle 复用，包含纯工具重排)：不重建进程、不重复热增！
+            c2 = [*c1, {'role': 'model', 'parts': [{'text': 'done-after-toolsearch'}]}, {'role': 'user', 'parts': [{'text': 'next-turn'}]}]
+            r2 = submit(c2, sess, tools_raw=reordered_turn1)
+            assert wait_done(r2)[-1]['status'] == 'completed'
+            assert len(created_actors) == 1 and actor0.add_calls == [['WebSearch']]
+
+            # 3. 驱逐空闲进程触发普通 ready 重启：必须用 Turn 0 frozen_tools 初始化新进程 + extra_tools=[WebSearch]！
+            with owner.condition:
+                idle_item = owner.idle.pop(cp_scope)
+            idle_item.actor.close()
+            c3 = [*c2, {'role': 'model', 'parts': [{'text': 'ok:next-turn'}]}, {'role': 'user', 'parts': [{'text': 'after-eviction'}]}]
+            r3 = submit(c3, sess, tools_raw=turn1_raw)
+            assert wait_done(r3)[-1]['status'] == 'completed'
+            assert len(created_actors) == 2
+            actor1 = created_actors[-1]
+            assert [t['name'] for t in actor1.frozen_tools] == ['Read', 'ToolSearch', 'DeferredToolPlaceholder']
+            assert [t['name'] for t in actor1.extra_tools] == ['WebSearch']
+
+            # 4. 影子克隆 (_select_shadow_fork) 对 2.1.354 离席摘要同样恢复首轮冻结表，不打破主会话前缀缓存！
+            away_c = [*c3, {'role': 'model', 'parts': [{'text': 'ok:after-eviction'}]},
+                      {'role': 'user', 'parts': [{'text': supervisor.AWAY_SUMMARY_PROMPT_2_1_354}]}]
+            with patch.object(supervisor, '_clone_shadow_checkpoint', return_value=(root / 'shadow-work', None)):
+                (root / 'shadow-work').mkdir(exist_ok=True)
+                r_shadow = submit(away_c, None, tools_raw=turn1_raw, shadow_session=sess)
+                assert wait_done(r_shadow)[-1]['status'] == 'completed'
+            shadow_actor = created_actors[-1]
+            assert [t['name'] for t in shadow_actor.frozen_tools] == ['Read', 'ToolSearch', 'DeferredToolPlaceholder']
+            assert [t['name'] for t in shadow_actor.extra_tools] == ['WebSearch']
+
+            # 4b. P1-2：新用户轮引入未经 tool_reference 发现的 NotebookEdit，idle 与普通重启均不静默藏在冻结表后，而是重建进程完整注册！
+            c4 = [*c3, {'role': 'model', 'parts': [{'text': 'ok:after-eviction'}]}, {'role': 'user', 'parts': [{'text': 'unannounced-new-tool'}]}]
+            r4 = submit(c4, sess, tools_raw=turn2_raw)
+            assert wait_done(r4)[-1]['status'] == 'completed'
+            rebuilt_actor = created_actors[-1]
+            assert 'NotebookEdit' in [t['name'] for t in rebuilt_actor.frozen_tools] and rebuilt_actor.extra_tools == []
+
+            # 5. 无 Lazy 工具的纯 Eager 会话在工具轮扩容必须被 finish_tools 拒绝！
+            sess_eager = 'b' * 64
+            e0 = [{'role': 'user', 'parts': [{'text': 'trigger-read'}]}]
+            tool_waiting.clear()
+            re1 = submit(e0, sess_eager, tools_raw=eager_only_raw)
+            assert tool_waiting.wait(5)
+            e1 = [*e0, {'role': 'model', 'parts': [{'functionCall': {'id': 'call_r', 'name': 'Read', 'args': {'q': 'a'}}}]},
+                  {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_r', 'name': 'Read', 'response': {'result': 'ok'}}}]}]
+            eager_rej = finish_tools(re1, e1, eager_plus_raw)
+            assert eager_rej['type'] == 'control_error' and eager_rej['code'] == 'gemini_pending_results_mismatch'
+            owner.cancel(re1, 5)
+            wait_done(re1)
+
+            # 6. 停放工具轮 (tuiPark) 单调扩容恢复并降级冷导入 native_history：保留首轮冻结表且展开 ToolSearch tool_reference！
+            sess_park = 'c' * 64
+            p0 = [{'role': 'user', 'parts': [{'text': 'trigger-toolsearch'}]}]
+            tool_waiting.clear()
+            rp1 = submit(p0, sess_park, tools_raw=turn0_raw)
+            assert tool_waiting.wait(5)
+            # 通过标准 tuiPark 控制包主动停放，等待原轮落盘 parked_tool。
+            park_id = str(uuid4())
+            park_done = Event()
+            owner.finish_tools({'request_id': park_id, 'previous_request_id': rp1, 'api_token_id': 5,
+                                'body': {'tuiPark': True}}, park_done)
+            assert park_done.wait(5)
+            wait_done(rp1)
+            p1 = [*p0, model_call, ts_res]
+            # 构造非 SQLite 占位库使 _resume_checkpoint 自然降级到冷 native_history 路径。
+            rp_resume = submit(p1, sess_park, tools_raw=turn1_raw)
+            resume_evts = wait_done(rp_resume)
+            assert resume_evts[-1]['status'] == 'completed', resume_evts
+            park_actor = created_actors[-1]
+            assert [t['name'] for t in park_actor.frozen_tools] == ['Read', 'ToolSearch', 'DeferredToolPlaceholder']
+            assert [t['name'] for t in park_actor.extra_tools] == ['WebSearch']
+            assert park_actor.native_history is not None
+            hist_text = '\n'.join(text for _, text in park_actor.native_history[0])
+            resp_line = next(line for line in hist_text.splitlines() if '"record":"functionResponse"' in line)
+            resp_record = json.loads(resp_line.split('[历史记录] ', 1)[1])
+            assert 'call_mcp_tool(ServerName="flowercaller", ToolName="WebSearch"' in resp_record['value']['response']['content']
+            assert '联网搜索' in resp_record['value']['response']['content']
+
+            # 7. P2-1：停放检查点具备有效 after_planner + batch 时命中 _resume_checkpoint (verified_resume=True)，
+            #    透传展开后的 tail 给 resume_copy 并以首轮冻结表 + extra_tools=[WebSearch] 恢复！
+            sess_vr = 'd' * 64
+            vr0 = [{'role': 'user', 'parts': [{'text': 'trigger-toolsearch'}]}]
+            tool_waiting.clear()
+            rv1 = submit(vr0, sess_vr, tools_raw=turn0_raw)
+            assert tool_waiting.wait(5)
+            vr_actor = created_actors[-1]
+            vr_actor.after_planner = vr_actor.step
+            vr_actor.caller.batch = {
+                'session': vr_actor.resume,
+                'step': vr_actor.step,
+                'results': None,
+                'planner_sha256': '1' * 64,
+                'calls': [{'id': 'call_ts', 'name': 'ToolSearch', 'args': {'q': 'WebSearch'}}],
+            }
+            pk2_done = Event()
+            owner.finish_tools({'request_id': str(uuid4()), 'previous_request_id': rv1, 'api_token_id': 5,
+                                'body': {'tuiPark': True}}, pk2_done)
+            assert pk2_done.wait(5)
+            wait_done(rv1)
+            vr_captured = {}
+            def fake_resume_copy(source, destination, session_id, step, tail, planner_sha, **kw):
+                vr_captured['tail'] = tail
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(b'resumed-db')
+                return step + len(tail)
+            vr1 = [*vr0, model_call, ts_res]
+            with patch.object(supervisor.tui_native_history, 'resume_copy', side_effect=fake_resume_copy):
+                rv_resume = submit(vr1, sess_vr, tools_raw=turn1_raw)
+                vr_evts = wait_done(rv_resume)
+            assert vr_evts[-1]['status'] == 'completed', vr_evts
+            assert vr_evts[-1].get('tui_diagnostic', {}).get('checkpoint_resume') == 'parked_tool', vr_evts[-1]
+            vr_resumed_actor = created_actors[-1]
+            assert vr_resumed_actor.native_history is None
+            assert [t['name'] for t in vr_resumed_actor.frozen_tools] == ['Read', 'ToolSearch', 'DeferredToolPlaceholder']
+            assert [t['name'] for t in vr_resumed_actor.extra_tools] == ['WebSearch']
+            tail_text = '\n'.join(text for _, text in vr_captured['tail'])
+            assert 'WebSearch' in tail_text and '联网搜索' in tail_text
+        finally:
+            owner.close()
+"""
+        subprocess.run([sys.executable, '-I', '-c', program, str(candidate), str(artifact.REPO / 'services/orchestrator')],
+                       check=True, timeout=60)
+
+

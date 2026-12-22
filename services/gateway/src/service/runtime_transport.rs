@@ -1437,7 +1437,11 @@ const TUI_CANDIDATE_RELEASE: &str = "fixture-tui-v2-candidate";
 
 /// 核对通用 HTTP 可承接的非生成动作。@param method 实际方法。@param path 实际路径。@return 可转发非生成请求。
 pub(super) fn direct_claude_metadata_request(method: &str, path: &str) -> bool {
-    (method == "POST" && path == "/v1/messages/count_tokens")
+    (method == "POST"
+        && matches!(
+            path,
+            "/v1/messages/count_tokens" | "/v1/messages/count_tokens/"
+        ))
         || (matches!(method, "GET" | "HEAD")
             && (path == "/v1/models"
                 || path.strip_prefix("/v1/models/").is_some_and(|id| {

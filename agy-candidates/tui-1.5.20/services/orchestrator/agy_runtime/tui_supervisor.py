@@ -59,8 +59,22 @@ AWAY_SUMMARY_PROMPT = (
     'Lead with the overall goal and current task, then the one next action. '
     'Skip root-cause narrative, fix internals, secondary to-dos, and em-dash tangents.'
 )
+AWAY_SUMMARY_PROMPT_2_1_354 = (
+    'The user stepped away and is coming back. Recap in under 40 words and 400 characters, 1-2 plain sentences, no markdown. '
+    'Lead with the overall goal and current task, then the one next action. '
+    'If plans or questions wait for the user, spend most of the words on naming each one by subject, not number, '
+    'and where to read it, as a path from the project root, after the next action. '
+    'Give PRs and artifacts as URLs if you have seen the URL. '
+    'Skip root-cause narrative, fix internals, secondary to-dos, and em-dash tangents.'
+)
+AWAY_SUMMARY_PROMPTS = frozenset((AWAY_SUMMARY_PROMPT, AWAY_SUMMARY_PROMPT_2_1_354))
 TITLE_SYSTEM_SHA = '765b5ba2fa0a315a3c749c7e54bf5cef450084a745eb01e66371b8b6359d4752'
+TITLE_SYSTEM_SHA_2_1_354 = 'aabdbcecc30249c1fd8dc08f00322640cf1c1654b2ad003e266d5f3b74fc58e8'
+TITLE_SYSTEM_SHAS = frozenset((TITLE_SYSTEM_SHA, TITLE_SYSTEM_SHA_2_1_354))
 SUGGESTION_SHA = '848ab6d7d37cb9e01ff58d81467438a21ff26e5287bbf510e76d387df592fb0d'
+SUGGESTION_SHA_2_1_354 = 'b89856a998f995b61d3202756caaf44414cf64b2ca6da19759f795c2684ca015'
+SUGGESTION_PROBABILITY_SHA_2_1_354 = '9389d4a06fbe662f9fa1e07a4842e28245523e8f147f3a6b97296da8981ae116'
+SUGGESTION_SHAS = frozenset((SUGGESTION_SHA, SUGGESTION_SHA_2_1_354, SUGGESTION_PROBABILITY_SHA_2_1_354))
 LEGACY_SUGGESTION = '[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]'
 CLAUDE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
 LEGACY_TITLE_PREFIX = 'Please write a 5-10 word title for the following conversation:'
@@ -75,6 +89,22 @@ COMPACTION_MARKERS = (
     'Your task is to create a detailed summary of the conversation so far',
     'CRITICAL: Respond with TEXT ONLY',
 )
+
+
+def _is_title_prompt(prompt: str, *, verified_system: bool) -> bool:
+    """核对结构化标题请求的正文包装（兼容标准尾行与 2.1.354 自定义语言单行尾缀）。
+    @param prompt 用户轮完整正文。
+    @param verified_system 系统段是否已通过固定 SHA-256 核验。
+    @return 命中结构化标题包装时返回 True。
+    """
+    if not prompt.startswith('<session>\n') or '\n</session>\n\n' not in prompt:
+        return False
+    if verified_system:
+        return True
+    if prompt.endswith(TITLE_PROMPT_SUFFIX):
+        return True
+    tail = prompt.rsplit('\n</session>\n\n', 1)[1]
+    return tail.startswith('Write the title in ') and tail.endswith('.') and '\n' not in tail and len(tail) <= 128
 
 
 def _digest(value):
@@ -104,10 +134,11 @@ def _messages_auxiliary(value, prompt, *, unbound=False):
         previous = contents[-2]
         if not value['messages_history'] or not isinstance(previous, dict) or previous.get('role') != 'model':
             return None
-        if prompt == AWAY_SUMMARY_PROMPT:
+        if prompt in AWAY_SUMMARY_PROMPTS:
             return 'away_summary'
         if (prompt == LEGACY_SUGGESTION and not value['tool_definitions']
-                or prompt.startswith('[SUGGESTION MODE:') and hashlib.sha256(prompt.encode()).hexdigest() == SUGGESTION_SHA):
+                or prompt.startswith('[SUGGESTION MODE:')
+                and hashlib.sha256(prompt.encode()).hexdigest() in (*SUGGESTION_SHAS, SUGGESTION_SHA)):
             return 'suggestion'
         if not value['tool_definitions'] and all(marker in prompt for marker in COMPACTION_MARKERS):
             return 'compaction'
@@ -123,15 +154,14 @@ def _messages_auxiliary(value, prompt, *, unbound=False):
                 isinstance(part, dict) and isinstance(text := part.get('text'), str)
                 and TOPIC_TITLE_INSTRUCTION in text for part in parts):
             return 'title'
-    if not prompt.startswith('<session>\n') or not prompt.endswith(TITLE_PROMPT_SUFFIX):
-        return None
     if 'systemInstruction' not in body:
         # 无工具的固定标题不依赖历史协议标志。账号移除客户端系统段后仍使用完整正文包装核对。
-        return 'title'
+        return 'title' if _is_title_prompt(prompt, verified_system=False) else None
     parts = body['systemInstruction']['parts']
     if (len(parts) in (2, 3) and parts[-2]['text'] == CLAUDE_IDENTITY
             and (len(parts) == 2 or parts[0]['text'].startswith('x-anthropic-billing-header:'))
-            and hashlib.sha256(parts[-1]['text'].encode()).hexdigest() == TITLE_SYSTEM_SHA):
+            and hashlib.sha256(parts[-1]['text'].encode()).hexdigest() in (*TITLE_SYSTEM_SHAS, TITLE_SYSTEM_SHA)
+            and _is_title_prompt(prompt, verified_system=True)):
         return 'title'
     return None
 
@@ -601,6 +631,113 @@ def _valid_restart(point, origin, revision, generation):
         return False
 
 
+def _split_frozen_tools(saved, incoming_tools, *, allowed_new_names=()):
+    """依据既有检查点的 restart 工具摘要校验工具集合一致性，并拆分出首轮冻结表与已解锁热增表。
+    除 allowed_new_names（如停放 ToolSearch 回包中带 tool_reference 发现的新工具）外，
+    入站集合必须精确匹配检查点已活跃的工具集合，避免未发现的新工具被静默藏在冻结 tools/list 后。
+    @param saved 已保存的会话检查点（含 restart）。
+    @param incoming_tools 当前轮标准化后的完整工具声明列表。
+    @param allowed_new_names 可选允许在本次恢复中通过 tool_reference 新解锁的工具名集合。
+    @return 兼容时返回 (frozen_tools, extra_tools)；删改旧工具或含无发现证据的新增工具返回 None。
+    """
+    point = saved.get('restart') if isinstance(saved, dict) else None
+    if not isinstance(point, dict) or not isinstance(point.get('tools'), str):
+        return None
+    incoming = incoming_tools or []
+    if point['tools'] == _digest(incoming) and 'active_tools' not in point:
+        return list(incoming), []
+    frozen_names = point.get('frozen_tool_names')
+    if (point.get('frozen_has_lazy') is not True
+            or not isinstance(frozen_names, list) or not frozen_names
+            or not incoming):
+        return None
+    inc_by_name = {}
+    for item in incoming:
+        name = item.get('name') if isinstance(item, dict) else None
+        if not isinstance(name, str) or name in inc_by_name:
+            return None
+        inc_by_name[name] = item
+    if any(not isinstance(name, str) or name not in inc_by_name for name in frozen_names):
+        return None
+    frozen = [inc_by_name[name] for name in frozen_names]
+    if _digest(frozen) != point['tools']:
+        return None
+    if 'active_tools' in point:
+        active_names = point.get('active_tool_names')
+        if (not isinstance(active_names, list)
+                or any(not isinstance(name, str) or name not in inc_by_name for name in active_names)):
+            return None
+        active = [inc_by_name[name] for name in active_names]
+        if _digest(active) != point['active_tools']:
+            return None
+        known_names = set(active_names)
+    else:
+        known_names = set(frozen_names)
+    # 仅放行检查点已解锁的工具与本次明确经 tool_reference 发现的工具；其余新增工具走正常重建注册。
+    allowed_set = set(allowed_new_names)
+    if not (set(inc_by_name) <= (known_names | allowed_set)):
+        return None
+    frozen_set = set(frozen_names)
+    ordered_extra = [name for name in active_names if name not in frozen_set] if 'active_tools' in point else []
+    extra_seen = set(ordered_extra)
+    extra = [inc_by_name[name] for name in ordered_extra]
+    extra.extend(item for item in incoming if item['name'] not in frozen_set and item['name'] not in extra_seen)
+    return frozen, extra
+
+
+def _frozen_tools_from_parked(parked):
+    """从停放载荷中还原首轮冻结工具集，兼容尚未保存 frozen_tool_names 的旧停放检查点。
+    @param parked 已保存的 parked_tool 字典。
+    @return 首轮冻结工具声明列表。
+    """
+    saved_tools = parked.get('tool_definitions') or []
+    frozen_names = parked.get('frozen_tool_names')
+    if isinstance(frozen_names, list) and frozen_names:
+        by_name = {item['name']: item for item in saved_tools if isinstance(item, dict) and isinstance(item.get('name'), str)}
+        if all(isinstance(name, str) and name in by_name for name in frozen_names):
+            return [by_name[name] for name in frozen_names]
+    return list(saved_tools)
+
+
+def _expand_history_tool_references(turns, tools, frozen_tools=None):
+    """为历史导入/停放恢复生成浅拷贝，将其中的 Messages ToolSearch tool_reference 展开为完整 Schema 与调用指引。
+    不原地改写原始 turns，保护历史摘要与回执身份不变。
+    @param turns 待写入原生对话库的原始历史轮次列表。
+    @param tools 当前轮完整工具列表。
+    @param frozen_tools 可选首轮冻结工具列表（缺省视作全量 tools）。
+    @return 仅浅拷贝受影响条目的轮次列表；无命中返回原列表。
+    """
+    if not turns or not tools:
+        return turns
+    frozen = list(frozen_tools) if frozen_tools else list(tools)
+    frozen_names = {item['name'] for item in frozen}
+    extra = [item for item in tools if item['name'] not in frozen_names]
+    lookup = tui_caller_tools.build_tool_reference_lookup(frozen, extra)
+    if not lookup:
+        return turns
+    changed = False
+    out_turns = []
+    for turn in turns:
+        parts = turn.get('parts') if isinstance(turn, dict) else None
+        if not isinstance(parts, list):
+            out_turns.append(turn)
+            continue
+        turn_changed = False
+        new_parts = []
+        for part in parts:
+            resp_entry = part.get('functionResponse') if isinstance(part, dict) else None
+            if isinstance(resp_entry, dict) and isinstance(resp_entry.get('response'), dict):
+                expanded = tui_caller_tools.expand_response_tool_references(resp_entry['response'], lookup)
+                if expanded is not resp_entry['response']:
+                    turn_changed = True
+                    changed = True
+                    new_parts.append({**part, 'functionResponse': {**resp_entry, 'response': expanded}})
+                    continue
+            new_parts.append(part)
+        out_turns.append({**turn, 'parts': new_parts} if turn_changed else turn)
+    return out_turns if changed else turns
+
+
 def _resume_checkpoint(folder, source, saved, value, history, *, pdf_budget=None, until=None, cancelled=None):
     """同代停放在原库旁暂存，安装交接仍导入独立工作区。
     @param folder 本轮所属目录。@param source 旧对话库。@param saved 原检查点。
@@ -608,14 +745,27 @@ def _resume_checkpoint(folder, source, saved, value, history, *, pdf_budget=None
     @param until 外层单调截止。@param cancelled 取消事件。@return 待发布的原生坐标或空。
     """
     point = saved['restart']
+    parked = saved.get('parked_tool')
+    allowed_new = ()
+    if parked and value['messages_history']:
+        # 停放中的 ToolSearch 恢复允许本次尾批 functionResponse 内经 tool_reference 发现的新增工具。
+        tail_responses = [
+            part['functionResponse']
+            for turn in history[parked['prefix_count']:]
+            if isinstance(turn, dict) and isinstance(turn.get('parts'), list)
+            for part in turn['parts']
+            if isinstance(part, dict) and isinstance(part.get('functionResponse'), dict)
+        ]
+        allowed_new = tui_caller_tools.tool_reference_names(tail_responses)
+    split = _split_frozen_tools(saved, value['tool_definitions'], allowed_new_names=allowed_new)
     if (saved.get('agent_system_sha256') != value['agent_system_sha256']
             or saved.get('effective_progress_prompt') != value['effective_progress_prompt']
             or saved.get('effective_subagent_prompt') != value['effective_subagent_prompt']
             or saved.get('reminder_sha256') != value['applied_reminder']
-            or point['tools'] != _digest(value['tool_definitions'])):
+            or split is None):
         return None
+    frozen_tools, extra_tools = split
     session = point['session']
-    parked = saved.get('parked_tool')
     # 原工作区进入原厂系统词。沿用已核对的 restart 坐标，None 就是作用域根目录。
     workspace = point.get('workspace', '')
     reuse = source.name != 'upgrade.db' and (workspace is None or
@@ -630,8 +780,11 @@ def _resume_checkpoint(folder, source, saved, value, history, *, pdf_budget=None
     if parked:
         # 先在写入暂存库或替换原库之前完成尾批 PDF 渲染与媒体校验；InputError 直接透传以保留原检查点。
         # 按本次实际入口协议传 messages 标志，防止把 Gemini 业务 JSON 中的 result 字段误当 Claude 媒体块解析。
+        tail_turns = history[parked['prefix_count']:]
+        if value['messages_history'] and value['tool_definitions']:
+            tail_turns = _expand_history_tool_references(tail_turns, value['tool_definitions'], frozen_tools)
         tail, tail_images = tui_history.native_history(
-            history[parked['prefix_count']:],
+            tail_turns,
             messages=value['messages_history'],
             pdf_budget=pdf_budget,
             until=until,
@@ -658,6 +811,9 @@ def _resume_checkpoint(folder, source, saved, value, history, *, pdf_budget=None
         return None
     result = {'phase': 'ready', 'session': session, 'step': end, 'workspace': workspace,
               'inherit_mcp': bool(value['tool_definitions']), 'structured_history': True, 'verified_resume': True}
+    if extra_tools:
+        result['frozen_tools'] = frozen_tools
+        result['extra_tools'] = extra_tools
     for key in ('reminder_step', 'lazy_hint_step', 'cwd_hint_step', 'checkpoint_step'):
         if type(saved.get(key)) is int:
             result[key] = saved[key]
@@ -860,6 +1016,9 @@ class TurnJob:
     relay_enabled: bool = False
     wait_cap: float | None = None
     search_cancelled: threading.Event | None = None
+    can_add_tools: bool = False
+    page_reader: str | None = None
+    pending_tools: list | None = None
 
 
 @dataclass
@@ -1267,10 +1426,16 @@ class TuiSupervisor:
             elif parked and not parked_side_query:
                 if parked['expires_at_ms'] <= time.time_ns() // 1_000_000:
                     raise InputError('gemini_pending_results_mismatch', diagnostic_code='agy_tui_history_unavailable')
-                if (generation < parked['credential_generation']
-                        or ('tools' in body or 'toolConfig' in body)
-                        and _digest(value['tool_definitions']) != _digest(parked['tool_definitions'])):
+                parked_frozen = _frozen_tools_from_parked(parked)
+                if generation < parked['credential_generation']:
                     raise InputError('gemini_pending_results_mismatch')
+                parked_delta = []
+                if 'tools' in body or 'toolConfig' in body:
+                    parked_delta = tui_caller_tools.monotonic_tool_delta(
+                        parked['tool_definitions'], value['tool_definitions'],
+                    )
+                    if parked_delta is None or (parked_delta and not tui_caller_tools.has_lazy_tools(parked_frozen)):
+                        raise InputError('gemini_pending_results_mismatch')
                 prefix = history[:parked['prefix_count']]
                 prefix_matches = (
                     _history_key(prefix) == parked['prefix_key']
@@ -1293,8 +1458,19 @@ class TuiSupervisor:
                             break
                 if receipt_contents is None:
                     raise InputError('agy_tui_history_mismatch', field='/body/contents')
-                _tool_results({**body, 'contents': receipt_contents}, prefix, parked['calls'], parked['model_key'])
-                value['tool_definitions'] = parked['tool_definitions']
+                parked_results, _ = _tool_results({**body, 'contents': receipt_contents}, prefix, parked['calls'], parked['model_key'])
+                if parked_delta:
+                    # 仅放行在 Messages 回包中带 tool_reference 发现证据的新增工具，防止无发现入口的新工具被静默隐藏。
+                    if (not value['messages_history']
+                            or not ({item['name'] for item in parked_delta} <= tui_caller_tools.tool_reference_names(parked_results))):
+                        raise InputError('gemini_pending_results_mismatch')
+                if not ('tools' in body or 'toolConfig' in body) or not parked_delta:
+                    value['tool_definitions'] = parked['tool_definitions']
+                frozen_names = {item['name'] for item in parked_frozen}
+                extra_after_park = [item for item in value['tool_definitions'] if item['name'] not in frozen_names]
+                if extra_after_park:
+                    value['frozen_tools'] = parked_frozen
+                    value['extra_tools'] = extra_after_park
                 point = previous.get('restart')
                 if (not value.get('restart_from')
                         and _valid_restart(point, scope, chosen[2], value['environment_generation'])):
@@ -1314,6 +1490,12 @@ class TuiSupervisor:
                         home, previous.get('session'), previous.get('step'), interactive.AGENT_NAME)
                 # 旧检查点缺少证据时仍保留原会话与缓存，只有已知冻结为关闭时才迁移。
                 value['mcp_upgrade'] = inherit_mcp is False
+                if not value['mcp_upgrade']:
+                    # 同代普通 ready 重启（空闲驱逐、压缩阈值变更或影子退役后重建）同步还原首轮冻结工具集，防止前缀失配。
+                    ready_split = _split_frozen_tools(previous, value['tool_definitions'])
+                    if ready_split is not None and ready_split[1]:
+                        value['frozen_tools'], value['extra_tools'] = ready_split
+                        value['tool_definitions'] = [*ready_split[0], *ready_split[1]]
             value['previous_inherit_mcp'] = inherit_mcp
             # 能力升级会创建新的原生 Agent。本轮使用已核对的当前设置，旧 Agent 摘要只约束恢复。
             pinned_prompt = (shadow_fork is not None
@@ -1949,6 +2131,11 @@ class TuiSupervisor:
                 continue
             # 原厂把 HOME 和工作目录写入系统词。影子轮沿用同一路径，公开检查点仍只读。
             shadow_checkpoint = {'phase': 'ready', 'session': session_id, 'step': step, 'workspace': workspace}
+            if value['tool_definitions']:
+                # 影子轮同步沿用主会话首轮冻结工具表，避免把热增工具写入 tools/list 破坏主会话前缀缓存。
+                shadow_split = _split_frozen_tools(candidate, value['tool_definitions'])
+                if shadow_split is not None and shadow_split[1]:
+                    shadow_checkpoint['frozen_tools'], shadow_checkpoint['extra_tools'] = shadow_split
             if type(inherit_mcp) is bool:
                 shadow_checkpoint['inherit_mcp'] = inherit_mcp
             if candidate.get('reminder_sha256') is not None:
@@ -2076,8 +2263,26 @@ class TuiSupervisor:
         key = _history_key(value['body']['contents'])
         if original.receipt[0] != key:
             raise InputError('gemini_pending_history_mismatch')
-        if ('tools' in value['body'] or 'toolConfig' in value['body']) and value['tool_definitions'] != original.value['tool_definitions']:
-            raise InputError('gemini_pending_results_mismatch')
+        frozen_tools = original.value.get('frozen_tools') or original.value['tool_definitions']
+        if 'tools' in value['body'] or 'toolConfig' in value['body']:
+            attach_delta = tui_caller_tools.monotonic_tool_delta(
+                original.value['tool_definitions'], value['tool_definitions'],
+            )
+            if (attach_delta is None
+                    or (attach_delta and (
+                        not original.can_add_tools
+                        or not value['messages_history']
+                        or not ({item['name'] for item in attach_delta} <= tui_caller_tools.tool_reference_names(original.receipt[1]))
+                        or (original.page_reader and any(item['name'] == original.page_reader for item in attach_delta))))):
+                raise InputError('gemini_pending_results_mismatch')
+            if (original.pending_tools is not None
+                    and not tui_caller_tools.same_tool_definitions(value['tool_definitions'], original.pending_tools)):
+                raise InputError('gemini_pending_results_mismatch')
+            # 始终按「原活跃顺序 + 新增增量」规范化 tool_definitions，确保与 actor.tools 及落盘 active_tool_names 一致。
+            value['tool_definitions'] = ([*original.value['tool_definitions'], *attach_delta]
+                                         if attach_delta else original.value['tool_definitions'])
+        else:
+            value['tool_definitions'] = original.pending_tools or original.value['tool_definitions']
         self._project_system(value, original.value['effective_progress_prompt'],
                              original.value['effective_subagent_prompt'])
         if (any(value[key] != original.value[key] for key in ('agent_system_sha256', 'reminder_sha256'))
@@ -2085,7 +2290,12 @@ class TuiSupervisor:
                 != original.value['system_prompt_policy'].get('user_reminder_index')):
             # 结果仍归属原已提交的模型轮，不能用不同指令领取原进程的结果。
             raise InputError('agy_tui_tool_system_prompt_changed')
-        value['tool_definitions'] = original.value['tool_definitions']
+        if frozen_tools:
+            value['frozen_tools'] = frozen_tools
+            frozen_set = {item['name'] for item in frozen_tools}
+            extra_list = [item for item in value['tool_definitions'] if item['name'] not in frozen_set]
+            if extra_list:
+                value['extra_tools'] = extra_list
         value['input_prefix'] = (len(value['body']['contents']), key)
         if not value['messages_history']:
             value['gemini_input_prefix'] = _parked_prefix_key(value['body']['contents'], messages=False)
@@ -2115,6 +2325,7 @@ class TuiSupervisor:
                 return
             key = _history_key(body['contents'])
             pending_media = None
+            pending_tools = None
             job_until = None
             job_cancelled = None
             with self.condition:
@@ -2146,6 +2357,9 @@ class TuiSupervisor:
                 elif job.receipt:
                     if job.receipt[0] != key:
                         raise InputError('gemini_pending_results_mismatch')
+                    if (('tools' in body or 'toolConfig' in body) and job.pending_tools is not None
+                            and not tui_caller_tools.same_tool_definitions(interactive.tool_definitions(body), job.pending_tools)):
+                        raise InputError('gemini_pending_results_mismatch')
                 else:
                     count, prefix_key = job.value['input_prefix']
                     prefix = body['contents'][:count]
@@ -2153,8 +2367,20 @@ class TuiSupervisor:
                     if prefix_key != _history_key(prefix):
                         raise InputError('gemini_pending_history_mismatch')
                     results, followup = _tool_results(body, prefix, job.calls, job.model_key, text_followup=job.text_followup)
-                    if ('tools' in body or 'toolConfig' in body) and interactive.tool_definitions(body) != job.value['tool_definitions']:
-                        raise InputError('gemini_pending_results_mismatch')
+                    if 'tools' in body or 'toolConfig' in body:
+                        incoming_tools = interactive.tool_definitions(body)
+                        delta = tui_caller_tools.monotonic_tool_delta(job.value['tool_definitions'], incoming_tools)
+                        if (delta is None
+                                or (delta and (
+                                    not job.can_add_tools
+                                    or not job.value.get('messages_history')
+                                    or not ({item['name'] for item in delta} <= tui_caller_tools.tool_reference_names(results))
+                                    or (job.page_reader and any(item['name'] == job.page_reader for item in delta))))):
+                            raise InputError('gemini_pending_results_mismatch')
+                        pending_tools = ([*job.value['tool_definitions'], *delta]
+                                         if delta else job.value['tool_definitions'])
+                    else:
+                        pending_tools = job.value['tool_definitions']
                     ordered = [{'id': call['id'], 'name': call['name'], 'response': result}
                                for call, result in zip(job.calls, results, strict=True)]
                     if followup:
@@ -2167,6 +2393,7 @@ class TuiSupervisor:
                         job_cancelled = job.cancelled
                     else:
                         job.receipt = (key, ordered)
+                        job.pending_tools = pending_tools
             if pending_media is not None:
                 extracted = tui_messages_history.extract_tool_result_media(
                     pending_media,
@@ -2200,6 +2427,7 @@ class TuiSupervisor:
                             raise InputError('gemini_pending_results_mismatch')
                     else:
                         job.receipt = (key, extracted)
+                        job.pending_tools = pending_tools
             self.emit('tools_finished', request_id, previous_request_id=previous)
         except Exception as error:
             self.emit('control_error', request_id,
@@ -2422,11 +2650,23 @@ class TuiSupervisor:
             restore = required_actor.interruption.active
         current = value
         def restart_point(session, step):
-            # 仅保存恢复坐标和契约摘要，凭据始终由新进程按当前准入重新创建。
-            return {'session': session, 'step': step, 'workspace': workspace,
-                    'origin': value.get('history_origin', folder.name), 'revision': chosen[2],
-                    'source_sha256': interactive.SOURCE_SHA,
-                    'generation': value['environment_generation'], 'tools': _digest(value['tool_definitions'])}
+            # 仅保存恢复坐标和契约摘要，凭据始终由新进程按当前准入重新创建；
+            # 使用工具循环最新轮 current 与冻结首轮表，保证重启/停放/影子克隆均能精确还原首轮 tools/list。
+            active_tools = current['tool_definitions']
+            actor_frozen = getattr(actor, 'frozen_tools', None)
+            frozen_tools = (actor_frozen if isinstance(actor_frozen, list) and actor_frozen
+                            else current.get('frozen_tools') or active_tools)
+            point = {'session': session, 'step': step, 'workspace': workspace,
+                     'origin': value.get('history_origin', folder.name), 'revision': chosen[2],
+                     'source_sha256': interactive.SOURCE_SHA,
+                     'generation': value['environment_generation'], 'tools': _digest(frozen_tools)}
+            if frozen_tools:
+                point['frozen_tool_names'] = [item['name'] for item in frozen_tools]
+                point['frozen_has_lazy'] = tui_caller_tools.has_lazy_tools(frozen_tools)
+            if len(active_tools) > len(frozen_tools):
+                point['active_tools'] = _digest(active_tools)
+                point['active_tool_names'] = [item['name'] for item in active_tools]
+            return point
 
         waiting_tools = False
         files = ExitStack()
@@ -2539,15 +2779,23 @@ class TuiSupervisor:
                         agent_options['native_history'] = native_history
                     elif legacy_history:
                         agent_options['history'] = value.pop('client_history', None)
+                    init_source = recovered or ready or {}
+                    init_frozen = init_source.get('frozen_tools') or value.get('frozen_tools') or value['tool_definitions']
+                    init_extra = init_source.get('extra_tools') or value.get('extra_tools') or ()
                     try:
                         actor = module.Conversation(image, native_root, value['credential_snapshot'], self.config['proxy_url'],
                             value['model'], ready, **agent_options,
-                            **({'tools': value['tool_definitions']} if value['tool_definitions'] else {}),
+                            **({'tools': init_frozen} if init_frozen else {}),
+                            **({'extra_tools': init_extra} if init_extra else {}),
                             **({'compact': compact} if compact else {}), **self._relay_options(module))
                     except Exception:
                         if diagnostic is not None and 'pre_write_stage' not in diagnostic.facts:
                             diagnostic.facts['pre_write_stage'] = 'spawn_worker'
                         raise
+                if actor is not None:
+                    actor_frozen = getattr(actor, 'frozen_tools', None)
+                    if isinstance(actor_frozen, list) and actor_frozen:
+                        value['frozen_tools'] = list(actor_frozen)
                 native_history = None
                 agent_options.clear()
                 if diagnostic is not None and getattr(module, 'AUTO_COMPACT', False):
@@ -2632,6 +2880,15 @@ class TuiSupervisor:
                 waiting_tools = True
                 current, until, results, diagnostic = follow(answer, actor)
                 waiting_tools = False
+                # 仅在跟随轮独占接管原活进程后热增单调扩展的工具白名单，再展开 ToolSearch tool_reference，
+                # 既避免 finish_tools 取消/停放前脏写白名单，又让展开后超 10KB 的 Schema 自动走 plan_steer 无损送达。
+                hot_delta = tui_caller_tools.monotonic_tool_delta(
+                    getattr(actor, 'tools', None) or [], current['tool_definitions'],
+                )
+                if hot_delta:
+                    actor.add_tools(hot_delta)
+                if current.get('messages_history') and results:
+                    results = tui_caller_tools.expand_tool_references(results, getattr(actor, 'caller', None))
                 # 必须读取本轮回填 `current` 带来的最新目录，缺省时沿用当前会话已生效目录或首轮目录。
                 active_cwd = current.get('client_cwd') or cwd_hint_cwd or value.get('client_cwd')
                 reinject_cwd = bool(
@@ -3074,6 +3331,9 @@ class TuiSupervisor:
                 model_turn = [{'role': 'model', 'parts': model_parts}]
                 original.model_key = _history_key(model_turn)
                 original.calls = calls
+                original.can_add_tools = getattr(actor, 'can_add_tools', False) is True
+                reader = getattr(actor, 'page_reader', None)
+                original.page_reader = reader if isinstance(reader, str) else None
                 names = {call['name'] for call in calls}
                 park_when_offered = bool(scope and value['messages_history'] and (
                     names == {'SubagentHandback'} or ({'Agent', 'WebFetch'} & names) and 'WebSearch' not in names
@@ -3143,10 +3403,15 @@ class TuiSupervisor:
                         original.park_requested = True
                         latest = self.refresh_snapshot if original.relay_enabled else None
                         park_expires = min(max(expires_at, latest['expires_at']) if latest else expires_at, cap_ms)
+                        actor_frozen = getattr(actor, 'frozen_tools', None)
+                        parked_frozen = (actor_frozen if isinstance(actor_frozen, list) and actor_frozen
+                                         else value.get('frozen_tools') or value['tool_definitions'])
                         parked_payload = {'prefix_count': prefix_count, 'prefix_key': prefix_key,
                             'calls': calls, 'model_key': original.model_key,
                             'tool_definitions': value['tool_definitions'], 'expires_at_ms': park_expires,
                             'credential_generation': generation}
+                        if parked_frozen:
+                            parked_payload['frozen_tool_names'] = [item['name'] for item in parked_frozen]
                         if not value['messages_history'] and value.get('gemini_input_prefix'):
                             parked_payload['gemini_prefix_key'] = value['gemini_input_prefix']
                         raise ParkToolTurn(parked_payload, park_key, gemini_park_key)
@@ -3400,6 +3665,8 @@ class TuiSupervisor:
                         recovered['source'] = (
                             'upgrade_tool' if source.name == 'upgrade.db' and saved.get('parked_tool')
                             else 'upgrade' if source.name == 'upgrade.db' else 'parked_tool')
+                        if recovered.get('frozen_tools'):
+                            value['tool_definitions'] = [*recovered['frozen_tools'], *(recovered.get('extra_tools') or [])]
                         value['recovered_ready'] = recovered
                     elif not staged:
                         bad_workspace = self.sessions / scope / 'workspaces' / recovered['workspace']
@@ -3414,8 +3681,15 @@ class TuiSupervisor:
                             raise InputError('agy_tui_external_history_unsupported')
                         if getattr(chosen[3], 'NATIVE_HISTORY', False):
                             reminder = (value['reminder_index'], value['reminder']) if value['history_reminder'] else None
+                            native_turns = (
+                                _expand_history_tool_references(
+                                    history, value['tool_definitions'], value.get('frozen_tools'),
+                                )
+                                if value['messages_history'] and value['tool_definitions']
+                                else history
+                            )
                             value['native_history'] = tui_history.native_history(
-                                history,
+                                native_turns,
                                 messages=value['messages_history'],
                                 reminder=reminder,
                                 pdf_budget=pdf_budget,
@@ -3504,12 +3778,17 @@ class TuiSupervisor:
                         local_rejection = InputError('stale_credential_generation')
                         return
                     retained = self.idle.get(scope)
+                    # 空闲复用仅接受与活进程当前活跃工具集合等价的声明（含首轮冻结与经 ToolSearch 已解锁工具，容忍顺序变化）；
+                    # 若新用户轮引入未经 tool_reference 发现的新增工具，安全退出复用并重新发现 tools/list，避免模型不可见。
+                    idle_tools_ok = bool(retained and tui_caller_tools.same_tool_definitions(
+                        getattr(retained.actor, 'tools', None) or [], value['tool_definitions'],
+                    ))
                     reusable = (retained and not mcp_upgrade and retained.revision == revision and retained.generation == generation
                                 and not value.get('recovered_ready')
                                 and value.get('native_history') is None
                                 and not value.get('cold_followup')
                                 and retained.expires_at > time.time_ns() // 1_000_000 and retained.actor.alive()
-                                and (getattr(retained.actor, 'tools', None) or []) == value['tool_definitions'])
+                                and idle_tools_ok)
                     if required_actor and (retained is not required_actor or not reusable):
                         local_rejection = InputError('agy_tui_session_uncertain')
                         return

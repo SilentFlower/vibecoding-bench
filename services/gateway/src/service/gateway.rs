@@ -1322,13 +1322,14 @@ impl GatewayService {
         self.reload_access_profile_config().await
     }
 
-    /// 将 2.1.352+ 代理/自定义 CA 客户端可能发出的 `/v1/messages/` 归一化为标准 `/v1/messages`。
+    /// 将 2.1.352+ 代理/自定义 CA 客户端可能发出的 `/v1/messages/` 与 `/v1/messages/count_tokens/`
+    /// 归一化为标准无尾斜杠路径。
     /// @param path 原始 HTTP 请求路径。@return 归一化后的路径。
     fn normalize_messages_path(path: &str) -> &str {
-        if path == "/v1/messages/" {
-            "/v1/messages"
-        } else {
-            path
+        match path {
+            "/v1/messages/" => "/v1/messages",
+            "/v1/messages/count_tokens/" => COUNT_TOKENS_PATH,
+            _ => path,
         }
     }
 
@@ -15193,7 +15194,7 @@ mod tests {
             for path in [
                 "/v1/messages/extra",
                 "/v1/messagesish",
-                "/v1/messages/count_tokens/",
+                "/v1/messages/count_tokens//",
                 "/v1/messages/count_tokens/extra",
                 "/mcp-registry/v0/servers",
                 "/api/eval/test",
@@ -18312,14 +18313,22 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
         };
         use crate::service::version_profile::default_profile;
 
-        // 1. 仅归一化精确 `/v1/messages/`，不误改子路径或双斜杠。
+        // 1. 仅归一化精确 `/v1/messages/` 与 `/v1/messages/count_tokens/`，不误改子路径或双斜杠。
         assert_eq!(GatewayService::normalize_messages_path("/v1/messages"), "/v1/messages");
         assert_eq!(GatewayService::normalize_messages_path("/v1/messages/"), "/v1/messages");
         assert_eq!(
             GatewayService::normalize_messages_path("/v1/messages/count_tokens"),
             "/v1/messages/count_tokens"
         );
+        assert_eq!(
+            GatewayService::normalize_messages_path("/v1/messages/count_tokens/"),
+            "/v1/messages/count_tokens"
+        );
         assert_eq!(GatewayService::normalize_messages_path("/v1/messages//"), "/v1/messages//");
+        assert_eq!(
+            GatewayService::normalize_messages_path("/v1/messages/count_tokens//"),
+            "/v1/messages/count_tokens//"
+        );
 
         // 2. 2.1.354 摘要清单包含全部已核验版本且互不重复（含概率返回建议模板）。
         assert_eq!(TITLE_SYSTEM_SHAS, &[TITLE_SYSTEM_SHA, TITLE_SYSTEM_SHA_2_1_354]);

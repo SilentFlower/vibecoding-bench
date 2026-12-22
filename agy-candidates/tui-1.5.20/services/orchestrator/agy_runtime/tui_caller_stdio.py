@@ -48,7 +48,39 @@ def serve(folder):
     by_name = {item['name']: item for item in tools}
     lazy_file = folder / 'lazy.json'
     lazy = set(json.loads(lazy_file.read_bytes())) if lazy_file.exists() else set()
+    extra_file = folder / 'extra_definitions.json'
+    extra_stamp = None
+    extra_by_name = {}
     output = Lock()
+
+    def lookup(name):
+        """查找首轮冻结工具或运行期原子热增的工具声明，未登记者返回 None。@param name wire 工具名。@return 工具声明或空。"""
+        nonlocal extra_stamp, extra_by_name
+        if not isinstance(name, str):
+            return None
+        found = by_name.get(name)
+        if found is not None:
+            return found
+        # 仅在首轮白名单未命中时检查原子替换后的 extra_definitions.json，避免影响常规热路径与冻结 tools/list。
+        try:
+            info = extra_file.stat()
+        except FileNotFoundError:
+            extra_stamp = None
+            extra_by_name = {}
+            return None
+        stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+        if stamp != extra_stamp:
+            try:
+                loaded = json.loads(extra_file.read_bytes())
+            except (OSError, ValueError):
+                return None
+            if isinstance(loaded, list):
+                extra_by_name = {
+                    item['name']: item for item in loaded
+                    if isinstance(item, dict) and isinstance(item.get('name'), str)
+                }
+                extra_stamp = stamp
+        return extra_by_name.get(name)
 
     def send(value):
         with output:
@@ -90,11 +122,11 @@ def serve(folder):
             result = {'resources': [{'uri': RESOURCE_PREFIX + name, 'name': name, 'mimeType': 'application/json'}
                                     for name in by_name if name in lazy]}
         elif (method == 'resources/read' and isinstance(uri := params.get('uri'), str)
-              and uri.startswith(RESOURCE_PREFIX) and (name := uri[len(RESOURCE_PREFIX):]) in by_name):
-            text = json.dumps(by_name[name], ensure_ascii=False, separators=(',', ':'))
+              and uri.startswith(RESOURCE_PREFIX) and (entry := lookup(uri[len(RESOURCE_PREFIX):])) is not None):
+            text = json.dumps(entry, ensure_ascii=False, separators=(',', ':'))
             result = {'contents': [{'uri': uri, 'mimeType': 'application/json', 'text': chunk}
                                    for chunk in _chunk_utf8(text, RESOURCE_CHUNK_BYTES)]}
-        elif (method == 'tools/call' and params.get('name') in by_name
+        elif (method == 'tools/call' and lookup(params.get('name')) is not None
               and (params.get('arguments') is None or isinstance(params['arguments'], dict))):
             Thread(target=call, args=(envelope, params), daemon=True).start()
             continue

@@ -100,21 +100,28 @@ fn token_budget_line(line: &str) -> bool {
         .is_some_and(token_count)
 }
 
-/// 将模型名、精确型号和可选知识截止时间作为一个完整的客户端声明处理。
+/// 将模型名、精确型号（含 2.1.354 短格式 `You are powered by the model <id>.`）和可选知识截止时间作为一个完整的客户端声明处理。
+/// @param line 不含换行符的单行正文。@return 命中客户端模型身份声明行时为真。
 fn model_identity_line(line: &str) -> bool {
-    let Some((name, detail)) = line
+    let Some(body) = line.strip_suffix('.') else {
+        return false;
+    };
+    if let Some((name, detail)) = body
         .strip_prefix("You are powered by the model named ")
-        .and_then(|line| line.split_once(". The exact model ID is "))
-    else {
-        return false;
-    };
-    let Some(detail) = detail.strip_suffix('.') else {
-        return false;
-    };
-    let model = detail
-        .split_once(". Assistant knowledge cutoff is ")
-        .map_or(detail, |(id, _)| id);
-    !name.is_empty() && !model.is_empty() && !model.contains(char::is_whitespace)
+        .and_then(|rest| rest.split_once(". The exact model ID is "))
+    {
+        let model = detail
+            .split_once(". Assistant knowledge cutoff is ")
+            .map_or(detail, |(id, _)| id);
+        return !name.is_empty() && !model.is_empty() && !model.contains(char::is_whitespace);
+    }
+    if let Some(detail) = body.strip_prefix("You are powered by the model ") {
+        let model = detail
+            .split_once(". Assistant knowledge cutoff is ")
+            .map_or(detail, |(id, _)| id);
+        return !model.is_empty() && !model.contains(char::is_whitespace);
+    }
+    false
 }
 
 /// AGY V2 默认省略的 Claude Code 专属内置辅助技能名称。
@@ -2149,5 +2156,51 @@ mod tests {
             let part = json!({"inlineData": {"mimeType": mime, "data": data}});
             assert!(response_text(&part).is_none());
         }
+    }
+
+    #[test]
+    fn short_model_identity_line_filters_only_valid_declarations() {
+        use std::borrow::Cow;
+        use crate::model::account::AgyClientExtensions;
+
+        assert!(super::model_identity_line("You are powered by the model gemini-4-neon."));
+        assert!(super::model_identity_line(
+            "You are powered by the model gemini-4-neon. Assistant knowledge cutoff is March 2026."
+        ));
+        assert!(super::model_identity_line(
+            "You are powered by the model named Claude Sonnet 4.5. The exact model ID is claude-sonnet-4-5. Assistant knowledge cutoff is July 2025."
+        ));
+        // 普通自然语言句子或缺少尾句号/空模型 ID 不得误滤。
+        assert!(!super::model_identity_line("You are powered by the model that the user selected."));
+        assert!(!super::model_identity_line("You are powered by the model ."));
+        assert!(!super::model_identity_line("You are powered by the model gemini-4-neon"));
+
+        let text = "You are powered by the model gemini-4-neon.\n\n保留的用户扩展上下文。";
+        let mut filtered: Vec<(bool, Cow<'_, str>)> = Vec::new();
+        super::append_extension_text(
+            text,
+            true,
+            AgyClientExtensions {
+                model_identity: false,
+                ..Default::default()
+            },
+            &mut filtered,
+        );
+        let joined_filtered: String = filtered.iter().map(|(_, s)| s.as_ref()).collect();
+        assert_eq!(joined_filtered.trim(), "保留的用户扩展上下文。");
+
+        let mut kept: Vec<(bool, Cow<'_, str>)> = Vec::new();
+        super::append_extension_text(
+            text,
+            true,
+            AgyClientExtensions {
+                model_identity: true,
+                ..Default::default()
+            },
+            &mut kept,
+        );
+        let joined_kept: String = kept.iter().map(|(_, s)| s.as_ref()).collect();
+        assert!(joined_kept.contains("You are powered by the model gemini-4-neon."));
+        assert!(joined_kept.contains("保留的用户扩展上下文。"));
     }
 }

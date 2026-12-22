@@ -11,11 +11,11 @@ from time import monotonic, sleep
 from uuid import UUID
 
 from . import tui_caller_stdio
-from .tool_schema import caller_arguments, mcp_declarations
+from .tool_schema import caller_arguments, extend_mcp_declarations, mcp_declarations
 from .contract import InputError
 from .gemini_contract import checked_fields, definitions
 from .headless_search import FRAME_LIMIT, _fields, _only
-from .tui_caller_stdio import SERVER, publish
+from .tui_caller_stdio import RESOURCE_PREFIX, SERVER, publish
 
 
 CALLER_DB_TIMEOUT = .1
@@ -35,6 +35,9 @@ EAGER_TOKEN_BUDGET = 17500
 EAGER_TOKEN_BUDGET_161 = 19000
 EAGER_OVERHEAD_BYTES = 300
 LAZY_OVERHEAD_BYTES = 60
+# Claude Code 2.1.354 的延迟工具占位符必须固定归入 Lazy：既不挤占 19,000 Eager 预算，
+# 又确保首轮即在原厂激活 call_mcp_tool / read_resource，为 ToolSearch 零缓存丢失热增铺平通道。
+ALWAYS_LAZY_TOOLS = frozenset(('DeferredToolPlaceholder',))
 CORE_EAGER_TOOLS = (
     'Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'LS',
     'Bash', 'PowerShell',
@@ -44,6 +47,8 @@ CORE_EAGER_TOOLS = (
     'NotebookEdit', 'LSP',
     'EnterPlanMode', 'ExitPlanMode', 'EnterWorktree', 'ExitWorktree',
     'Monitor',
+    'CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup',
+    'PushNotification', 'ReportFindings', 'Workflow', 'StructuredOutput',
 )
 
 
@@ -455,6 +460,7 @@ def eager_token_budget() -> int:
 def _select_eager(registered, names) -> frozenset[str]:
     priorities = {name: index for index, name in enumerate(CORE_EAGER_TOOLS)}
     costs = []
+    always_lazy = set()
     for item in registered:
         wire = item['name']
         original, _ = names[wire]
@@ -462,13 +468,17 @@ def _select_eager(registered, names) -> frozenset[str]:
         raw_bytes = len(f"{wire}\n{item.get('description', '')}\n{schema}".encode())
         eager_cost = (raw_bytes + EAGER_OVERHEAD_BYTES + 2) // 3
         lazy_cost = (len(wire.encode()) + LAZY_OVERHEAD_BYTES + 2) // 3
+        if original in ALWAYS_LAZY_TOOLS:
+            always_lazy.add(wire)
         costs.append((original.startswith('mcp__'), priorities.get(original, len(priorities)), eager_cost, lazy_cost, wire))
 
-    # 为所有工具预留名称占位，转为 eager 时只加计差额。
+    # 为所有工具预留名称占位，转为 eager 时只加计差额；强制 Lazy 占位符绝不转入 Eager。
     budget = eager_token_budget()
     used = sum(cost[3] for cost in costs)
     eager = set()
     for _, _, eager_cost, lazy_cost, wire in sorted(costs, key=lambda cost: cost[:3]):
+        if wire in always_lazy:
+            continue
         extra = eager_cost - lazy_cost
         if used + extra <= budget:
             eager.add(wire)
@@ -480,6 +490,205 @@ def has_lazy_tools(tools) -> bool:
     """判断本轮是否有工具需要按需加载。@param tools 调用方 MCP 声明。@return 是否超出全量预加载预算。"""
     registered, names = mcp_declarations(tools, max_name_length=64 - len(MCP_PREFIX))
     return len(_select_eager(registered, names)) < len(names)
+
+
+def monotonic_tool_delta(previous_tools, incoming_tools) -> list[dict] | None:
+    """判定入站工具声明相对于既有工具声明是否满足严格单调增量（旧工具集 ⊆ 新工具集且旧 Schema 未变）。
+    @param previous_tools 原工具声明列表。
+    @param incoming_tools 本轮入站工具声明列表。
+    @return 无变化返回 []，严格单调新增返回按入站顺序排列的新增工具列表；删除、修改、重名或空旧集扩容返回 None。
+    """
+    prev = previous_tools or []
+    inc = incoming_tools or []
+    if inc == prev:
+        return []
+    if not prev:
+        return None
+    prev_by_name = {}
+    for item in prev:
+        name = item.get('name') if isinstance(item, dict) else None
+        if not isinstance(name, str) or name in prev_by_name:
+            return None
+        prev_by_name[name] = item
+    inc_by_name = {}
+    for item in inc:
+        name = item.get('name') if isinstance(item, dict) else None
+        if not isinstance(name, str) or name in inc_by_name:
+            return None
+        inc_by_name[name] = item
+    if not (prev_by_name.keys() <= inc_by_name.keys()):
+        return None
+    for name, prev_def in prev_by_name.items():
+        if not _same_json(inc_by_name[name], prev_def):
+            return None
+    return [item for item in inc if item['name'] not in prev_by_name]
+
+
+def same_tool_definitions(first, second) -> bool:
+    """按工具名集合与规范化 JSON 判定两份工具声明列表是否等价（忽略排列顺序）。
+    @param first 第一份标准化工具声明列表。
+    @param second 第二份标准化工具声明列表。
+    @return 集合与全部 Schema 完全等价时返回 True。
+    """
+    left = first or []
+    right = second or []
+    if left == right:
+        return True
+    if len(left) != len(right):
+        return False
+    return monotonic_tool_delta(left, right) == []
+
+
+def tool_reference_names(results) -> set[str]:
+    """提取有序工具回包（或 Gemini functionResponse 列表）中全部 tool_reference 声明的工具名。
+    @param results 工具回填项列表，每项可为 {'response': ...} 或直接的 response 字典。
+    @return 引用到的去重工具名集合。
+    """
+    names = set()
+    if not results:
+        return names
+    for item in results:
+        resp = item.get('response') if isinstance(item, dict) and 'response' in item else item
+        items = resp.get('result') if isinstance(resp, dict) else None
+        if not isinstance(items, list):
+            continue
+        for block in items:
+            if (isinstance(block, dict) and block.get('type') == 'tool_reference'
+                    and isinstance(block.get('tool_name'), str) and block['tool_name']):
+                names.add(block['tool_name'])
+    return names
+
+
+def _make_reference_entry(item, original, wrapped, *, eager):
+    """构造单条 tool_reference 展开所需的元信息。@param item 原厂声明。@param original 原始工具名。
+    @param wrapped 是否因同名 toolSummary 包装参数。@param eager 是否为首轮 Eager 工具。@return 元信息字典。
+    """
+    return {
+        'wire': item['name'],
+        'original': original,
+        'wrapped': wrapped,
+        'eager': eager,
+        'description': item.get('description', ''),
+        'inputSchema': item['inputSchema'],
+    }
+
+
+def build_tool_reference_lookup(frozen_tools, extra_tools=()):
+    """基于首轮冻结工具集与热增工具集构造按原始工具名索引的展开查表（与 CallerTools wire 分配完全一致）。
+    @param frozen_tools 首轮冻结工具列表。
+    @param extra_tools 单调热增工具列表。
+    @return original_name -> 展开元信息字典。
+    """
+    if not frozen_tools:
+        return {}
+    registered, names = mcp_declarations(frozen_tools, max_name_length=64 - len(MCP_PREFIX))
+    eager = _select_eager(registered, names)
+    lookup = {}
+    for item in registered:
+        wire = item['name']
+        original, wrapped = names[wire]
+        lookup[original] = _make_reference_entry(item, original, wrapped, eager=wire in eager)
+    if extra_tools:
+        extra_registered, extra_names = extend_mcp_declarations(
+            names, extra_tools, max_name_length=64 - len(MCP_PREFIX),
+        )
+        for item in extra_registered:
+            wire = item['name']
+            original, wrapped = extra_names[wire]
+            lookup[original] = _make_reference_entry(item, original, wrapped, eager=False)
+    return lookup
+
+
+def _format_tool_reference(info) -> str:
+    """将单条已登记工具元信息格式化为供模型直接调用的 Schema 与调用指引文本。
+    @param info 工具展开元信息字典。@return 清晰纯文本块。
+    """
+    wire = info['wire']
+    original = info['original']
+    header = f'Tool: {original}' if wire == original else f'Tool: {original} (wire ToolName: "{wire}")'
+    if info['eager']:
+        invoke = (
+            f'Invoke via {MCP_PREFIX}{wire}(...) '
+            f'or call_mcp_tool(ServerName="{SERVER}", ToolName="{wire}", Arguments={{...}}).'
+        )
+    else:
+        invoke = (
+            f'Invoke via call_mcp_tool(ServerName="{SERVER}", ToolName="{wire}", Arguments={{...}}). '
+            f'You may also re-read its schema via read_resource(ServerName="{SERVER}", Uri="{RESOURCE_PREFIX}{wire}").'
+        )
+    lines = [header, invoke]
+    if info['wrapped']:
+        lines.append(
+            'Note: This tool defines a "toolSummary" parameter; '
+            'wrap all business parameters inside Arguments: {"arguments": {...}}.'
+        )
+    description = info.get('description')
+    if isinstance(description, str) and description:
+        lines.append(f'Description: {description}')
+    schema_text = json.dumps(info['inputSchema'], ensure_ascii=False, separators=(',', ':'))
+    lines.append(f'InputSchema: {schema_text}')
+    return '\n'.join(lines)
+
+
+def expand_response_tool_references(response, lookup):
+    """展开单笔 tool_result 响应中的 tool_reference 块，非 tool_reference 响应原样返回。
+    @param response 工具响应字典（如 {"result": [{"type": "tool_reference", "tool_name": "..."}]}）。
+    @param lookup 按原始工具名索引的元信息查表。
+    @return 展开后的新响应字典或原对象。
+    """
+    if not lookup or not isinstance(response, dict):
+        return response
+    items = response.get('result')
+    if not isinstance(items, list) or not any(
+            isinstance(block, dict) and block.get('type') == 'tool_reference'
+            and isinstance(block.get('tool_name'), str)
+            for block in items):
+        return response
+    sections = []
+    expanded = False
+    for block in items:
+        if (isinstance(block, dict) and block.get('type') == 'tool_reference'
+                and isinstance(block.get('tool_name'), str)):
+            info = lookup.get(block['tool_name'])
+            if info is not None:
+                sections.append(_format_tool_reference(info))
+                expanded = True
+                continue
+        elif isinstance(block, dict) and block.get('type') == 'text' and isinstance(block.get('text'), str):
+            sections.append(block['text'])
+            continue
+        sections.append(json.dumps(block, ensure_ascii=False, separators=(',', ':')))
+    if not expanded:
+        return response
+    # 使用纯文本 content 交付，避免二次 JSON 转义，且超过 10KB 时自然衔接 plan_steer 无损分片。
+    out = {'content': '\n\n'.join(sections)}
+    if response.get('is_error') is True:
+        out['is_error'] = True
+    return out
+
+
+def expand_tool_references(results, caller):
+    """对即将交付的有序工具回包列表按 CallerTools 白名单展开其中的 tool_reference 块。
+    @param results 有序工具回填列表。
+    @param caller 当前活进程的 CallerTools（含首轮冻结与热增白名单）。
+    @return 仅浅拷贝受影响条目的结果列表；无命中时返回原列表。
+    """
+    if not results or caller is None:
+        return results
+    lookup_fn = getattr(caller, 'tool_reference_lookup', None)
+    lookup = lookup_fn() if callable(lookup_fn) else None
+    if not isinstance(lookup, dict) or not lookup:
+        return results
+    changed = False
+    out = []
+    for item in results:
+        expanded = expand_response_tool_references(item.get('response'), lookup)
+        if expanded is not item.get('response'):
+            changed = True
+            out.append({**item, 'response': expanded})
+        else:
+            out.append(item)
+    return out if changed else results
 
 
 def _canonicalize_json(value):
@@ -825,39 +1034,80 @@ def internal_tools_completed(home: Path, session: str, step: int, following: int
 
 class CallerTools:
     """保管单个 PTY 的 stdio 信箱、模型调用批次及真实执行步。
-    @param folder 本会话根。@param tools 本轮工具声明。@return 当前 PTY 的调用方工具绑定。
+    @param folder 本会话根。@param tools 首轮冻结工具声明。@param extra_tools 恢复时预装的热增工具声明。
+    @return 当前 PTY 的调用方工具绑定。
     """
 
-    def __init__(self, folder, tools):
-        """准备一次进程私有目录。@param folder 本会话根。@param tools 标准声明。@return 无。"""
+    def __init__(self, folder, tools, *, extra_tools=()):
+        """准备一次进程私有目录。@param folder 本会话根。@param tools 首轮冻结声明。@param extra_tools 可选热增声明。@return 无。"""
         self.temp = TemporaryDirectory(dir=folder, prefix='caller-')
         self.folder = Path(self.temp.name)
         # CLI 按拼接了服务名的完整名称检查 64 字符上限。
         registered, self.names = mcp_declarations(tools, max_name_length=64 - len(MCP_PREFIX))
         self.eager = _select_eager(registered, self.names)
         self.lazy = frozenset(self.names) - self.eager
+        # 首轮 tools/list 永久冻结在 listed_names；configure 与 listed 就绪检查只遍历该集合，避免停放/重启等待热增工具超时。
+        self.listed_names = frozenset(self.eager | self.lazy)
+        self.can_add_tools = bool(self.lazy)
+        self.extra_registered = []
+        self._reference_lookup = {
+            self.names[item['name']][0]: _make_reference_entry(
+                item, self.names[item['name']][0], self.names[item['name']][1], eager=item['name'] in self.eager,
+            )
+            for item in registered
+        }
         publish(self.folder / 'definitions.json', registered)
         if self.lazy:
             publish(self.folder / 'lazy.json', sorted(self.lazy))
         self.handled = set()
         self.used_ids = set()
         self.batch = None
+        if extra_tools:
+            self.add_tools(extra_tools)
+
+    def tool_reference_lookup(self):
+        """返回按原始工具名索引的只读展开查表。@return original_name -> 展开元信息字典。"""
+        return self._reference_lookup
+
+    def add_tools(self, new_tools):
+        """在不改写冻结首轮 definitions.json 的前提下，原子热增可经 call_mcp_tool / read_resource 访问的工具白名单。
+        @param new_tools 经单调增量校验的新增标准 MCP 声明列表。
+        @return 本次新增的 wire 声明列表。
+        """
+        if not new_tools:
+            return []
+        if not self.can_add_tools:
+            raise InputError('gemini_pending_results_mismatch')
+        added_registered, added_names = extend_mcp_declarations(
+            self.names, new_tools, max_name_length=64 - len(MCP_PREFIX),
+        )
+        if not added_registered:
+            return []
+        self.names.update(added_names)
+        self.extra_registered.extend(added_registered)
+        for item in added_registered:
+            wire = item['name']
+            original, wrapped = added_names[wire]
+            self._reference_lookup[original] = _make_reference_entry(item, original, wrapped, eager=False)
+        publish(self.folder / 'extra_definitions.json', self.extra_registered)
+        return added_registered
 
     def configure(self, home, settings):
-        """安装固定 stdio 服务并仅放行列出的本地转发工具。@param home 原生 HOME。@param settings 原权限设置。@return 无。"""
+        """安装固定 stdio 服务并仅放行托管本地服务，内部白名单由私有脚本与监督器双层拦截。@param home 原生 HOME。@param settings 原权限设置。@return 无。"""
         config = home / '.gemini/config'
         config.mkdir(parents=True, exist_ok=True)
-        # 客户端声明只进入 MCP 列表。可执行文件、脚本、参数和权限规则均由适配包生成。
+        # 客户端声明只进入 MCP 列表。可执行文件、脚本、参数和权限规则均由适配包生成；
+        # mcp_config.json 仅写冻结的首轮 listed_names，配合服务级通配权限免审批放行经白名单核验的热增工具。
         server = {'command': sys.executable, 'args': ['-I', '-B', str(Path(tui_caller_stdio.__file__).resolve()), str(self.folder)],
-                  'tools': {name: {'eager': name in self.eager} for name in self.names}}
+                  'tools': {name: {'eager': name in self.eager} for name in self.listed_names}}
         publish(config / 'mcp_config.json', {'mcpServers': {SERVER: server}})
         settings['permissions'] = {'deny': [rule for rule in settings['permissions']['deny'] if rule != 'mcp(*)'],
-                                   'allow': ['mcp(' + SERVER + '/' + name + ')' for name in sorted(self.names)]}
+                                   'allow': ['mcp(' + SERVER + '/*)']}
 
     def listed(self, home):
-        """检查官方工具列表已落入本轮缓存。@param home 本轮 HOME。@return 是否已可提交输入。"""
+        """检查官方首轮工具列表已落入本轮缓存（绝不等待未进入 tools/list 的热增工具）。@param home 本轮 HOME。@return 是否已可提交输入。"""
         cached = home / '.gemini/antigravity-cli/mcp' / SERVER
-        return (self.folder / 'listed').is_file() and all((cached / (name + '.json')).is_file() for name in self.names)
+        return (self.folder / 'listed').is_file() and all((cached / (name + '.json')).is_file() for name in self.listed_names)
 
     def live_call(self, raw):
         """读取生成中已落库的首调用。@param raw 原生工具字段。@return 经本轮声明核对的完整调用或空。"""

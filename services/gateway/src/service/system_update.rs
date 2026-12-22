@@ -568,7 +568,10 @@ pub async fn middleware(mut request: Request, next: Next) -> Response {
     let inference = request.method() == Method::POST
         && (matches!(
             path,
-            "/v1/messages" | "/v1/messages/" | "/v1/messages/count_tokens"
+            "/v1/messages"
+                | "/v1/messages/"
+                | "/v1/messages/count_tokens"
+                | "/v1/messages/count_tokens/"
         )
             || path.strip_prefix("/v1beta/models/").is_some_and(|action| {
                 action.ends_with(":generateContent") || action.ends_with(":streamGenerateContent")

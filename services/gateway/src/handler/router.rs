@@ -344,6 +344,7 @@ pub fn build_router(
         .route("/v1beta/models", get(gemini::models))
         .route("/v1beta/models/:action", post(gemini::generate))
         .route("/v1/messages/count_tokens", post(gateway_count_tokens))
+        .route("/v1/messages/count_tokens/", post(gateway_count_tokens))
         .fallback(gateway_fallback)
         .layer(middleware::from_fn(system_update::middleware))
         .with_state(state)
@@ -6943,5 +6944,93 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
         }
+    }
+
+    /// 真实路由层同时受理 `/v1/messages/count_tokens` 与尾斜杠 `/v1/messages/count_tokens/`，返回 AGY 本地估算 200 而非误落入 fallback 503。
+    /// @return 无。
+    #[tokio::test]
+    async fn count_tokens_trailing_slash_routes_to_count_tokens_handler() {
+        let (app, gateway, settings_store, pool, _) = test_router_with_scheduling(true).await;
+        settings_store
+            .upsert_many(&HashMap::from([(
+                "allowed_claude_code_versions".into(),
+                "2.1.89-2.1.354".into(),
+            )]))
+            .await
+            .unwrap();
+        gateway.reload_access_policy().await.unwrap();
+        let (status, created) = account_admin_json(
+            &app,
+            Method::POST,
+            "/admin/accounts",
+            json!({"email":"agy-count-slash@example.invalid","setup_token":"synthetic"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_i64().unwrap();
+        let usage = json!({
+            "platform": "antigravity",
+            "capabilities": {
+                "source": "agy:1.6.1:native",
+                "model_mappings": {
+                    "gemini-4-neon": "MODEL_PLACEHOLDER_M325",
+                },
+            }
+        });
+        sqlx::query(
+            "UPDATE accounts SET platform='antigravity', auth_type='oauth', usage_data=$1 WHERE id=$2",
+        )
+        .bind(usage.to_string())
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO account_credential_states(account_id,generation,phase,updated_at_ms) VALUES($1,1,'ready',0)",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (status, tok) = account_admin_json(
+            &app,
+            Method::POST,
+            "/admin/tokens",
+            json!({"name": "count-slash-tok"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let key = tok["token"].as_str().unwrap().to_owned();
+
+        let payload = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "messages": [{"role": "user", "content": "统计 token 数量"}],
+        }))
+        .unwrap();
+        let mut counts = Vec::new();
+        for uri in ["/v1/messages/count_tokens", "/v1/messages/count_tokens/"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header("x-api-key", &key)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::USER_AGENT, "claude-code/2.1.354")
+                        .body(Body::from(payload.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+            let body: Value =
+                serde_json::from_slice(&body::to_bytes(resp.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            let input_tokens = body["input_tokens"].as_u64().unwrap();
+            assert!(input_tokens > 0, "uri={uri}");
+            counts.push(input_tokens);
+        }
+        assert_eq!(counts[0], counts[1]);
     }
 }

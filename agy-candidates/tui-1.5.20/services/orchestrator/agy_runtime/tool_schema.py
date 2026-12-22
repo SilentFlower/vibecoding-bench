@@ -204,6 +204,44 @@ def mcp_declarations(definitions, max_name_length=64):
     return registered, public
 
 
+def extend_mcp_declarations(existing_names, definitions, max_name_length=64):
+    """在冻结的首轮名称表基础上，仅对新增调用方工具分配不漂移、不碰撞的可逆 wire 名称与包装 Schema。
+    @param existing_names 既有 wire->(original, wrapped) 映射（绝不改写其已有条目）。
+    @param definitions 新增的标准化 MCP 工具声明列表。
+    @param max_name_length 留给 MCP 声明中工具名的最大长度。
+    @return (新增原厂声明列表, 新增 wire->(original, wrapped) 映射)。
+    """
+    occupied = set(existing_names)
+    existing_originals = {orig for orig, _ in existing_names.values()}
+    registered, added = [], {}
+    for tool in definitions:
+        name = tool['name']
+        if name in existing_originals:
+            continue
+        if len(name) <= max_name_length and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*', name) and name not in occupied:
+            wire = name
+        else:
+            base = 'fn_' + sha256(name.encode()).hexdigest()[:32]
+            wire = base
+            suffix = 0
+            while wire in occupied:
+                suffix += 1
+                wire = f'{base}_{suffix}'
+        occupied.add(wire)
+        existing_originals.add(name)
+        schema = tool['inputSchema']
+        wrapped = 'toolSummary' in schema.get('properties', {})
+        description = tool['description']
+        if name != wire:
+            description = '调用方工具 ' + name + '\n' + description
+        if wrapped:
+            # 与首轮注册保持同口径，嵌套业务对象保护同名 toolSummary 原值往返。
+            schema = _wrap_caller_schema(schema)
+        registered.append({**tool, 'name': wire, 'description': description, 'inputSchema': schema})
+        added[wire] = (name, wrapped)
+    return registered, added
+
+
 def caller_arguments(mapping, name, arguments):
     """还原原工具名和业务入参。@param mapping 本轮冻结名称表。@param name 原厂工具名。@param arguments 实收参数。@return 原名和原参数。"""
     original, wrapped = mapping[name]

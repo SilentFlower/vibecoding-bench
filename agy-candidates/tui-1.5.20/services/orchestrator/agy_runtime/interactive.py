@@ -2004,12 +2004,12 @@ class Conversation:
     last_delivery_steered = False
     last_delivery_reminder_steered = False
 
-    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, system='', history=None,
+    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, extra_tools=None, system='', history=None,
                  native_history=None, compact='', relay=None):
         """在原生目录新建或恢复进程。@param image 已验执行体。@param folder 原会话目录。
         @param snapshot 当前受管 AT。@param proxy 原账号代理。@param model 已选模型。
-        @param previous 已确认上轮坐标。@param tools 标准 MCP 声明。@param system 冻结系统文本。
-        @param history 旧适配器的调用方只读资料。@param native_history 新建会话使用的历史步骤及图片。
+        @param previous 已确认上轮坐标。@param tools 首轮冻结 MCP 声明。@param extra_tools 恢复时预装的热增声明。
+        @param system 冻结系统文本。@param history 旧适配器的调用方只读资料。@param native_history 新建会话使用的历史步骤及图片。
         @param compact 账号自动压缩阈值，空串沿用原厂默认。@param relay 监督器的受管刷新代理或空。@return 无。
         """
         if relay is not None:
@@ -2018,14 +2018,17 @@ class Conversation:
         self.trust = relay.ca_file if relay is not None else None
         self.proxy = proxy
         self.relay = relay
-        self.tools = tools or []
+        self.frozen_tools = list(tools or [])
+        self.extra_tools = list(extra_tools or [])
+        self.tools = [*self.frozen_tools, *self.extra_tools]
         self.importing = history is not None
         self.history = history or (tui_history.restore(folder, previous['client_history']) if previous and previous.get('client_history') else None)
         self.page_reader = self.history.reader if self.history else None
         if self.page_reader and any(item['name'] == self.page_reader for item in self.tools):
             raise InputError('agy_tui_history_mismatch')
-        declarations = [*self.tools, self.history.definition(self.page_reader)] if self.page_reader else self.tools
-        self.caller = CallerTools(folder, declarations) if declarations else None
+        declarations = [*self.frozen_tools, self.history.definition(self.page_reader)] if self.page_reader else self.frozen_tools
+        self.caller = CallerTools(folder, declarations, extra_tools=self.extra_tools) if declarations else None
+        self.can_add_tools = bool(self.caller and self.caller.can_add_tools)
         # 恢复会话时原厂保留创建时的 Agent 选项，不能从这一轮的声明推断已继承能力。
         self.inherit_mcp = previous.get('inherit_mcp') if previous else bool(declarations)
         self.planned_calls = None
@@ -2067,6 +2070,22 @@ class Conversation:
     def alive(self):
         """确认原厂进程仍存活。@return 原终端是否可复用。"""
         return not self.closed and self.terminal.process.poll() is None
+
+    def add_tools(self, delta):
+        """向当前活进程单调热增调用方工具白名单，不改动首轮冻结 tools/list。
+        @param delta 经单调增量校验的新增标准 MCP 声明列表。
+        @return 新增的 wire 声明列表。
+        """
+        if not delta:
+            return []
+        if not self.caller or not self.can_add_tools:
+            raise InputError('gemini_pending_results_mismatch')
+        if self.page_reader and any(item['name'] == self.page_reader for item in delta):
+            raise InputError('agy_tui_history_mismatch')
+        added = self.caller.add_tools(delta)
+        self.extra_tools.extend(delta)
+        self.tools.extend(delta)
+        return added
 
     def ask(self, prompt, until, cancelled, *, project=None, project_tool=None, before_write=None, images=(),
             allow_empty_suggestion=False, diagnostic=None, restart_image=None):
