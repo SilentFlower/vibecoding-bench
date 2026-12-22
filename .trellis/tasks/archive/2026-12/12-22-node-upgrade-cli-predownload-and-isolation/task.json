@@ -1,0 +1,8 @@
+{
+  "id": "12-22-node-upgrade-cli-predownload-and-isolation",
+  "name": "node-upgrade-cli-predownload-and-isolation",
+  "title": "节点升级前 CLI 预下载、账号恢复故障隔离与安装超时锁清理",
+  "status": "completed",
+  "createdAt": "2026-12-22",
+  "completedAt": "2026-12-22"
+}
