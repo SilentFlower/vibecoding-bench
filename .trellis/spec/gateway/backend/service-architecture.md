@@ -93,7 +93,7 @@ src/tlsfp/
 src/store/settings_store.rs     默认值常量
 src/store/db.rs                 首次插入默认值 / 旧值迁移
 src/handler/router.rs           GET/PUT 校验与 reload 调用
-src/service/gateway.rs          RwLock 缓存、reload_* 方法、热路径读取
+src/service/gateway.rs / gateway/config.rs  RwLock 缓存、reload_* 方法、热路径读取（`gateway/` 与 `gemini/` 子模块分别通过父入口 re-export 保持原路径不变）
 apps/web/src/api.ts                  前端类型或字段
 apps/web/src/components/Settings.vue 控件和文案
 ```

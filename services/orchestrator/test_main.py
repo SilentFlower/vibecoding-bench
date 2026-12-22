@@ -1113,7 +1113,8 @@ class ClaudeCodeVersionTests(unittest.TestCase):
             account,
             "claude-session",
         )
-        source = Path(main.__file__).read_text(encoding="utf-8")
+        import inspect
+        source = inspect.getsource(main.ContinueManager) + "\n" + inspect.getsource(main.continue_run_ws)
         self.assertIn(
             'claude --permission-mode \\"$CLAUDE_PERMISSION_MODE\\" ',
             source,

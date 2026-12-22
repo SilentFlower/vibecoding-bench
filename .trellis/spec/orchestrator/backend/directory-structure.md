@@ -41,7 +41,7 @@
 
 ## Examples
 
-- **典型资源 CRUD**:`services/orchestrator/main.py` 的 accounts 路由组(`create_account` / `list_accounts` / `delete_account`)是后端 REST 端点的标准范式
+- **典型资源 CRUD**:`services/orchestrator/main_routes_accounts.py`（由 `main.py` 统一导出注册）的 accounts 路由组(`create_account` / `list_accounts` / `delete_account`)是后端 REST 端点的标准范式；拆出的 `main_*.py` 必须保持在 `services/orchestrator/` 顶层以匹配 `images/v3/Dockerfile` 的 `COPY orchestrator/*.py ./` 白名单，并通过 `main_runtime_bridge.main_module()` 动态读取可变全局状态与测试 patch
 - **后台 run 调度**:`Scheduler._execute()` 展示了"DB 状态机 + 信号量 + 兜底清理"的写法
 - **PTY ↔ WebSocket 桥**:`login_ws()` 是异步双向流的范式参考
 - **正则解析外部数据**:`load_seed_topics()` + `_CAT_RE` / `_ITEM_RE` 是"用正则把 Markdown 当结构化 seed 数据读"的样例
