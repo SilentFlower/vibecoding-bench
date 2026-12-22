@@ -16,7 +16,7 @@ from source_layout import source_path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(source_path(ROOT, 'orchestrator')))
 from agy_artifact import REPO, prepare_registration
-from agy_auth import CANDIDATE_SHA256
+from agy_auth import CANDIDATE_161_SHA256
 import verify_agy_runtime as probe
 
 # 直接导入现役 V2 候选内核的提交校验函数，与离线探针真实运行的 V2 监督器保持一致。
@@ -150,7 +150,7 @@ class ProbeFailureTests(unittest.TestCase):
                 container.attach_socket.return_value = connection
                 ready_event = {
                     'type': 'supervisor_ready', 'backend': 'agy_tui', 'protocol_version': 2,
-                    'source_sha256': CANDIDATE_SHA256, 'adapter_revision': probe.V2_KERNEL,
+                    'source_sha256': CANDIDATE_161_SHA256, 'adapter_revision': probe.V2_KERNEL,
                     'agy_subagent_prompt_protocol': 1,
                     **{cap: True for cap in probe.REQUIRED_V2_CAPABILITIES},
                 }
@@ -169,7 +169,7 @@ class ProbeFailureTests(unittest.TestCase):
                     if value['type'] == 'status':
                         events.append({'type': 'status', 'request_id': value['request_id'], 'status': {
                             'state': 'ready', 'active': 0, 'workers': 0, 'retirable': True,
-                            'max_workers': 1, 'source_sha256': CANDIDATE_SHA256, 'adapter_revision': probe.V2_KERNEL,
+                            'max_workers': 1, 'source_sha256': CANDIDATE_161_SHA256, 'adapter_revision': probe.V2_KERNEL,
                         }})
                     elif value['type'] == 'submit':
                         validate_submission(value, {'account_id': 17, 'environment_id': 'synthetic-env', 'environment_generation': 2})
@@ -239,7 +239,7 @@ class ProbeFailureTests(unittest.TestCase):
         import docker
         base_ready = {
             'type': 'supervisor_ready', 'backend': 'agy_tui', 'protocol_version': 2,
-            'source_sha256': CANDIDATE_SHA256, 'adapter_revision': probe.V2_KERNEL,
+            'source_sha256': CANDIDATE_161_SHA256, 'adapter_revision': probe.V2_KERNEL,
             'agy_subagent_prompt_protocol': 1,
             **{cap: True for cap in probe.REQUIRED_V2_CAPABILITIES},
         }
@@ -278,7 +278,7 @@ class ProbeFailureTests(unittest.TestCase):
             if value['type'] == 'status':
                 events.append({'type': 'status', 'request_id': value['request_id'], 'status': {
                     'state': 'ready', 'active': 0, 'workers': 0, 'retirable': True,
-                    'max_workers': 1, 'source_sha256': CANDIDATE_SHA256, 'adapter_revision': probe.V2_KERNEL,
+                    'max_workers': 1, 'source_sha256': CANDIDATE_161_SHA256, 'adapter_revision': probe.V2_KERNEL,
                 }})
             elif value['type'] == 'submit':
                 if not value['body']:

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from account_runtime import AccountRuntime, derive_v3_fingerprint
-from agy_auth import CANDIDATE_LABEL, CANDIDATE_SHA256, LEGACY_SOURCE_SHA256
+from agy_auth import CANDIDATE_161_LABEL, CANDIDATE_161_SHA256, CANDIDATE_LABEL, CANDIDATE_SHA256, LEGACY_SOURCE_SHA256
 from agy_environment import BackgroundPreparationDeferred, background_wake, capture, lookup, lookup_environment, maintenance, quiesce, register, register_ready, sender_config, stop_environment, summary, transport
 from agy_kernel import activate, catalog, configured_paths, module_root, selection, stage, work_root
 from agy_tool_continuation import configured_binding, read_policy, save_policy
@@ -160,10 +160,13 @@ class AgyEnvironmentTests(unittest.TestCase):
 
     def test_finite_resources_stay_inside_original_total(self):
         """AGY物理进程上限沿账号并发，有限RAM不足在创建前拒绝。@return 无。"""
-        labels={'vibebench.agy-runtime-protocol':'1', CANDIDATE_LABEL:'agy,agy_tui'}
+        labels={'vibebench.agy-runtime-protocol':'1', CANDIDATE_161_LABEL:'agy_tui'}
         self.assertEqual(sender_config({'concurrency':1},{'mem':'4g'},labels)['max_workers'],1)
         self.assertEqual(sender_config({'concurrency':2},{'mem':'unlimited'},labels)['memory_mib'],0)
-        with self.assertRaisesRegex(ValueError, '1.5.20'):
+        with self.assertRaisesRegex(ValueError, '1.6.1'):
+            sender_config({'concurrency':1},{'mem':'4g'},
+                          {'vibebench.agy-runtime-protocol':'1', CANDIDATE_LABEL:'agy_tui'})
+        with self.assertRaisesRegex(ValueError, '1.6.1'):
             sender_config({'concurrency':1},{'mem':'4g'},
                           {'vibebench.agy-runtime-protocol':'1', 'vibebench.agy-runtime-source-sha256':LEGACY_SOURCE_SHA256})
         with self.assertRaises(ValueError):
@@ -202,15 +205,15 @@ class AgyEnvironmentTests(unittest.TestCase):
         config={'account_id':17,'platform':'antigravity','auth_type':'oauth','status':'active','concurrency':1,
             'proxy_url':'http://127.0.0.1:8888','credential_state':{'phase':'ready'}}
         labels={'vibebench.product':'v3','vibebench.role':'account','vibebench.release':'synthetic-release','vibebench.isolation-version':'2',
-            'vibebench.agy-runtime-protocol':'1', CANDIDATE_LABEL:'agy,agy_tui'}
+            'vibebench.agy-runtime-protocol':'1', CANDIDATE_161_LABEL:'agy_tui'}
         self.runtime.gateway._request.return_value=config
         self.runtime.client.images.get.return_value=SimpleNamespace(attrs={'Id':'synthetic-image','Config':{'Labels':labels}})
         binding={'account_id':17,'environment_id':row['environment_id'],'generation':1,'release_id':'synthetic-release',
             'endpoint':'http://synthetic:8091','secret':'synthetic-secret-at-least-32-bytes'}
         folder=self.runtime._root(row)/'runtime/sender';folder.mkdir(parents=True)
         identifier = 'a' * 64
-        metadata = {'backend': 'agy_tui', 'protocol_version': 2, 'source_version': '1.5.20',
-            'source_sha256': CANDIDATE_SHA256, 'files': {}}
+        metadata = {'backend': 'agy_tui', 'protocol_version': 2, 'source_version': '1.6.1',
+            'source_sha256': CANDIDATE_161_SHA256, 'files': {}}
         options = configured_paths(sender_config(config, json.loads(row['fingerprint_json']), labels), identifier, metadata, labels)
         atomic_json(folder/'sender.json',{'binding':binding,'agy':options,'proxy_source':config['proxy_url']})
         self.runtime._make_room=Mock();self.runtime._wait_network=Mock();self.runtime._sender_active=Mock(return_value=0)
@@ -257,8 +260,12 @@ class AgyEnvironmentTests(unittest.TestCase):
         v2_source.mkdir(parents=True)
         for name in ('__init__.py', 'adapter.py', 'interactive.py', 'storage.py', 'tui_catalog.py', 'tui_supervisor.py'):
             (v2_source / name).write_text('# 合成 V2 候选\n')
+        # 1.5.20 V2 候选同样被 stage 拦截退役；仅 1.6.1 V2 允许登记与激活。
         atomic_json(v2_source / 'adapter.json', {'backend': 'agy_tui'})
-        self.runtime.client.images.get.return_value.attrs = {'Config': {'Labels': {CANDIDATE_LABEL: 'agy_tui'}}}
+        with self.assertRaisesRegex(ValueError, '已退役'):
+            stage(v2_source, folder)
+        atomic_json(v2_source / 'adapter.json', {'backend': 'agy_tui', 'source_version': '1.6.1'})
+        self.runtime.client.images.get.return_value.attrs = {'Config': {'Labels': {CANDIDATE_161_LABEL: 'agy_tui'}}}
         candidate = stage(v2_source, folder)
         self.assertEqual(stage(v2_source, folder), candidate)
         self.assertEqual(catalog(self.runtime, first)['candidates'], [candidate])
@@ -359,7 +366,7 @@ class AgyEnvironmentTests(unittest.TestCase):
         from agy_kernel_release import PRESET_KERNELS
 
         k161 = PRESET_KERNELS['1.6.1-v2']
-        k1520 = PRESET_KERNELS['1.5.20-v2']
+        custom_kernel = 'c' * 64
         cfg_161 = {
             'account_id': 71, 'platform': 'antigravity', 'auth_type': 'oauth',
             'status': 'active', 'proxy_url': 'socks5://synthetic.test:1080',
@@ -378,16 +385,16 @@ class AgyEnvironmentTests(unittest.TestCase):
         prep.assert_called_once()
         self.assertEqual(selection(self.runtime, row), k161)
 
-        # 2. 若管理员后续切回 1.5.20-v2，再次调用 _apply_initial_preset 绝不反向覆写。
+        # 2. 若已存在显式启动选择，再次调用 _apply_initial_preset 绝不反向覆写。
         from agy_environment import _apply_initial_preset
         from agy_kernel import module_root
         from runtime_files import atomic_json
         atomic_json(self.runtime._root(row) / 'runtime/agy-kernel-startup.json', {
-            'account_id': 71, 'generation': 0, 'release': 'rel-161', 'module_root': module_root(k1520),
+            'account_id': 71, 'generation': 0, 'release': 'rel-161', 'module_root': module_root(custom_kernel),
         })
         with patch('agy_kernel.prepare_preset', side_effect=AssertionError('must not overwrite existing selection')):
             _apply_initial_preset(self.runtime, row, cfg_161)
-        self.assertEqual(selection(self.runtime, row), k1520)
+        self.assertEqual(selection(self.runtime, row), custom_kernel)
 
         # 3. 直接 register（模拟 agy_placement.py）或上次 register_ready 失败未写启动文件时，transport 在 selection 前补齐预设。
         cfg_72 = {**cfg_161, 'account_id': 72}
@@ -408,7 +415,7 @@ class AgyEnvironmentTests(unittest.TestCase):
         fake_image = SimpleNamespace(attrs={'Id': 'sha256:img', 'Config': {'Labels': {
             'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'rel-161',
             'vibebench.isolation-version': '2', 'vibebench.agy-runtime-protocol': '1',
-            'vibebench.agy-runtime-1520-candidates': 'agy_tui',
+            CANDIDATE_161_LABEL: 'agy_tui',
         }}})
         self.runtime.client.images.get.return_value = fake_image
         with patch('agy_kernel.prepare_preset', side_effect=fake_prepare) as prep2, \
@@ -419,6 +426,87 @@ class AgyEnvironmentTests(unittest.TestCase):
         prep2.assert_called_once()
         self.assertEqual(observed_selection['saved'], k161)
         self.assertEqual(selection(self.runtime, row72), k161)
+
+    def test_rolling_upgrade_keeps_transitional_1520_running_container_serving(self):
+        """P1-2：中央切至阶段 1 后，滚动升级授权（compatible_account_origin）下的旧 1.5.20 V2 运行容器继续不断流返回绑定；无过渡授权时强制收敛至 1.6.1。@return 无。"""
+        row = register(self.runtime, 81)
+        self.runtime._update(row, state='ready', generation=2, container_id='cli',
+                             network_container_id='network', sender_container_id='sender')
+        config = {'account_id': 81, 'platform': 'antigravity', 'auth_type': 'oauth', 'status': 'active',
+                  'concurrency': 1, 'proxy_url': 'http://127.0.0.1:8888', 'credential_state': {'phase': 'ready'}}
+        old_labels = {'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'old-release',
+                      'vibebench.isolation-version': '2', 'vibebench.agy-runtime-protocol': '1',
+                      CANDIDATE_LABEL: 'agy_tui'}
+        old_image = SimpleNamespace(attrs={'Id': 'sha256:old-1520-img', 'Config': {'Labels': old_labels}})
+        self.runtime.gateway._request.return_value = config
+        self.runtime.client.images.get.return_value = old_image
+
+        # 在盘面构造真实合法的历史 1.5.20-v2 登记目录与 sender.json（无 1.6.1 标签的旧镜像运行中）。
+        sender_dir = self.runtime._root(row) / 'runtime/sender'
+        kmeta = {'backend': 'agy_tui', 'protocol_version': 2, 'source_version': '1.5.20',
+                 'source_sha256': CANDIDATE_SHA256, 'files': {}}
+        kid = hashlib.sha256(json.dumps(kmeta, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        kdir = sender_dir / 'agy-kernels' / kid
+        kdir.mkdir(parents=True)
+        atomic_json(kdir / 'kernel.json', kmeta, 0o444)
+        binding = {'account_id': 81, 'environment_id': row['environment_id'], 'generation': 2,
+                   'release_id': 'old-release', 'endpoint': 'http://synthetic:8091',
+                   'secret': 'synthetic-secret-at-least-32-bytes'}
+        options = configured_paths(
+            sender_config(config, json.loads(row['fingerprint_json']), old_labels, allow_transitional_1520=True),
+            kid, kmeta, old_labels, allow_transitional_1520=True,
+        )
+        atomic_json(sender_dir / 'sender.json', {'binding': binding, 'agy': options, 'proxy_source': config['proxy_url']})
+        self.runtime._wait_network = Mock()
+        self.runtime._sender_active = Mock(return_value=0)
+        running_container = SimpleNamespace(status='running', attrs={'Image': 'sha256:old-1520-img'}, reload=lambda: None)
+
+        origin = {'release': 'old-release', 'image_id': 'sha256:old-1520-img'}
+        with patch('agy_environment.compatible_account_origin', return_value=origin), \
+                patch('agy_environment.role_release', return_value='old-release'), \
+                patch('agy_environment.role_container', return_value=running_container):
+            result = transport(self.runtime, 81, wake=True)
+        self.assertEqual(result['endpoint'], binding['endpoint'])
+        self.assertEqual(result['agy_request_backend'], 'agy_tui')
+
+        # 撤掉滚动过渡授权后，旧镜像 1.5.20 不再放行，直接按缺 1.6.1 能力拒绝。
+        with patch('agy_environment.compatible_account_origin', return_value=None), \
+                patch('agy_environment.configured_release', return_value='old-release'):
+            with self.assertRaisesRegex(ValueError, '1.6.1'):
+                transport(self.runtime, 81, wake=True)
+
+    def test_cross_binary_upgrade_physically_drops_1520_db_while_161_preserves_it(self):
+        """P2-2：受管升级交接（clear_work_copies upgrade=True）中 1.5.20 检查点不留旧 upgrade.db，1.6.1 检查点完整保留。@return 无。"""
+        import uuid
+        from agy_environment import clear_work_copies
+
+        row = register(self.runtime, 82)
+        self.runtime._update(row, generation=3)
+        row = lookup(self.runtime, 82)
+        sessions = self.runtime._root(row) / 'runtime/native/agy-tui-sessions'
+
+        def make_scope(rev_char: str, scope_char: str, source_sha: str | None) -> Path:
+            rev = rev_char * 64
+            scope = sessions / rev / (scope_char * 64)
+            sid = str(uuid.uuid4())
+            conv = scope / 'home/.gemini/antigravity-cli/conversations'
+            conv.mkdir(parents=True)
+            (conv / f'{sid}.db').write_bytes(b'sqlite-db-bytes')
+            point = {'generation': 3, 'revision': rev, 'session': sid, 'workspace': None}
+            if source_sha is not None:
+                point['source_sha256'] = source_sha
+            atomic_json(scope / 'session.json', {'phase': 'ready', 'restart': point})
+            return scope
+
+        scope_1520 = make_scope('1', 'a', CANDIDATE_SHA256)
+        scope_legacy_no_sha = make_scope('2', 'b', None)
+        scope_161 = make_scope('3', 'c', CANDIDATE_161_SHA256)
+
+        clear_work_copies(self.runtime, row, upgrade=True)
+        self.assertFalse((scope_1520 / 'upgrade.db').exists())
+        self.assertFalse((scope_legacy_no_sha / 'upgrade.db').exists())
+        self.assertTrue((scope_161 / 'upgrade.db').is_file())
+        self.assertEqual((scope_161 / 'upgrade.db').read_bytes(), b'sqlite-db-bytes')
 
 
 

@@ -930,7 +930,7 @@ async fn runtime_account_config(
             "request_backend":"agy159","credential_state":state.account_svc.agy_state(id).await?});
         if let Some(preset) = account.usage_data["initial_kernel_preset"]
             .as_str()
-            .filter(|value| matches!(*value, "1.5.20-v2" | "1.6.1-v2"))
+            .filter(|value| *value == "1.6.1-v2")
         {
             configuration["initial_kernel_preset"] = json!(preset);
         }
@@ -1458,10 +1458,10 @@ async fn create_account(
         return Err(AppError::BadRequest("AGY OAuth 选项仅适用于 AGY 账号".into()));
     }
     if let Some(preset) = req.agy_kernel_preset.as_deref()
-        && !matches!(preset, "1.5.20-v2" | "1.6.1-v2")
+        && preset != "1.6.1-v2"
     {
         return Err(AppError::BadRequest(
-            "初始请求内核预设仅支持 1.5.20-v2 或 1.6.1-v2".into(),
+            "初始请求内核预设仅支持 1.6.1-v2".into(),
         ));
     }
     if platform == "antigravity" && req.tui_cli_version.is_some() {
@@ -2718,10 +2718,10 @@ async fn oauth_generate_auth_url(
         return Err(AppError::BadRequest("此目标参数仅适用于 AGY 授权".into()));
     }
     if let Some(preset) = req.kernel_preset.as_deref()
-        && (!agy || req.account_id.is_some() || !matches!(preset, "1.5.20-v2" | "1.6.1-v2"))
+        && (!agy || req.account_id.is_some() || preset != "1.6.1-v2")
     {
         return Err(AppError::BadRequest(
-            "初始请求内核预设仅支持新建 AGY 账号的 1.5.20-v2 或 1.6.1-v2".into(),
+            "初始请求内核预设仅支持新建 AGY 账号的 1.6.1-v2".into(),
         ));
     }
     let mut reservation = if let Some(id) = req.account_id {
@@ -6853,7 +6853,7 @@ mod tests {
     async fn agy_oauth_kernel_preset_validation_and_runtime_config() {
         let (app, _, _, pool, _) = test_router_with_scheduling(true).await;
 
-        // 1. OAuth 生成链接路由校验 kernel_preset 仅允许新建 AGY 的 1.5.20-v2 / 1.6.1-v2。
+        // 1. OAuth 生成链接路由校验 kernel_preset 仅允许新建 AGY 的 1.6.1-v2（拒收已退役 1.5.20-v2 / 1.5.9）。
         for (path, payload) in [
             (
                 "/admin/oauth/generate-auth-url",
@@ -6862,6 +6862,10 @@ mod tests {
             (
                 "/admin/oauth/generate-auth-url",
                 json!({"platform": "antigravity", "account_id": 1, "kernel_preset": "1.6.1-v2"}),
+            ),
+            (
+                "/admin/oauth/generate-auth-url",
+                json!({"platform": "antigravity", "kernel_preset": "1.5.20-v2"}),
             ),
             (
                 "/admin/oauth/generate-auth-url",
@@ -6876,10 +6880,12 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "path={path}");
         }
 
-        // 2. 创建账号路由：非 AGY 账号拒收 agy_oauth_unified / agy_kernel_preset；AGY 账号拒收非法预设。
+        // 2. 创建账号路由：非 AGY 账号拒收 agy_oauth_unified / agy_kernel_preset；AGY 账号拒收已退役 1.5.20-v2 / 非法预设。
         for payload in [
             json!({"email": "cc-u@example.invalid", "setup_token": "synthetic", "agy_oauth_unified": true}),
             json!({"email": "cc-k@example.invalid", "setup_token": "synthetic", "agy_kernel_preset": "1.6.1-v2"}),
+            json!({"platform": "antigravity", "auth_type": "oauth", "email": "agy-1520@example.invalid",
+                   "access_token": "at", "refresh_token": "rt", "agy_kernel_preset": "1.5.20-v2"}),
             json!({"platform": "antigravity", "auth_type": "oauth", "email": "agy-bad@example.invalid",
                    "access_token": "at", "refresh_token": "rt", "agy_kernel_preset": "1.5.9"}),
         ] {

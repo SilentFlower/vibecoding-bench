@@ -301,12 +301,13 @@ class AgyMigrationTests(unittest.TestCase):
 
     def test_preflight_keeps_an_empty_target_projection_uninitialized(self):
         """目标预检只读制品和容量，首次导入初始化完整账本。@return 无。"""
+        from agy_auth import CANDIDATE_161_LABEL
         client = Mock()
         client.containers.list.return_value = []
         labels = {
             'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'fixture',
             'vibebench.isolation-version': '2', 'vibebench.agy-runtime-protocol': '1',
-            CANDIDATE_LABEL: 'agy_tui'}
+            CANDIDATE_161_LABEL: 'agy_tui'}
         client.images.get.return_value.attrs = {'Config': {'Labels': labels}}
         executor = SimpleNamespace(node_key='b' * 32, deployment='agy-test', data=self.root,
             local_runtime=None, client=client, _runtime=Mock(side_effect=AssertionError('预检提前创建投影')))
@@ -386,8 +387,8 @@ class AgyMigrationTests(unittest.TestCase):
             json={'operation_id': 'a' * 32, 'node_id': 2, 'revision': 1, 'version': '2.1.293'})
         self.assertEqual(resp.status_code, 409)
 
-        # 分别使用独立全新 operation_id 通过真实 HTTP 路由首次提交 1.5.20 与兼容 1.5.9，断言 202 且账本冻结对应版本。
-        for op_id, version in (('c' * 32, '1.5.20'), ('d' * 32, '1.5.9')):
+        # P1-1：分别使用独立全新 operation_id 通过真实 HTTP 路由首次提交现役 1.6.1 及兼容过渡 1.5.20 / 1.5.9，断言 202 且账本冻结对应版本。
+        for op_id, version in (('b' * 32, '1.6.1'), ('c' * 32, '1.5.20'), ('d' * 32, '1.5.9')):
             with self.subTest(version=version):
                 resp = client.post('/api/agy-accounts/7/node-migrations',
                     json={'operation_id': op_id, 'node_id': 2, 'revision': 1, 'version': version})
@@ -515,3 +516,32 @@ class AgyMigrationTests(unittest.TestCase):
             })
             placement.summary(row)
             self.assertEqual('1.6.1', observed_source_version(placement.runtime, row))
+
+    def test_coordinator_preflight_always_requires_161_even_for_1520_source(self) -> None:
+        """无论迁移源账号当前观测为 1.5.20 还是缺省，协调器 _preflight 均固定携带 kernel_source_version='1.6.1'。@return 无。"""
+        from agy_migration import AgyMigrationCoordinator
+
+        row = lookup(self.store, 7)
+        target = self.store.get(2)
+        config = {
+            'account_id': 7, 'platform': 'antigravity', 'auth_type': 'oauth',
+            'email': 'agy@example.test', 'proxy_url': 'socks5://proxy.example.test:1080',
+        }
+        coordinator = object.__new__(AgyMigrationCoordinator)
+        coordinator.runtime = SimpleNamespace(release_id='rel-1')
+        captured = []
+
+        def fake_command(target_id, action, payload):
+            captured.append((target_id, action, payload))
+            return {
+                'protocol': 1, 'node_key': target['node_key'], 'assignment_revision': 2,
+                'environment_id': row['environment_id'], 'generation': row['generation'],
+                'account_id': row['gateway_account_id'], 'phase': 'compatible', 'release': 'rel-1',
+            }
+
+        coordinator.io = SimpleNamespace(command=fake_command)
+        with patch('agy_migration.configured_release', return_value='rel-1'):
+            coordinator._preflight(target, row, 2, config)
+        self.assertEqual(1, len(captured))
+        self.assertEqual((2, 'preflight'), captured[0][:2])
+        self.assertEqual('1.6.1', captured[0][2]['kernel_source_version'])

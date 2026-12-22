@@ -237,10 +237,11 @@ def create_release(manifest_path: Path, policy_path: Path, output: Path, key: Pa
             identity = {'source': value[role]['content_sha256'], 'agy_auth': agy_asset}
             if candidate is not None:
                 identity['agy_native_candidate'] = candidate
-                # 登记包也随候选执行体进入账号镜像，配套变化需要选用新镜像。
-                identity['agy_registration_sha256'] = REGISTRATION_SHA256
             if candidate_161 is not None:
                 identity['agy_native_161_candidate'] = candidate_161
+            if candidate is not None or candidate_161 is not None:
+                # 登记包随现役候选执行体进入账号镜像，任一候选存在均须计入身份，确保阶段 2 纯 1.6.1 变更也能触发换版。
+                identity['agy_registration_sha256'] = REGISTRATION_SHA256
             value[role]['content_sha256'] = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     evidence = None
     if migration_evidence is not None:

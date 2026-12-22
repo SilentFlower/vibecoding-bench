@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::service::agy_contract::{
-    AgyOperation, AgySession, AgySubmission, AgyToolCompletion,
+    AgyOperation, AgySession, AgySubmission, AgyToolCompletion, is_active_tui_source,
 };
 use crate::service::runtime_transport::{SenderConfig, now_ms, read_config};
 
@@ -81,10 +81,10 @@ fn unavailable() -> AppError {
 fn controller_identity(config: &SenderConfig) -> Result<String, AppError> {
     let mut native = config.agy.as_ref().ok_or_else(unavailable)?.clone();
     native.validate()?;
-    if !native.is_tui() {
-        // 配置仍可用于状态核对、取消及原工具收口。validate() 已确保 1.5.9 仅允许协议 1，此处统一落实 V1 / 1.5.9 退役。
+    if !native.is_tui() || !is_active_tui_source(&native.source_sha256) {
+        // 配置仍可用于状态核对、取消及原工具收口。validate() 保留历史只读解析，此处统一落实 1.5.20 / V1 / 1.5.9 退役。
         return Err(AppError::TuiSenderUnavailable(
-            "AGY V1 / 1.5.9 请求内核已退役，请切换或重建为 1.5.20 V2".into(),
+            "AGY 1.5.20 / V1 / 1.5.9 请求内核已退役，请切换或重建为 1.6.1 V2".into(),
         ));
     }
     // 容量通过受信控制指令单独生效。池身份仍核对实际内核、代理和绑定。
@@ -921,11 +921,11 @@ impl AgyPool {
         let config = read_config(config_path)?;
         authorize(&config)?;
         let selected = config.agy.as_ref().ok_or_else(unavailable)?;
-        if selected.is_tui() {
+        if selected.is_tui() && is_active_tui_source(&selected.source_sha256) {
             return Err(AppError::Conflict("AGY V2 环境停止后可调整容量".into()));
         }
         Err(AppError::TuiSenderUnavailable(
-            "AGY V1 / 1.5.9 请求内核已退役，请切换或重建为 1.5.20 V2".into(),
+            "AGY 1.5.20 / V1 / 1.5.9 请求内核已退役，请切换或重建为 1.6.1 V2".into(),
         ))
     }
 
@@ -1016,7 +1016,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> IoResult<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::agy_contract::{AGY_CANDIDATE_SHA256, AGY_SOURCE_SHA256};
+    use crate::service::agy_contract::{AGY_161_SHA256, AGY_CANDIDATE_SHA256, AGY_SOURCE_SHA256};
     use axum::body::to_bytes;
     use scopeguard::guard;
     use std::env::temp_dir;
@@ -1081,14 +1081,14 @@ for line in sys.stdin:
                 "endpoint":"http://localhost:8091","secret":"synthetic-service-secret-32-bytes","release_id":"synthetic"},
             "proxy_url":"","allowed_origin":"https://cloudcode-pa.googleapis.com",
             "agy":{"protocol_version":2,"backend":"agy_tui","adapter_revision":revision,
-                "source_sha256":AGY_CANDIDATE_SHA256,
-                "binary_path":"/usr/local/bin/agy-1.5.20","module_root":root,"work_root":root.join("work"),
+                "source_sha256":AGY_161_SHA256,
+                "binary_path":"/usr/local/bin/agy-1.6.1","module_root":root,"work_root":root.join("work"),
                 "max_workers":1,"memory_mib":0}
         }))
         .unwrap()
     }
 
-    /// 核对发送器在派发前统一拦截 1.5.9 与 1.5.20-v1，同时保留历史 V1 配置只读解析能力。@return 无。
+    /// 核对发送器在派发前统一拦截 1.5.9、1.5.20-v1 与 1.5.20-v2，同时保留历史配置只读解析能力。@return 无。
     #[test]
     fn controller_identity_rejects_retired_v1_and_159_while_validate_reads_legacy() {
         let revision = "a".repeat(64);
@@ -1122,10 +1122,20 @@ for line in sys.stdin:
         let err_v1 = controller_identity(&retired_v1).unwrap_err();
         assert!(matches!(err_v1, AppError::TuiSenderUnavailable(ref msg) if msg.contains("已退役")));
 
-        let active_v2 = base(json!({
+        let retired_1520_v2 = base(json!({
             "protocol_version": 2, "backend": "agy_tui", "adapter_revision": revision,
             "source_sha256": AGY_CANDIDATE_SHA256,
             "binary_path": "/usr/local/bin/agy-1.5.20", "module_root": module_root,
+            "work_root": work_root, "max_workers": 1, "memory_mib": 0
+        }));
+        retired_1520_v2.agy.as_ref().unwrap().validate().unwrap();
+        let err_1520 = controller_identity(&retired_1520_v2).unwrap_err();
+        assert!(matches!(err_1520, AppError::TuiSenderUnavailable(ref msg) if msg.contains("已退役")));
+
+        let active_v2 = base(json!({
+            "protocol_version": 2, "backend": "agy_tui", "adapter_revision": revision,
+            "source_sha256": AGY_161_SHA256,
+            "binary_path": "/usr/local/bin/agy-1.6.1", "module_root": module_root,
             "work_root": work_root, "max_workers": 1, "memory_mib": 0
         }));
         active_v2.agy.as_ref().unwrap().validate().unwrap();
@@ -1158,7 +1168,8 @@ for line in sys.stdin:
             native.protocol_version = 2;
             native.backend = Some("agy_tui".into());
             native.adapter_revision = Some(revision.clone());
-            native.source_sha256 = AGY_CANDIDATE_SHA256.into();
+            native.source_sha256 = AGY_161_SHA256.into();
+            native.binary_path = "/usr/local/bin/agy-1.6.1".into();
             fs::write(
                 root.join("agy_runtime/tui_supervisor.py"),
                 r#"

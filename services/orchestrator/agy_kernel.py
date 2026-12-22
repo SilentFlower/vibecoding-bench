@@ -17,8 +17,9 @@ from threading import Event, Thread
 
 from agy_auth import (
     ACTIVE_TUI_SOURCES, ACTIVE_TUI_SOURCES_BY_SHA256,
-    CANDIDATE_161_BINARY, CANDIDATE_161_BYTES, CANDIDATE_161_SHA256, CANDIDATE_161_VERSION,
+    CANDIDATE_161_BINARY, CANDIDATE_161_BYTES, CANDIDATE_161_LABEL, CANDIDATE_161_SHA256, CANDIDATE_161_VERSION,
     CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_LABEL, CANDIDATE_SHA256, CANDIDATE_VERSION,
+    KNOWN_TUI_SOURCES,
     LEGACY_BINARY, LEGACY_SOURCE_BYTES, LEGACY_SOURCE_SHA256, LEGACY_SOURCE_VERSION, TUI_BACKEND,
 )
 from account_update_identity import configured_release
@@ -97,7 +98,7 @@ def _inventory(package, *, deployed=False):
                 or set(descriptor_data) - {'backend', 'source_version'}):
             raise ValueError('AGY V2 候选目录身份不符')
         tui_version = descriptor_data.get('source_version', CANDIDATE_VERSION)
-        if not isinstance(tui_version, str) or tui_version not in ACTIVE_TUI_SOURCES:
+        if not isinstance(tui_version, str) or tui_version not in KNOWN_TUI_SOURCES:
             raise ValueError('AGY V2 候选目录目标版本不受支持')
         required, entries = TUI_MODULES, [*modules, descriptor]
     else:
@@ -121,7 +122,7 @@ def _inventory(package, *, deployed=False):
             raise ValueError('候选内核缺少执行权限')
         files[path.relative_to(package).as_posix()] = _digest(path)
     if tui:
-        source_sha = ACTIVE_TUI_SOURCES[tui_version][0]
+        source_sha = KNOWN_TUI_SOURCES[tui_version][0]
         return {'backend': TUI_BACKEND, 'protocol_version': 2, 'source_version': tui_version,
                 'source_sha256': source_sha, 'files': files}
     admission = json.loads((resources / 'admission.json').read_bytes())
@@ -153,7 +154,7 @@ def _receipt(folder, *, verify=False):
         raise ValueError('候选内核摘要失配，请重新准备制品')
     if 'backend' in value:
         source_version = value.get('source_version')
-        expected_source = ACTIVE_TUI_SOURCES.get(source_version) if isinstance(source_version, str) else None
+        expected_source = KNOWN_TUI_SOURCES.get(source_version) if isinstance(source_version, str) else None
         if (set(value) != {'backend', 'protocol_version', 'source_version', 'source_sha256', 'files'}
                 or value['backend'] != TUI_BACKEND or type(value['protocol_version']) is not int
                 or value['protocol_version'] != 2 or expected_source is None
@@ -169,7 +170,7 @@ def _receipt(folder, *, verify=False):
 
 
 def _is_active_kernel(metadata: dict | None) -> bool:
-    """判断候选清单是否为现役 V2 请求内核（1.5.20 或 1.6.1）。@param metadata 候选清单。@return 现役 V2 时为真。"""
+    """判断候选清单是否为现役 V2 请求内核（1.6.1）。@param metadata 候选清单。@return 现役 1.6.1 V2 时为真。"""
     if not isinstance(metadata, dict):
         return False
     source = metadata.get('source_sha256')
@@ -271,12 +272,32 @@ def work_root(identifier: str | None) -> str:
     return '/native/agy/kernels/' + identifier if identifier else '/native/agy'
 
 
-def configured_paths(agy: dict, identifier: str | None, metadata: dict | None, labels: dict) -> dict:
-    """将登记版本绑定到发送器固定路径。@param agy 基础配置。@param identifier 登记摘要。@param metadata 已核对清单。@param labels 目标镜像标签。@return 同版发送配置。"""
-    if identifier is None or not _is_active_kernel(metadata):
+def configured_paths(agy: dict, identifier: str | None, metadata: dict | None, labels: dict, *,
+                     allow_transitional_1520: bool = False) -> dict:
+    """将登记版本绑定到发送器固定路径。
+    @param agy 基础配置。
+    @param identifier 登记摘要。
+    @param metadata 已核对清单。
+    @param labels 目标镜像标签。
+    @param allow_transitional_1520 仅滚动升级授权的运行中旧镜像容器过渡放行历史 1.5.20 V2。
+    @return 同版发送配置。
+    """
+    is_transitional = (
+        allow_transitional_1520
+        and identifier is not None
+        and isinstance(metadata, dict)
+        and metadata.get('backend') == TUI_BACKEND
+        and metadata.get('protocol_version') == 2
+        and metadata.get('source_version') == CANDIDATE_VERSION
+        and metadata.get('source_sha256') == CANDIDATE_SHA256
+    )
+    if identifier is None or (not _is_active_kernel(metadata) and not is_transitional):
         raise ValueError(RETIRED_KERNEL_ERROR)
     source = metadata['source_sha256']
-    version, _, binary_path, label = ACTIVE_TUI_SOURCES_BY_SHA256[source]
+    if is_transitional:
+        version, binary_path, label = CANDIDATE_VERSION, CANDIDATE_BINARY, CANDIDATE_LABEL
+    else:
+        version, _, binary_path, label = ACTIVE_TUI_SOURCES_BY_SHA256[source]
     backend = metadata.get('backend', 'agy')
     if backend not in (labels.get(label) or '').split(','):
         raise ValueError(f'目标发送器镜像未声明所选 {version} 内核能力')
@@ -408,7 +429,7 @@ def _read_registration(runtime, image) -> bytes:
         try:
             stream, info = container.get_archive(REGISTRATION_IMAGE_PATH)
         except NotFound:
-            raise ValueError('账号环境的发行镜像缺少 1.5.20 内核配套') from None
+            raise ValueError('账号环境的发行镜像缺少 1.6.1 内核配套') from None
         with closing(stream):
             if info.get('size') != REGISTRATION_BYTES or info.get('linkTarget'):
                 raise ValueError('账号镜像的内核归档长度或文件类型失配')
@@ -505,9 +526,9 @@ def request_kernel(runtime, row: dict, image, identifier: str | None, *, verify:
         if _is_active_kernel(metadata):
             return identifier, metadata
     labels = image.attrs['Config'].get('Labels') or {}
-    if TUI_BACKEND not in (labels.get(CANDIDATE_LABEL) or '').split(','):
-        raise ValueError('目标发送器镜像缺少默认 1.5.20 V2 内核能力')
-    # 旧选择可用于账本对账。只从目标镜像准备现役默认配套。
+    if TUI_BACKEND not in (labels.get(CANDIDATE_161_LABEL) or '').split(','):
+        raise ValueError('目标发送器镜像缺少默认 1.6.1 V2 内核能力')
+    # 旧选择可用于账本对账。只从目标镜像准备现役默认配套（1.6.1-v2）。
     _prepare_registered_kernel(runtime, row, image, DEFAULT_KERNEL)
     return DEFAULT_KERNEL, candidate_receipt(root, DEFAULT_KERNEL)
 

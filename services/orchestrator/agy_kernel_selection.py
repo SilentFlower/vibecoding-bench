@@ -10,7 +10,7 @@ from docker.errors import DockerException
 from requests.exceptions import RequestException
 
 from account_update_identity import configured_release
-from agy_auth import ACTIVE_TUI_SOURCES
+from agy_auth import KNOWN_TUI_SOURCES
 from agy_environment import lookup_environment
 from agy_kernel import IDENTIFIER, KernelBusy, force_switch_lease, recover_switch_lease, switch_lease
 from agy_kernel_release import PRESET_KERNELS, RETIRED_KERNEL_ERROR, RETIRED_PRESETS
@@ -39,7 +39,7 @@ def record_observed_source_version(runtime, row: dict, source_version: str | Non
     @param source_version 已核验的原生版本（如 1.5.20 / 1.6.1）。
     @return 无。
     """
-    if source_version not in ACTIVE_TUI_SOURCES:
+    if source_version not in KNOWN_TUI_SOURCES:
         return
     environment_id = row.get('environment_id')
     account_id = row.get('gateway_account_id')
@@ -68,7 +68,7 @@ def observed_source_version(runtime, row: dict) -> str | None:
         return None
     if (not isinstance(record, dict) or set(record) != {'account_id', 'environment_id', 'source_version'}
             or record['account_id'] != account_id or record['environment_id'] != environment_id
-            or record['source_version'] not in ACTIVE_TUI_SOURCES):
+            or record['source_version'] not in KNOWN_TUI_SOURCES):
         return None
     return record['source_version']
 

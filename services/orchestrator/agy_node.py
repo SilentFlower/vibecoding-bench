@@ -171,7 +171,11 @@ class AgyNode:
                 'vibebench.isolation-version': str(ISOLATION_VERSION)}.items()):
             raise ValueError('AGY 迁移目标镜像批次或能力不一致')
         if request.kernel_source_version is not None:
-            required_label = ACTIVE_TUI_SOURCES[request.kernel_source_version][3]
+            profile = ACTIVE_TUI_SOURCES.get(request.kernel_source_version)
+            if profile is None:
+                from agy_kernel_release import RETIRED_KERNEL_ERROR
+                raise ValueError(RETIRED_KERNEL_ERROR)
+            required_label = profile[3]
             if TUI_BACKEND not in (labels.get(required_label) or '').split(','):
                 raise ValueError(f'AGY 迁移目标镜像未声明所选 {request.kernel_source_version} 内核能力')
         fingerprint = json.loads(row['fingerprint_json'])

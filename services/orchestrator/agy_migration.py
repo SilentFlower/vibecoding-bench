@@ -42,8 +42,8 @@ class AgyMigrationCoordinator(MigrationCoordinator):
 
     def begin(self, account_id: int, request: MigrationStart) -> dict:
         """预检原身份、目标制品与资源，再登记迁移。@param account_id 网关账号。@param request 目标及分配。@return 原持久迁移。"""
-        # 首选现役 1.5.20，同时兼容升级过渡期未刷新旧前端页面提交的历史 1.5.9 占位版本。
-        if self.stopping.is_set() or request.version not in ('1.5.20', '1.5.9'):
+        # 首选现役 1.6.1，同时兼容升级过渡期未刷新旧前端页面提交的历史 1.5.20 / 1.5.9 占位版本。
+        if self.stopping.is_set() or request.version not in ('1.6.1', '1.5.20', '1.5.9'):
             raise ValueError('AGY 迁移服务或运行版本尚未就绪')
         try:
             existing = self.ledger.get(request.operation_id)
@@ -69,7 +69,7 @@ class AgyMigrationCoordinator(MigrationCoordinator):
             kernel_version = observed.get('kernel_source_version')
             if kernel_version:
                 record_observed_source_version(self.runtime, row, kernel_version)
-            self._preflight(target, row, request.revision + 1, configuration, kernel_source_version=kernel_version)
+            self._preflight(target, row, request.revision + 1, configuration)
             with self._guard(account_id) as (account, _):
                 execution = self._execution(account, request.version, source, target)
             execution['kernel'] = observed['kernel']
@@ -99,16 +99,14 @@ class AgyMigrationCoordinator(MigrationCoordinator):
         assignment = self.ledger.assignment(account['id'])
         self.placement.settle_capacity(row, assignment)
         target = self.service.store.get(migration['target_node_id'])
-        self._preflight(target, row, assignment['revision'] + 1, configuration,
-                        kernel_source_version=execution.get('kernel_source_version'))
+        self._preflight(target, row, assignment['revision'] + 1, configuration)
 
-    def _preflight(self, target, row, revision, configuration, *, kernel_source_version=None):
+    def _preflight(self, target, row, revision, configuration):
         scope = {'node_key': target['node_key'], 'assignment_revision': revision, 'environment_id': row['environment_id'],
             'generation': row['generation'], 'account_id': row['gateway_account_id']}
-        # 仅当源账号已选 1.6.1 时显式携带内核版本预检，1.5.20 保持省略以兼容旧版远端节点 Schema。
-        extra = {'kernel_source_version': kernel_source_version} if kernel_source_version == '1.6.1' else {}
+        # 1.5.20 退役后目标节点在导入收敛时统一要求 1.6.1 能力，预检固定校验 1.6.1。
         actual = self.io.command(target['id'], 'preflight', AgyPreparation(**scope, environment=row,
-            configuration=configuration, **extra).model_dump(exclude_none=True))
+            configuration=configuration, kernel_source_version='1.6.1').model_dump(exclude_none=True))
         self._receipt(actual, {'protocol': 1, **scope, 'phase': 'compatible',
             'release': configured_release(self.runtime)})
 

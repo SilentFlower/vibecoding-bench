@@ -51,9 +51,12 @@ _PLAN_PROMPT_PATTERN = re.compile(r'Enter plan number \(1-(\d+), or q to cancel\
 TTL_SECONDS = 1800
 USER_STATUS_RPC_BUDGET_SECONDS = 20.0
 
-ACTIVE_TUI_SOURCES = {
+KNOWN_TUI_SOURCES = {
     CANDIDATE_VERSION: (CANDIDATE_SHA256, CANDIDATE_BYTES, CANDIDATE_BINARY, CANDIDATE_LABEL),
     CANDIDATE_161_VERSION: (CANDIDATE_161_SHA256, CANDIDATE_161_BYTES, CANDIDATE_161_BINARY, CANDIDATE_161_LABEL),
+}
+ACTIVE_TUI_SOURCES = {
+    CANDIDATE_161_VERSION: KNOWN_TUI_SOURCES[CANDIDATE_161_VERSION],
 }
 ACTIVE_TUI_SOURCES_BY_SHA256 = {
     sha: (version, size, binary, label)
@@ -61,13 +64,14 @@ ACTIVE_TUI_SOURCES_BY_SHA256 = {
 }
 
 _KNOWN_AUTH_ASSETS = {
+    CANDIDATE_161_VERSION: (CANDIDATE_161_SHA256, CANDIDATE_161_BYTES),
     CANDIDATE_VERSION: (CANDIDATE_SHA256, CANDIDATE_BYTES),
     LEGACY_SOURCE_VERSION: (LEGACY_SOURCE_SHA256, LEGACY_SOURCE_BYTES),
 }
 
 
 def auth_asset_identity(value: dict | None) -> dict | None:
-    """核对构建清单中的授权制品身份，兼容读取现役 1.5.20 与历史 1.5.9 发行清单。
+    """核对构建清单中的授权制品身份，兼容读取 1.6.1、过渡 1.5.20 与历史 1.5.9 发行清单。
     @param value 制品记录或历史缺省。
     @return 已核验身份；未提供制品返回空。
     """
@@ -461,12 +465,11 @@ class AgyAuthManager:
     """使用私有操作目录和固定账号镜像管理原生进程。@param client Docker客户端。@param data 私有数据根。@param host_data 宿主挂载根。@param image 账号镜像。@param network 部署网络。"""
 
     def __init__(self, client, data: Path, host_data: Path, image: str, network: str, *,
-                 hostname_lookup=None, source_version_lookup=None):
-        """初始化授权适配。@param client Docker客户端。@param data 数据根。@param host_data 宿主根。@param image 镜像。@param network 网络。@param hostname_lookup 可选账号环境主机名查询回调。@param source_version_lookup 可选账号内核原生版本查询回调。@return 无。"""
+                 hostname_lookup=None):
+        """初始化授权适配。@param client Docker客户端。@param data 数据根。@param host_data 宿主根。@param image 镜像。@param network 网络。@param hostname_lookup 可选账号环境主机名查询回调。@return 无。"""
         self.client, self.data, self.host_data = client, data, host_data
         self.image, self.network = image, network
         self.hostname_lookup = hostname_lookup
-        self.source_version_lookup = source_version_lookup
         self.root = data / 'agy-auth'
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = self.root.lstat()
@@ -645,39 +648,25 @@ class AgyAuthManager:
         container.remove(force=True)
 
     def _resolve_source_version(self, state: dict, *, document: dict | None = None) -> str:
-        """解析本次管理操作应使用的原厂 CLI 版本。
-        Unified RT（unified=True）的刷新/导入固定由 1.6.1 执行（即使账号运行时已切回 1.5.20-v2）；
-        其余管理操作（含已有账号 OAuth 重授、查用量、查模型/核验、标准 consumer 刷新/导入）跟随账号当前生效内核版本，
-        已登记账号无法核实内核版本时直接 fail-closed 报错；新建账号缺省使用 1.5.20。
+        """返回管理链路统一使用的现役原厂 CLI 版本（1.6.1）。
+        1.5.20 退役后，所有管理操作（新建/重授 OAuth、查用量、查模型/核验、Unified 与存量标准 RT 刷新/导入）
+        均固定由 1.6.1 执行，存量非 Unified 凭据由双槽位逻辑无缝兼容。
         @param state 当前操作状态。
         @param document 可选待处理凭据文档。
-        @return 已核验的现役原生版本号。
+        @return 固定现役原生版本号 1.6.1。
         """
-        if state.get('kind') in ('refresh', 'import') and (
-                (document or {}).get('unified') is True or state.get('unified') is True):
-            return CANDIDATE_161_VERSION
-        pinned = state.get('source_version')
-        if isinstance(pinned, str) and pinned in ACTIVE_TUI_SOURCES:
-            return pinned
-        account_id = state.get('account_id')
-        if type(account_id) is int and account_id >= 1 and callable(self.source_version_lookup):
-            candidate = self.source_version_lookup(account_id)
-            if candidate is None:
-                return CANDIDATE_VERSION
-            if isinstance(candidate, str) and candidate in ACTIVE_TUI_SOURCES:
-                return candidate
-            raise ValueError('AGY 账号内核版本待核对')
-        return CANDIDATE_VERSION
+        return CANDIDATE_161_VERSION
 
     def _launch(self, folder: Path, state: dict, *, interactive: bool, document: dict | None = None, native_args: list[str] | None = None):
-        """按账号目标内核版本启动固定身份的原生进程，镜像标签及完整执行体均核验。"""
+        """按现役 1.6.1 固定身份启动原生管理进程，镜像标签及完整执行体均核验。"""
         source_version = self._resolve_source_version(state, document=document)
         expected_sha256, _, binary, required_label = ACTIVE_TUI_SOURCES[source_version]
         image = self.client.images.get(self.image)
         labels = image.labels or {}
-        # 核验目标版本所需的 agy_tui 能力标签与授权基础镜像身份，缺失直接拒绝。
+        # 核验目标版本所需的 agy_tui 能力标签与授权基础镜像身份，兼容阶段 1 过渡与阶段 2 纯 1.6.1 镜像，缺失直接拒绝。
         if (TUI_BACKEND not in (labels.get(required_label) or '').split(',')
-                or labels.get('vibebench.agy-auth-source-sha256') not in (CANDIDATE_SHA256, LEGACY_SOURCE_SHA256)):
+                or labels.get('vibebench.agy-auth-source-sha256') not in (
+                    CANDIDATE_161_SHA256, CANDIDATE_SHA256, LEGACY_SOURCE_SHA256)):
             raise ValueError('账号镜像尚未提供固定 AGY 授权能力')
         home, workspace = folder / 'home', folder / 'workspace'
         home.mkdir(mode=0o700, exist_ok=True)
@@ -685,11 +674,7 @@ class AgyAuthManager:
         account_id = state.get('account_id')
         self._seed_profile(home, account_id)
         if document is not None:
-            use_unified_slot = (
-                document.get('unified') is True
-                and source_version == CANDIDATE_161_VERSION
-                and state.get('kind') in ('refresh', 'import')
-            )
+            use_unified_slot = document.get('unified') is True and state.get('kind') in ('refresh', 'import')
             if use_unified_slot:
                 # 1.6.1 刷新 Unified RT 需要同时存在 -unified 凭据与 -unified-session 空标记文件。
                 atomic_json(home / UNIFIED_TOKEN_PATH, document)
@@ -727,8 +712,7 @@ class AgyAuthManager:
             extra['hostname'] = self._profile_hostname(account_id)
         command = list(native_args) if native_args is not None else ([] if interactive else ['--input-format', 'stream-json', '--output-format', 'stream-json'])
         # 1.6.1 引入 Shared Local Server，管理侧一次性容器显式禁用共享守护进程，确保单容器自然退出。
-        if source_version != CANDIDATE_VERSION:
-            command = ['--no-server', *command]
+        command = ['--no-server', *command]
         # 临时认证容器位于独立桥接 netns，开启 PMTU 黑洞探测（2）并关闭空闲慢启动重置（0）。
         container = self.client.containers.run(self.image, command,
             entrypoint=['python3', '-c', bootstrap, binary, expected_sha256], name=name,
@@ -795,33 +779,24 @@ class AgyAuthManager:
 
     def _start_authorization(self, folder: Path, state: dict) -> dict:
         """启动同一预占会话，整个调用保持操作锁。"""
-        selected = False
-        is_unified = state.get('source_version') == CANDIDATE_161_VERSION
         try:
-            if is_unified:
-                container = self._launch(folder, state, interactive=False, native_args=['login', '--no-browser'])
-            else:
-                container = self._launch(folder, state, interactive=True)
+            container = self._launch(folder, state, interactive=False, native_args=['login', '--no-browser'])
             deadline = time.monotonic() + 25
             while time.monotonic() < deadline:
                 screen = container.logs(tail=160).decode(errors='replace')[-131072:]
                 url = authorization_url(screen)
-                if url and (not is_unified or 'Paste the authorization code' in screen):
+                if url and 'Paste the authorization code' in screen:
                     state.update(phase='authorizing', auth_url=url)
                     atomic_json(folder / 'state.json', state)
                     return {'session_id': state['operation_id'], 'auth_url': url}
-                if is_unified:
-                    reload_fn = getattr(container, 'reload', None)
-                    if callable(reload_fn):
-                        try:
-                            reload_fn()
-                        except Exception:
-                            pass
-                    if getattr(container, 'status', None) == 'exited':
-                        break
-                elif not selected and 'Select login method:' in screen and '1. Google OAuth' in screen:
-                    self._send(container, b'\r')
-                    selected = True
+                reload_fn = getattr(container, 'reload', None)
+                if callable(reload_fn):
+                    try:
+                        reload_fn()
+                    except Exception:
+                        pass
+                if getattr(container, 'status', None) == 'exited':
+                    break
                 time.sleep(.1)
             raise ValueError('AGY 原生授权链接尚未就绪')
         except Exception:
@@ -923,9 +898,9 @@ class AgyAuthManager:
                     document['unified'] = is_unified
                     self._stop(state)
                     self._sync_profile(folder / 'home', state.get('account_id'))
-                    # 授权成功以同线路的已认证身份为准，目录由账号管理流程另行读取。
+                    # 授权成功以同线路的已认证身份为准，核验统一由现役 1.6.1 执行；目录由账号管理流程另行读取。
                     verified = self.verify(document, state['proxy_url'], identity_only=True,
-                        account_id=state.get('account_id'), source_version=source_version)
+                        account_id=state.get('account_id'), source_version=CANDIDATE_161_VERSION)
                     # 对账读取同一份核验回执，避免依赖重启后丢失的网关会话。
                     result = {'document': document, **verified, 'proxy_url': state['proxy_url']}
                     atomic_json(folder / 'result.json', result)
@@ -1051,7 +1026,7 @@ class AgyAuthManager:
             _check_quota_error(decoded.get('error'))
         return {
             'platform_quota': decode_cli_usage_quota(decoded, observed_at_ms),
-            'source_version': state.get('source_version') or CANDIDATE_VERSION,
+            'source_version': state.get('source_version') or CANDIDATE_161_VERSION,
             'source_observed_at_ms': observed_at_ms,
         }
 
@@ -1178,7 +1153,7 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
             except (ValueError, TypeError, KeyError):
                 # 缺失的枚举不能用模型名猜测，身份和额度仍采用各自已观测的数据。
                 mapping = {}
-        source_version = state.get('source_version') or '1.5.9'
+        source_version = state.get('source_version') or CANDIDATE_161_VERSION
         verified = {'email_address': email.strip(), 'source_version': source_version,
             'source_observed_at_ms': source_observed_at_ms, 'capabilities': {'source': f'agy:{source_version}:native',
             'observed_at_ms': observed_at_ms, 'models': names,
@@ -1458,8 +1433,9 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                     return self._retire_locked(folder, identity, account_id, generation)
                 document = native_document(self._read(token_file))
                 document['unified'] = is_unified
+                # 升级前残留的 1.5.20 授权对账沿原槽位读出凭据并保留 unified=False，核验统一交由现役 1.6.1 执行。
                 verified = self.verify(document, state['proxy_url'], identity_only=True,
-                    account_id=account_id, source_version=source_version)
+                    account_id=account_id, source_version=CANDIDATE_161_VERSION)
             outcome = {'document': document, **verified, 'proxy_url': state['proxy_url'], 'account_id': account_id,
                 'generation': generation, 'operation_id': identity}
             atomic_json(folder / 'result.json', outcome)

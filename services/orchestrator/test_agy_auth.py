@@ -381,7 +381,7 @@ class AgyAuthTests(unittest.TestCase):
     def test_refresh_proxy_only_retries_tunnel_before_release(self):
         """实际执行容器入口，检查握手重试、透传及交付后的断线保护。@return 无。"""
         self.client.images.get.return_value = SimpleNamespace(labels={
-            'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256, CANDIDATE_LABEL: 'agy_tui'})
+            'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256, CANDIDATE_161_LABEL: 'agy_tui'})
         calls, deliveries = [], []
 
         class Proxy(StreamRequestHandler):
@@ -504,7 +504,10 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
     def test_reserved_authorization_does_not_restart_or_revive_retired_id(self):
         """预占会话首开、重试与终止使用同一身份。@return 无。"""
         identity = 'c'*32
-        self.manager._launch = Mock(return_value=SimpleNamespace(logs=lambda **_: b'synthetic'))
+        self.manager._launch = Mock(return_value=SimpleNamespace(
+            logs=lambda **_: b'https://accounts.google.com/synthetic\nPaste the authorization code:\n',
+            status='running',
+        ))
         with patch('agy_auth.authorization_url', return_value='https://accounts.google.com/synthetic'):
             first = self.manager.start('', 1, 1, identity)
             self.assertEqual(identity, first['session_id'])
@@ -548,7 +551,7 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         self.assertEqual(result['proxy_url'], state['proxy_url'])
         expected_doc = {**document(), 'unified': False}
         self.manager.verify.assert_called_once_with(
-            expected_doc, state['proxy_url'], identity_only=True, account_id=1, source_version=CANDIDATE_VERSION)
+            expected_doc, state['proxy_url'], identity_only=True, account_id=1, source_version=CANDIDATE_161_VERSION)
         self.assertEqual(self.manager.exchange(identity, 'synthetic-code'), result)
         self.assertEqual(self.manager._send.call_count, 1)
         with self.assertRaises(ValueError): self.manager.exchange(identity, 'other-code')
@@ -627,7 +630,7 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         self.assertEqual('synthetic@example.test', result['email_address'])
         self.assertEqual(proxy, result['proxy_url'])
         self.manager.verify.assert_called_once_with(
-            {**document(), 'unified': False}, proxy, identity_only=True, account_id=1, source_version=CANDIDATE_VERSION)
+            {**document(), 'unified': False}, proxy, identity_only=True, account_id=1, source_version=CANDIDATE_161_VERSION)
         self.manager._send.assert_not_called()
         self.assertEqual(result, self.manager.recover(identity, 1, 1))
 
@@ -707,18 +710,18 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
     def test_launch_enables_tcp_mtu_probing_sysctl(self):
         """临时认证容器启动时开启 net.ipv4.tcp_mtu_probing=2 并关闭 tcp_slow_start_after_idle。@return 无。"""
         self.client.images.get.return_value = SimpleNamespace(
-            labels={'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256, CANDIDATE_LABEL: 'agy_tui'})
-        for interactive, native_args in ((True, None), (False, ['models'])):
+            labels={'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256, CANDIDATE_161_LABEL: 'agy_tui'})
+        for interactive, native_args in ((False, ['login', '--no-browser']), (False, ['models'])):
             with self.subTest(interactive=interactive, native_args=native_args):
                 self.client.containers.run.reset_mock()
-                identity = ('a' if interactive else 'b') * 32
+                identity = ('a' if native_args[0] == 'login' else 'b') * 32
                 folder = self.manager._folder(identity)
                 folder.mkdir(mode=0o700)
-                state = {'kind': 'authorization' if interactive else 'verification',
+                state = {'kind': 'authorization' if native_args[0] == 'login' else 'verification',
                     'operation_id': identity, 'created_at': time.time(),
                     'proxy_url': 'socks5h://synthetic.test:1080'}
                 self.manager._launch(folder, state, interactive=interactive,
-                    document=None if interactive else document(), native_args=native_args)
+                    document=None if native_args[0] == 'login' else document(), native_args=native_args)
                 self.client.containers.run.assert_called_once()
                 kwargs = self.client.containers.run.call_args.kwargs
                 self.assertEqual(
@@ -729,48 +732,63 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
                 self.assertEqual(['ALL'], kwargs.get('cap_drop'))
                 self.assertTrue(kwargs.get('read_only'))
 
-    def test_launch_uses_1520_candidate_for_all_operations_when_available(self):
-        """新 1.5.20 镜像与过渡期双内核镜像均统一走 1.5.20 执行体，缺失 agy_tui 标签的旧 1.5.9 镜像直接拒绝。@return 无。"""
-        for label_set in (
-            {'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256, CANDIDATE_LABEL: 'agy_tui'},
-            {'vibebench.agy-auth-source-sha256': LEGACY_SOURCE_SHA256, CANDIDATE_LABEL: 'agy,agy_tui'},
+    def test_launch_uses_161_candidate_for_all_operations_when_available(self):
+        """阶段 1 过渡镜像与阶段 2 纯 1.6.1 镜像均统一走 agy-1.6.1 + --no-server，缺失 1.6.1 标签的旧镜像直接拒绝。@return 无。"""
+        from agy_auth import auth_asset_identity
+
+        # auth_asset_identity 同步接受 1.6.1、过渡 1.5.20 与历史 1.5.9 清单。
+        for ver, size, sha in (
+            (CANDIDATE_161_VERSION, 369959912, CANDIDATE_161_SHA256),
+            (CANDIDATE_VERSION, 281662176, CANDIDATE_SHA256),
+            ('1.5.9', 265700040, LEGACY_SOURCE_SHA256),
+        ):
+            parsed = auth_asset_identity({'available': True, 'source_version': ver, 'bytes': size, 'sha256': sha})
+            self.assertEqual(ver, parsed['source_version'])
+
+        for prefix, label_set in (
+            ('a', {'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256, CANDIDATE_161_LABEL: 'agy_tui'}),
+            ('b', {'vibebench.agy-auth-source-sha256': CANDIDATE_161_SHA256, CANDIDATE_161_LABEL: 'agy_tui'}),
         ):
             self.client.images.get.return_value = SimpleNamespace(labels=label_set)
             cases = [
                 ('verification', False, None),
                 ('verification', False, ['models']),
-                ('authorization', True, None),
+                ('authorization', False, ['login', '--no-browser']),
                 ('refresh', False, ['models']),
                 ('import', False, ['models']),
             ]
             for idx, (kind, interactive, native_args) in enumerate(cases):
                 with self.subTest(labels=label_set, kind=kind, native_args=native_args):
                     self.client.containers.run.reset_mock()
-                    prefix = 'a' if label_set[CANDIDATE_LABEL] == 'agy_tui' else 'b'
                     identity = f'{prefix}{idx:x}' * 16
                     folder = self.manager._folder(identity)
                     folder.mkdir(mode=0o700, exist_ok=True)
                     state = {'kind': kind, 'operation_id': identity, 'created_at': time.time(), 'proxy_url': ''}
                     self.manager._launch(folder, state, interactive=interactive,
-                        document=None if interactive else document(), native_args=native_args)
+                        document=None if kind == 'authorization' else document(), native_args=native_args)
+                    cmd = self.client.containers.run.call_args.args[1]
                     entrypoint = self.client.containers.run.call_args.kwargs['entrypoint']
-                    self.assertEqual((CANDIDATE_BINARY, CANDIDATE_SHA256), (entrypoint[-2], entrypoint[-1]))
-                    self.assertEqual(CANDIDATE_VERSION, state['source_version'])
+                    self.assertEqual('--no-server', cmd[0])
+                    self.assertEqual((CANDIDATE_161_BINARY, CANDIDATE_161_SHA256), (entrypoint[-2], entrypoint[-1]))
+                    self.assertEqual(CANDIDATE_161_VERSION, state['source_version'])
 
-        # 仅含已退役 1.5.9 标签、缺少 agy_tui 能力的旧镜像不再回退 1.5.9，直接拒绝启动。
-        self.client.images.get.return_value = SimpleNamespace(
-            labels={'vibebench.agy-auth-source-sha256': LEGACY_SOURCE_SHA256})
-        for idx, (kind, interactive) in enumerate((('verification', False), ('authorization', True)), start=8):
-            with self.subTest(rejected_kind=kind):
-                self.client.containers.run.reset_mock()
-                identity = f'{idx:x}' * 32
-                folder = self.manager._folder(identity)
-                folder.mkdir(mode=0o700)
-                state = {'kind': kind, 'operation_id': identity, 'created_at': time.time(), 'proxy_url': ''}
-                with self.assertRaisesRegex(ValueError, '尚未提供固定 AGY 授权能力'):
-                    self.manager._launch(folder, state, interactive=interactive,
-                        document=None if interactive else document())
-                self.client.containers.run.assert_not_called()
+        # 仅含已退役 1.5.20 或 1.5.9 标签、缺少 1.6.1 能力的旧镜像直接拒绝启动。
+        for bad_labels in (
+            {'vibebench.agy-auth-source-sha256': LEGACY_SOURCE_SHA256},
+            {'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256, CANDIDATE_LABEL: 'agy_tui'},
+        ):
+            self.client.images.get.return_value = SimpleNamespace(labels=bad_labels)
+            for idx, (kind, interactive) in enumerate((('verification', False), ('authorization', False)), start=8):
+                with self.subTest(bad_labels=bad_labels, rejected_kind=kind):
+                    self.client.containers.run.reset_mock()
+                    identity = f'{idx:x}' * 32
+                    folder = self.manager._folder(identity)
+                    folder.mkdir(mode=0o700, exist_ok=True)
+                    state = {'kind': kind, 'operation_id': identity, 'created_at': time.time(), 'proxy_url': ''}
+                    with self.assertRaisesRegex(ValueError, '尚未提供固定 AGY 授权能力'):
+                        self.manager._launch(folder, state, interactive=interactive,
+                            document=None if kind == 'authorization' else document())
+                    self.client.containers.run.assert_not_called()
 
     def test_decode_quota_restores_proto3_zero_omission_for_model_quota_info(self):
         """单模型 QuotaInfo 的 proto3 省略零值应还原为 0.0，共享桶 oneof 缺失仍保持 None。@return 无。"""
@@ -801,7 +819,7 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         self.manager._stop = Mock()
         self.client.images.get.return_value = SimpleNamespace(labels={
             'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256,
-            CANDIDATE_LABEL: 'agy_tui',
+            CANDIDATE_161_LABEL: 'agy_tui',
         })
         cli_output = json.dumps({
             'conversation_id': '',
@@ -863,7 +881,7 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         # 每次仅起 1 个容器（无 models 二次容器），命令为原厂只读 /usage，无 CSRF 注入，主机名与环境一致
         self.assertEqual(2, len(seen_homes))
         for cmd, kwargs in seen_homes:
-            self.assertEqual(['-p', '/usage', '--output-format', 'json', '--print-timeout', '25s'], cmd)
+            self.assertEqual(['--no-server', '-p', '/usage', '--output-format', 'json', '--print-timeout', '25s'], cmd)
             self.assertEqual('agy-env-fixed-host', kwargs.get('hostname'))
             self.assertNotIn('ANTIGRAVITY_SERVER_CSRF_TOKEN', kwargs['environment'])
         # 持久骨架仅包含非敏感身份文件，绝不保存凭据 token
@@ -894,7 +912,10 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
 
     def test_quota_transport_failure_does_not_require_account_verification(self):
         """额度查询中的网络失败保留普通读取错误，避免持久化错误的验证提示。@return 无。"""
-        self.client.images.get.return_value = SimpleNamespace(labels={CANDIDATE_LABEL: 'agy,agy_tui'})
+        self.client.images.get.return_value = SimpleNamespace(labels={
+            'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256,
+            CANDIDATE_161_LABEL: 'agy_tui',
+        })
         for code in (0, 1):
             for cause in ('Get "https://www.googleapis.com/oauth2/v2/userinfo": Service Unavailable',
                           'Get "https://www.googleapis.com/oauth2/v2/userinfo": dial tcp: i/o timeout',
@@ -945,7 +966,7 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         self.manager._stop = Mock()
         self.client.images.get.return_value = SimpleNamespace(labels={
             'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256,
-            CANDIDATE_LABEL: 'agy_tui',
+            CANDIDATE_161_LABEL: 'agy_tui',
         })
         expected_url = 'https://accounts.google.com/v3/signin/continue?plt=SECRET'
         elig_out = json.dumps({
@@ -1094,12 +1115,10 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
                             and isinstance(node.exc.args[0].value, str)):
                         self.assertIn(node.exc.args[0].value, SAFE_ERROR_MESSAGES)
 
-    def test_management_operations_follow_account_kernel_while_oauth_stays_on_1520(self):
-        """1.6.1 账号的查用量、查模型/核验、令牌刷新、导入与已有账号 OAuth 重授均自动切至 agy-1.6.1，新建账号缺省 1.5.20。@return 无。"""
-        current_version = {'ver': CANDIDATE_161_VERSION}
+    def test_management_operations_and_oauth_unify_on_161(self):
+        """1.5.20 退役后，所有管理操作与新建/重授 OAuth 均统一走 agy-1.6.1 + --no-server。@return 无。"""
         manager = AgyAuthManager(
             self.client, self.data, self.data, 'synthetic-image', 'bridge',
-            source_version_lookup=lambda account_id: current_version['ver'] if account_id == 7 else CANDIDATE_VERSION,
         )
         manager._stop = Mock()
         dual_labels = {
@@ -1109,7 +1128,7 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         }
         self.client.images.get.return_value = SimpleNamespace(labels=dual_labels)
 
-        # 1. 1.6.1 账号的非 OAuth 操作（quota/verification/refresh/import）全部切至 agy-1.6.1 + --no-server。
+        # 1. 非 OAuth 操作（quota/verification/refresh/import）全部固定走 agy-1.6.1 + --no-server。
         for idx, (kind, interactive, native_args, expect_cmd) in enumerate((
             ('quota', False, ['-p', '/usage', '--output-format', 'json', '--print-timeout', '25s'],
              ['--no-server', '-p', '/usage', '--output-format', 'json', '--print-timeout', '25s']),
@@ -1135,34 +1154,22 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
                 self.assertEqual('off', kwargs['environment']['AGY_CLI_GRAPHICS'])
                 self.assertEqual(CANDIDATE_161_VERSION, state['source_version'])
 
-        # 2. 1.6.1 账号的 OAuth 重授也跟随切至 agy-1.6.1，以非 TTY login --no-browser 启动；
-        #    新建账号（account_id=None）未指定版本时仍默认 1.5.20。
-        self.client.containers.run.reset_mock()
-        auth_id = 'd' * 32
-        auth_folder = manager._folder(auth_id)
-        auth_folder.mkdir(mode=0o700)
-        auth_state = {'kind': 'authorization', 'operation_id': auth_id, 'account_id': 7,
-                      'created_at': time.time(), 'proxy_url': ''}
-        manager._launch(auth_folder, auth_state, interactive=False, native_args=['login', '--no-browser'])
-        self.assertEqual(['--no-server', 'login', '--no-browser'], self.client.containers.run.call_args.args[1])
-        auth_ep = self.client.containers.run.call_args.kwargs['entrypoint']
-        self.assertEqual((CANDIDATE_161_BINARY, CANDIDATE_161_SHA256), (auth_ep[-2], auth_ep[-1]))
-        self.assertFalse(self.client.containers.run.call_args.kwargs['tty'])
-        self.assertEqual(CANDIDATE_161_VERSION, auth_state['source_version'])
-
-        self.client.containers.run.reset_mock()
-        new_auth_id = 'b' * 32
-        new_auth_folder = manager._folder(new_auth_id)
-        new_auth_folder.mkdir(mode=0o700)
-        new_auth_state = {'kind': 'authorization', 'operation_id': new_auth_id, 'account_id': None,
+        # 2. 已有账号重授与新建账号（即使省略 source_version）均统一走 agy-1.6.1 非 TTY login --no-browser。
+        for aid, op_char in ((7, 'd'), (None, 'b')):
+            self.client.containers.run.reset_mock()
+            auth_id = op_char * 32
+            auth_folder = manager._folder(auth_id)
+            auth_folder.mkdir(mode=0o700)
+            auth_state = {'kind': 'authorization', 'operation_id': auth_id, 'account_id': aid,
                           'created_at': time.time(), 'proxy_url': ''}
-        manager._launch(new_auth_folder, new_auth_state, interactive=True)
-        self.assertEqual([], self.client.containers.run.call_args.args[1])
-        new_auth_ep = self.client.containers.run.call_args.kwargs['entrypoint']
-        self.assertEqual((CANDIDATE_BINARY, CANDIDATE_SHA256), (new_auth_ep[-2], new_auth_ep[-1]))
-        self.assertEqual(CANDIDATE_VERSION, new_auth_state['source_version'])
+            manager._launch(auth_folder, auth_state, interactive=False, native_args=['login', '--no-browser'])
+            self.assertEqual(['--no-server', 'login', '--no-browser'], self.client.containers.run.call_args.args[1])
+            auth_ep = self.client.containers.run.call_args.kwargs['entrypoint']
+            self.assertEqual((CANDIDATE_161_BINARY, CANDIDATE_161_SHA256), (auth_ep[-2], auth_ep[-1]))
+            self.assertFalse(self.client.containers.run.call_args.kwargs['tty'])
+            self.assertEqual(CANDIDATE_161_VERSION, auth_state['source_version'])
 
-        # 3. 镜像缺少 1.6.1 标签时对 1.6.1 账号直接 fail-closed 拒绝，绝不静默降级执行 1.5.20。
+        # 3. 镜像缺少 1.6.1 标签时直接 fail-closed 拒绝，绝不静默降级执行 1.5.20。
         self.client.images.get.return_value = SimpleNamespace(labels={
             'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256,
             CANDIDATE_LABEL: 'agy_tui',
@@ -1177,7 +1184,7 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
                             interactive=False, document=document(), native_args=['-p', '/usage'])
         self.client.containers.run.assert_not_called()
 
-        # 4. quota 返回当前执行的 source_version；verify 固定同版本拉取 models 并返回 agy:1.6.1:native。
+        # 4. quota 返回 1.6.1；verify 固定同版本拉取 models 并返回 agy:1.6.1:native。
         self.client.images.get.return_value = SimpleNamespace(labels=dual_labels)
         quota_driver = Mock()
         quota_driver.wait.return_value = {'StatusCode': 0}
@@ -1192,7 +1199,6 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         self.assertEqual(CANDIDATE_161_VERSION, quota_res['source_version'])
         self.assertEqual('ok', quota_res['platform_quota']['status'])
 
-        # 5. verify 执行期间即使回调切回 1.5.20，_model_names 仍锁定同一次 LS RPC 的 1.6.1 版本。
         launched_versions = []
         ls_driver = Mock()
         ls_driver.exec_run.side_effect = [
@@ -1212,13 +1218,11 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
             launched_versions.append((ep[-2], command))
             if 'models' in command:
                 return models_driver
-            # 模拟 LS 启动耗时晚于选核时刻，且在 verify 进入 _model_names 前内核回调被切换。
             time.sleep(0.02)
             home_host = Path(next(iter(kwargs['volumes'])))
             logs = home_host / '.gemini/antigravity-cli/log'
             logs.mkdir(parents=True, exist_ok=True)
             (logs / 'cli.log').write_text('Language server listening on random port at 23456 for HTTP\n')
-            current_version['ver'] = CANDIDATE_VERSION
             return ls_driver
 
         self.client.containers.run.side_effect = fake_run
@@ -1287,35 +1291,7 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
             server.shutdown()
             server.server_close()
 
-        # 2. 内核版本解析回调抛出异常时必须 fail-closed 上抛，且 refresh / prepare_import 尚未启动原厂写者时
-        #    不落盘 reconcile 残局，后续 recover-status 直接返回 not_started/retired 解除网关门禁。
-        broken_manager = AgyAuthManager(
-            self.client, self.data, self.data, 'synthetic-image', 'bridge',
-            source_version_lookup=Mock(side_effect=ValueError('AGY 账号内核版本待核对')),
-        )
-        broken_manager._stop = Mock()
-        with self.assertRaisesRegex(ValueError, 'AGY 账号内核版本待核对'):
-            broken_manager._resolve_source_version({'kind': 'quota', 'account_id': 7})
-        refresh_op = 'f' * 32
-        with self.assertRaisesRegex(ValueError, 'AGY 账号内核版本待核对'):
-            broken_manager.refresh(refresh_op, 7, 1, document(), '')
-        self.assertFalse(broken_manager._folder(refresh_op).exists())
-        recovered_refresh = broken_manager.handle('recover-status', {
-            'operation_id': refresh_op, 'account_id': 7, 'generation': 1,
-        })
-        self.assertEqual({'operation_id': refresh_op, 'account_id': 7, 'generation': 1,
-                          'phase': 'not_started', 'retired': True}, recovered_refresh)
-        import_op = '1' * 32
-        with self.assertRaisesRegex(ValueError, 'AGY 账号内核版本待核对'):
-            broken_manager.prepare_import(import_op, 7, 2, document(), '')
-        self.assertFalse(broken_manager._folder(import_op).exists())
-        recovered_import = broken_manager.handle('recover-status', {
-            'operation_id': import_op, 'account_id': 7, 'generation': 2,
-        })
-        self.assertEqual({'operation_id': import_op, 'account_id': 7, 'generation': 2,
-                          'phase': 'not_started', 'retired': True}, recovered_import)
-
-        # 3. GetUserStatus 卡顿超时必须受共享总预算封顶，避免 5×20s 突破网关 90s 管理超时。
+        # 2. GetUserStatus 卡顿超时必须受共享总预算封顶，避免 5×20s 突破网关 90s 管理超时。
         slow_calls = {'count': 0}
 
         class SlowHandler(BaseHTTPRequestHandler):
@@ -1378,10 +1354,8 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
             CANDIDATE_161_LABEL: 'agy_tui',
         }
         self.client.images.get.return_value = SimpleNamespace(labels=dual_labels)
-        current_version = {'ver': CANDIDATE_161_VERSION}
         manager = AgyAuthManager(
             self.client, self.data, self.data, 'synthetic-image', 'bridge',
-            source_version_lookup=lambda account_id: current_version['ver'] if account_id == 9 else CANDIDATE_VERSION,
         )
         manager._stop = Mock()
         manager.verify = Mock(return_value={'email_address': 'unified@example.test'})
@@ -1482,8 +1456,7 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         self.assertIs(True, retired_crash.get('retired'))
         self.assertEqual('retired', retired_crash.get('phase'))
 
-        # 4. 降级重授（账号切回 1.5.20）：正常 exchange 与重启后 recover 均显式输出 unified=False 以清标。
-        current_version['ver'] = CANDIDATE_VERSION
+        # 4. 升级前残留的 1.5.20 授权对账：按原 TOKEN_PATH 读出并保留 unified=False，核验交由现役 1.6.1 执行。
         down_op = '8' * 32
         down_folder = manager._folder(down_op)
         down_folder.mkdir(mode=0o700)
@@ -1497,26 +1470,25 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         manager.verify.reset_mock()
         recovered_down = manager.recover(down_op, 9, 11)
         self.assertIs(False, recovered_down['document']['unified'])
+        manager.verify.assert_called_once_with(
+            {**document('consumer-rt-down'), 'unified': False}, '', identity_only=True,
+            account_id=9, source_version=CANDIDATE_161_VERSION,
+        )
 
-        # 5. handle 校验：已有账号禁传 source_version；verify 仅新建且非 quota_only 允许 source_version；
-        #    start 版本解析失败时不创建操作目录。
+        # 5. handle 校验：已有账号禁传 source_version；已退役 1.5.20 禁传 source_version；verify 仅新建且非 quota_only 允许 1.6.1。
         with self.assertRaisesRegex(ValueError, 'AGY 管理输入无效'):
             manager.handle('start', {'proxy_url': '', 'account_id': 9, 'generation': 12, 'source_version': '1.6.1'})
+        with self.assertRaisesRegex(ValueError, 'AGY 管理输入无效'):
+            manager.handle('start', {'proxy_url': '', 'account_id': None, 'generation': None, 'source_version': '1.5.20'})
         with self.assertRaisesRegex(ValueError, 'AGY 管理输入无效'):
             manager.handle('verify', {'document': document(), 'proxy_url': '', 'account_id': 9, 'source_version': '1.6.1'})
         with self.assertRaisesRegex(ValueError, 'AGY 管理输入无效'):
             manager.handle('verify', {'document': document(), 'proxy_url': '', 'quota_only': True, 'source_version': '1.6.1'})
-        broken = AgyAuthManager(
-            self.client, self.data, self.data, 'synthetic-image', 'bridge',
-            source_version_lookup=Mock(side_effect=ValueError('AGY 账号内核版本待核对')),
-        )
-        broken_op = '7' * 32
-        with self.assertRaisesRegex(ValueError, 'AGY 账号内核版本待核对'):
-            broken.start('', 9, 12, broken_op)
-        self.assertFalse(broken._folder(broken_op).exists())
+        with self.assertRaisesRegex(ValueError, 'AGY 管理输入无效'):
+            manager.handle('verify', {'document': document(), 'proxy_url': '', 'source_version': '1.5.20'})
 
     def test_unified_rt_refresh_and_import_route_via_161_slot_even_on_1520_account(self):
-        """Unified RT 在 1.5.20 账号上刷新与导入仍固定走 agy-1.6.1 + -unified/-unified-session 槽位并保留 unified=True；标准 RT 在 1.6.1 账号走常规槽位。@return 无。"""
+        """Unified RT 刷新与导入走 agy-1.6.1 + -unified/-unified-session 槽位并保留 unified=True；存量标准 RT 走常规槽位无感刷新。@return 无。"""
         dual_labels = {
             'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256,
             CANDIDATE_LABEL: 'agy_tui',
@@ -1525,7 +1497,6 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         self.client.images.get.return_value = SimpleNamespace(labels=dual_labels)
         manager = AgyAuthManager(
             self.client, self.data, self.data, 'synthetic-image', 'bridge',
-            source_version_lookup=lambda account_id: CANDIDATE_VERSION if account_id == 15 else CANDIDATE_161_VERSION,
         )
         manager._stop = Mock()
         manager.verify = Mock(return_value={'email_address': 'u15@example.test'})

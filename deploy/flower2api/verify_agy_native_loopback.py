@@ -3797,7 +3797,7 @@ def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_g
     return {'first_output_status': 503, 'same_session_reply': True, 'old_receipt_retained': True,
             'concurrent_submissions': 1, 'old_tool_replay': 0, 'new_tool_and_following_reply': True,
             'native_history_in_first_request': True, 'live_tool_text_followup': True,
-            'cli': 'fixed_1.5.20', 'tool_boundary': 'fixture', **text_result, **portable, **hot}
+            'cli': 'fixed_1.6.1', 'tool_boundary': 'fixture', **text_result, **portable, **hot}
 
 
 EXECUTOR_RELAY_PROGRAM = r'''
@@ -3813,7 +3813,7 @@ expires_at = int(time.time() * 1000) + 75000
 snapshot = {'account_id': 1, 'credential_generation': 1, 'access_token': 'synthetic-at-1',
             'expires_at': expires_at, 'email': 'synthetic@example.test'}
 state['snapshot'] = snapshot
-image = os.open('/usr/local/bin/agy-1.5.20', os.O_RDONLY)
+image = os.open('/usr/local/bin/agy-1.6.1', os.O_RDONLY)
 folder = Path(tempfile.mkdtemp(prefix='executor-relay-', dir='/state'))
 actor = interactive.Conversation(image, folder, snapshot, 'http://127.0.0.1:19090', sys.argv[1], None, relay=relay)
 result = {}
@@ -3982,7 +3982,7 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
         'secret':SECRET,'release_id':'synthetic-release'},'proxy_url':'http://127.0.0.1:19090',
         'allowed_origin':'https://cloudcode-pa.googleapis.com','native_capture_dir':'/state/capture',
         'agy':{'protocol_version':registration['protocol_version'],'source_sha256':registration['source_sha256'],
-            'module_root':str(candidate),'binary_path':'/usr/local/bin/agy-1.5.20','work_root':'/native/agy/kernels/'+candidate.name,
+            'module_root':str(candidate),'binary_path':'/usr/local/bin/agy-1.6.1','work_root':'/native/agy/kernels/'+candidate.name,
             'max_workers':3 if live_capacity else 1,
             'memory_mib':1536 if (png or live_capacity or tool_history_timeout_recovery or executor_errors
                                   or Path('/opt/claude-code').is_file()) else 768}}

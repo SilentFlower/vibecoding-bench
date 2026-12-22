@@ -16,6 +16,7 @@ from system_update_contract import REPOSITORY, ReleaseRedirect, compatible_data,
 from native_sender import LEGACY_RECORD
 from runtime_names import image_reference, account_rebuild_required
 from agy_auth import (
+    CANDIDATE_161_BYTES, CANDIDATE_161_SHA256, CANDIDATE_161_VERSION,
     CANDIDATE_BYTES, CANDIDATE_SHA256, CANDIDATE_VERSION, LEGACY_SOURCE_BYTES, LEGACY_SOURCE_SHA256,
 )
 
@@ -66,20 +67,30 @@ class SystemReleaseTests(unittest.TestCase):
         self.assertTrue(account_rebuild_required(previous, legacy_release['account']))
 
     def test_agy_registration_change_selects_new_account_image(self) -> None:
-        """仅登记包变化时应选用新的账号镜像。@return 无。"""
-        build = copy.deepcopy(self.build)
-        asset = {'available': True, 'source_version': CANDIDATE_VERSION,
+        """仅登记包变化时，过渡清单与未来纯 1.6.1 清单均应选用新的账号镜像。@return 无。"""
+        asset_1520 = {'available': True, 'source_version': CANDIDATE_VERSION,
             'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
-        build['agy_auth'] = dict(asset)
-        build['agy_native_candidate'] = dict(asset)
-        self.manifest.write_text(json.dumps(build))
-        original = create_release(self.manifest, self.policy, self.root / 'original-registration',
-            self.key, [11, 1], '合成原内核登记包')
-        with patch('system_release.REGISTRATION_SHA256', 'a' * 64):
-            updated = create_release(self.manifest, self.policy, self.root / 'updated-registration',
-                self.key, [12, 1], '合成新内核登记包')
-        self.assertTrue(account_rebuild_required(original['account'], updated['account']))
-        self.assertEqual(original['control']['content_sha256'], updated['control']['content_sha256'])
+        asset_161 = {'available': True, 'source_version': CANDIDATE_161_VERSION,
+            'bytes': CANDIDATE_161_BYTES, 'sha256': CANDIDATE_161_SHA256}
+        cases = [
+            ('phase1-transitional', {'agy_auth': dict(asset_1520), 'agy_native_candidate': dict(asset_1520),
+                                     'agy_native_161_candidate': dict(asset_161)}),
+            ('phase2-pure-161', {'agy_auth': dict(asset_161), 'agy_native_161_candidate': dict(asset_161)}),
+        ]
+        for label, fields in cases:
+            with self.subTest(case=label):
+                build = copy.deepcopy(self.build)
+                build.pop('agy_native_candidate', None)
+                build.pop('agy_native_161_candidate', None)
+                build.update(fields)
+                self.manifest.write_text(json.dumps(build))
+                original = create_release(self.manifest, self.policy, self.root / f'original-{label}',
+                    self.key, [11, 1], f'合成原内核登记包-{label}')
+                with patch('system_release.REGISTRATION_SHA256', 'a' * 64):
+                    updated = create_release(self.manifest, self.policy, self.root / f'updated-{label}',
+                        self.key, [12, 1], f'合成新内核登记包-{label}')
+                self.assertTrue(account_rebuild_required(original['account'], updated['account']))
+                self.assertEqual(original['control']['content_sha256'], updated['control']['content_sha256'])
 
     def test_agy_asset_invalid_identity_blocks_release(self) -> None:
         """错误制品声明在签发前拒绝。@return 无。"""

@@ -96,7 +96,6 @@ const agyKernelDraft = ref<AgyKernelPreset>();
 const agyKernelReadError = ref('');
 const agyKernelLoading = ref(false);
 const agyKernelOptions = [
-  { value: '1.5.20-v2', label: '1.5.20 V2（交互终端）' },
   { value: '1.6.1-v2', label: '1.6.1 V2（交互终端）' },
 ] as const;
 const agyEditSelection = computed(() => agyEditor.value?.catalog.selection);
@@ -112,11 +111,17 @@ function agyPresetLabel(preset?: AgyKernelPreset | null): string {
 function agyKernelLabel(current?: AgyKernelIdentity | null): string {
   if (!current) return '待核对';
   if (current.source_version === '1.5.9') return '1.5.9（已退役）';
-  if (current.preset) return agyPresetLabel(current.preset);
+  if (current.preset) {
+    const active = agyKernelOptions.find(option => option.value === current.preset);
+    if (active) return active.label;
+  }
   if (!current.kernel) return '等待内核初始化';
   if (!current.source_version) return `待核对 · ${current.kernel?.slice(0, 12) ?? ''}`;
   if (current.backend !== 'agy_tui') {
     return `${current.source_version} V1（已退役） · ${current.kernel?.slice(0, 12) ?? ''}`;
+  }
+  if (current.source_version === '1.5.20') {
+    return `1.5.20 V2（已退役） · ${current.kernel?.slice(0, 12) ?? ''}`;
   }
   return `${current.source_version}（交互终端历史登记） · ${current.kernel?.slice(0, 12) ?? ''}`;
 }
@@ -1633,8 +1638,7 @@ const showOAuthFlow = ref(false);
 const oauthPlatform = ref('claude_code');
 const oauthTarget = ref<Account | null>(null);
 const oauthMode = ref<'oauth' | 'setup_token'>('oauth');
-const oauthKernelPreset = ref<AgyKernelPreset>('1.5.20-v2');
-const oauthSessionKernelPreset = ref<AgyKernelPreset>('1.5.20-v2');
+const oauthSessionKernelPreset = ref<AgyKernelPreset>('1.6.1-v2');
 const agyCreateOAuthUnified = ref(false);
 const agyCreateOAuthRefreshToken = ref('');
 const agyCreateKernelPreset = ref<AgyKernelPreset | undefined>(undefined);
@@ -1690,8 +1694,7 @@ function openOAuthFlow(target?: Account) {
     : null;
   oauthPlatform.value = oauthTarget.value ? 'antigravity' : 'claude_code';
   oauthMode.value = 'oauth';
-  oauthKernelPreset.value = '1.5.20-v2';
-  oauthSessionKernelPreset.value = '1.5.20-v2';
+  oauthSessionKernelPreset.value = '1.6.1-v2';
   oauthProxy.value = oauthTarget.value ? undefined : null; oauthSessionProxy.value = null;
   oauthSessionId.value = '';
   oauthAuthUrl.value = '';
@@ -1714,12 +1717,12 @@ async function generateOAuthUrl(): Promise<void> {
       : oauthTarget.value && selection === null ? {proxy_url:''} : {};
     const replaceProxy = !!oauthTarget.value && selection !== undefined;
     const platform = oauthPlatform.value;
-    const kernelPreset = platform === 'antigravity' && !oauthTarget.value ? oauthKernelPreset.value : undefined;
+    const kernelPreset: AgyKernelPreset | undefined = platform === 'antigravity' && !oauthTarget.value ? '1.6.1-v2' : undefined;
     const result = oauthMode.value === 'oauth' ? await api.generateAuthUrl({...proxy, platform, account_id:oauthTarget.value?.id,
       ...(replaceProxy ? {replace_proxy:true} : {}), ...(kernelPreset ? {kernel_preset:kernelPreset} : {})}, signal) : await api.generateSetupTokenUrl(proxy, signal);
     if (current !== oauthGeneration || !showOAuthFlow.value) { if (platform === 'antigravity') void api.cancelOAuth(result.session_id, platform).catch(() => {}); return; }
     oauthSessionProxy.value = selection ?? null;
-    oauthSessionKernelPreset.value = kernelPreset ?? '1.5.20-v2';
+    oauthSessionKernelPreset.value = kernelPreset ?? '1.6.1-v2';
     oauthSessionId.value = result.session_id; oauthAuthUrl.value = result.auth_url; oauthCode.value = ''; oauthStep.value = 'exchange';
   } catch (cause) { if (current === oauthGeneration && !signal.aborted) oauthError.value = (cause as Error).message || '生成授权链接失败'; }
   finally { if (current === oauthGeneration) oauthLoading.value = false; }
@@ -2321,10 +2324,10 @@ async function copyText(text: string, event?: MouseEvent) {
     <!-- 授权登录：三步表单，真实会话与凭据交接保持原接口；底栏按钮经 form 属性提交当前步骤。 -->
     <ModalDialog v-model:open="showOAuthFlow" class="account-oauth-dialog approved-oauth-dialog" title="授权登录" :description="oauthStep === 'generate' ? '将账号接入工作空间' : oauthStep === 'exchange' ? '完成浏览器授权后，填写返回的授权码' : '授权成功'" :width="440">
       <form v-if="oauthStep === 'generate'" id="account-oauth-step" class="approved-oauth-body" @submit.prevent="generateOAuthUrl">
-        <ChoiceSelect v-model="oauthPlatform" label="授权平台" :options="platformOptions" :disabled="oauthLoading || !!oauthTarget" @update:model-value="oauthMode = 'oauth'" /><ChoiceSelect v-if="oauthPlatform === 'claude_code'" :model-value="oauthMode" @update:model-value="value => { if (value === 'oauth' || value === 'setup_token') oauthMode = value; }" label="授权方式" :disabled="oauthLoading" :options="authOptions" /><ChoiceSelect v-else-if="oauthPlatform === 'antigravity' && !oauthTarget" :model-value="oauthKernelPreset" @update:model-value="value => { if (value === '1.5.20-v2' || value === '1.6.1-v2') oauthKernelPreset = value; }" label="初始请求内核" :disabled="oauthLoading" :options="agyKernelOptions" />
+        <ChoiceSelect v-model="oauthPlatform" label="授权平台" :options="platformOptions" :disabled="oauthLoading || !!oauthTarget" @update:model-value="oauthMode = 'oauth'" /><ChoiceSelect v-if="oauthPlatform === 'claude_code'" :model-value="oauthMode" @update:model-value="value => { if (value === 'oauth' || value === 'setup_token') oauthMode = value; }" label="授权方式" :disabled="oauthLoading" :options="authOptions" />
         <ProxyPicker v-model="oauthProxy" :current-label="oauthTarget?.proxy_name || publicProxy(oauthTarget?.proxy_url ?? '')"
           :disabled="oauthLoading" :help="oauthTarget ? '默认使用账号当前线路。重新选线后，授权成功时应用到该账号。' : '选择本次授权使用的代理，后续账号配置沿用此线路。'" />
-        <p class="oauth-help">{{ oauthPlatform === 'antigravity' && !oauthTarget && oauthKernelPreset === '1.6.1-v2' ? '1.6.1 统一授权自动选择单套餐账号；无套餐或多套餐账号将明确拦截。' : oauthMode === 'oauth' ? '授权后支持账号信息与用量查询。' : 'Setup Token 仅用于推理，有效期 1 年。' }}</p>
+        <p class="oauth-help">{{ oauthPlatform === 'antigravity' ? '1.6.1 统一授权自动选择单套餐账号；无套餐或多套餐账号将明确拦截。' : oauthMode === 'oauth' ? '授权后支持账号信息与用量查询。' : 'Setup Token 仅用于推理，有效期 1 年。' }}</p>
         <NoticeStrip v-if="oauthError" tone="danger" class="oauth-error account-strip-text" role="alert">{{ oauthError }}</NoticeStrip>
       </form>
       <form v-else-if="oauthStep === 'exchange'" id="account-oauth-step" class="approved-oauth-body" @submit.prevent="exchangeOAuthCode">

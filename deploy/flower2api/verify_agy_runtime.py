@@ -202,13 +202,13 @@ print(json.dumps(result))
 
 
 def native_probe(image: str, *, crash: bool = False, image_package: bool = False,
-                 preset: str = '1.5.20-v2') -> dict:
+                 preset: str = '1.6.1-v2') -> dict:
     """验证指定 V2 请求内核零模型启动、写前拒绝、真实原生子进程拉起与物理收口。
 
     @param image 已有测试镜像。
     @param crash 是否对监督器注入 SIGKILL 故障。
     @param image_package 是否使用镜像内置 V2 登记归档。
-    @param preset 目标产品预设（1.5.20-v2 或 1.6.1-v2）。
+    @param preset 目标产品预设（唯一现役 1.6.1-v2）。
     @return 分项验收证据。
     """
     import docker
@@ -459,7 +459,7 @@ def main() -> None:
     parser.add_argument('--native-image', required=True)
     parser.add_argument('--crash', action='store_true')
     parser.add_argument('--image-package', action='store_true')
-    parser.add_argument('--preset', choices=tuple(PRESET_KERNELS), default='1.5.20-v2')
+    parser.add_argument('--preset', choices=tuple(PRESET_KERNELS), default='1.6.1-v2')
     args = parser.parse_args()
     print(json.dumps(native_probe(args.native_image, crash=args.crash, image_package=args.image_package,
                                   preset=args.preset), ensure_ascii=False))

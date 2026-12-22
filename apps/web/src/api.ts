@@ -877,8 +877,8 @@ export interface ProxyRoute {
   users: { kind: 'gateway' | 'task' | 'draft' | 'authorization' | 'node'; id: string; name: string; status: string; in_flight: number | null }[];
   sync_pending?: boolean; references_complete: boolean; active_accounts: number; in_flight: number;
 }
-/** 反重力账号可从同批发行选择的产品内核（V1 已退役）。 */
-export type AgyKernelPreset = '1.5.20-v2' | '1.6.1-v2'
+/** 反重力账号可从同批发行选择的产品内核（1.5.20 与 V1 均已退役）。 */
+export type AgyKernelPreset = '1.6.1-v2'
 
 /** 实际生效的配置身份，历史摘要或待核对身份可能缺少产品预设。 */
 export interface AgyKernelIdentity {

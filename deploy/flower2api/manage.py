@@ -630,6 +630,8 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
         runtime_identity = {name: value for name, value in native_runtime.items() if name != 'version'}
         agy_auth, candidate = stage_native_candidate(snapshot / 'agy-native-candidate', agy_candidate_version)
         candidate_161 = stage_native_161_candidate(snapshot / 'agy-native-candidate') if candidate else None
+        if candidate and candidate_161 is None:
+            raise ValueError('启用 AGY 构建必须同时设置 V3_AGY_NATIVE_161_ASSET 提供官方 1.6.1 执行体')
         registration = version_file.parent / 'agy-registration'
         registration.mkdir()
         if candidate:

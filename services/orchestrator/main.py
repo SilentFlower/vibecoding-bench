@@ -14277,62 +14277,8 @@ def _agy_account_hostname(target_account_id: int) -> str | None:
     return fingerprint.get('hostname') if isinstance(fingerprint, dict) else None
 
 
-def _agy_account_source_version(target_account_id: int) -> str:
-    """读取 AGY 账号当前生效内核对应的原生 CLI 版本，本地直读盘面、远端优先读中央缓存并按需补查。
-    首次建号或尚未登记/选核的环境默认 1.5.20；已登记环境的归属查询、远端探测或本地配置异常时 fail-closed 报错，
-    避免把 1.6.1 账号静默降级为 1.5.20 进而误触发网关模型目录回滚。
-    @param target_account_id 网关账号 ID。
-    @return 现役原生 CLI 版本号。
-    """
-    from agy_auth import ACTIVE_TUI_SOURCES, CANDIDATE_VERSION
-    from agy_environment import lookup as lookup_agy_environment
-    from agy_kernel import effective_kernel
-    from agy_kernel_selection import observed_source_version
-
-    if not account_runtime:
-        return CANDIDATE_VERSION
-    row = lookup_agy_environment(account_runtime, target_account_id)
-    if not row:
-        return CANDIDATE_VERSION
-    if agy_placement is not None:
-        try:
-            assignment = agy_placement.store.agy_assignment(target_account_id)
-        except Exception as error:
-            raise ValueError('AGY 账号内核版本待核对') from error
-        if not isinstance(assignment, dict) or assignment.get('kind') not in ('local', 'ssh'):
-            raise ValueError('AGY 账号内核版本待核对')
-        if assignment['kind'] == 'ssh':
-            cached = observed_source_version(account_runtime, row)
-            if cached in ACTIVE_TUI_SOURCES:
-                return cached
-            if assignment.get('phase') != 'ready':
-                raise ValueError('AGY 账号内核版本待核对')
-            try:
-                handled, catalog = agy_placement.control(row, 'kernel-read', {})
-            except Exception as error:
-                raise ValueError('AGY 账号内核版本待核对') from error
-            current = catalog.get('current') if handled and isinstance(catalog, dict) else None
-            if not isinstance(current, dict):
-                raise ValueError('AGY 账号内核版本待核对')
-            version = current.get('source_version')
-            if version in ACTIVE_TUI_SOURCES:
-                return version
-            if current.get('kernel') is None:
-                return CANDIDATE_VERSION
-            raise ValueError('AGY 账号内核版本待核对')
-    current = effective_kernel(account_runtime, row)
-    if not isinstance(current, dict):
-        raise ValueError('AGY 账号内核版本待核对')
-    version = current.get('source_version')
-    if version in ACTIVE_TUI_SOURCES:
-        return version
-    if current.get('kernel') is None:
-        return CANDIDATE_VERSION
-    raise ValueError('AGY 账号内核版本待核对')
-
-
 def _get_agy_auth_manager(*, require_existing_dir: bool = False):
-    """按统一配置懒加载 AgyAuthManager，确保清理循环与管理路由共用一致的主机名与内核版本解析回调。
+    """按统一配置懒加载 AgyAuthManager，确保清理循环与管理路由共用一致的主机名查询回调。
     @param require_existing_dir 为 True 时仅当 agy-auth 目录已存在才初始化。
     @return AgyAuthManager 实例或 None。
     """
@@ -14348,7 +14294,6 @@ def _get_agy_auth_manager(*, require_existing_dir: bool = False):
                 account_runtime.image,
                 account_runtime.network,
                 hostname_lookup=_agy_account_hostname,
-                source_version_lookup=_agy_account_source_version,
             )
         return _agy_auth_manager
 

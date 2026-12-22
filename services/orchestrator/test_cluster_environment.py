@@ -175,3 +175,110 @@ class EnvironmentFenceTests(unittest.TestCase):
             fence_environment(self.runtime, self.row, self.request)
         next_request = self.request.model_copy(update={'operation_id': 'e' * 32})
         self.assertEqual('fenced', fence_environment(self.runtime, self.row, next_request)['phase'])
+
+    def test_agy_system_install_fence_then_restore_preserves_161_upgrade_db_and_clears_1520(self) -> None:
+        """远端受管升级连续 fence(system_install=True) → restore_fenced_source 须保留同版 1.6.1 缓存、清除跨版 1.5.20 旧库，且普通迁移仍全量清理。:return: None。"""
+        import uuid
+        import test_agy_environment as agy_fixture_mod
+        from agy_auth import CANDIDATE_161_SHA256, CANDIDATE_SHA256
+        from agy_environment import register
+
+        agy_fixture = agy_fixture_mod.AgyEnvironmentTests(methodName='runTest')
+        agy_fixture.setUp()
+        self.addCleanup(agy_fixture.doCleanups)
+        agy_runtime = agy_fixture.runtime
+        agy_row = register(agy_runtime, 77)
+        agy_runtime._update(agy_row, state='ready', generation=3, isolation_version=2,
+            container_id='agy-cli', sender_container_id='agy-sender', network_container_id='agy-network')
+        agy_row = {**agy_row, 'state': 'ready', 'generation': 3, 'isolation_version': 2,
+            'container_id': 'agy-cli', 'sender_container_id': 'agy-sender', 'network_container_id': 'agy-network'}
+        agy_root = agy_runtime._root(agy_row)
+        agy_root.mkdir(parents=True, exist_ok=True)
+        containers = []
+        for role, label in (('cli', 'account'), ('sender', 'account-sender'), ('network', 'account-network')):
+            container = Mock(id='agy-' + role, status='running', labels={**agy_runtime._labels(agy_row),
+                'vibebench.role': label, 'vibebench.isolation-version': '2',
+                'vibebench.release': role_release(agy_runtime, agy_row)}, attrs={'State': {'Running': True, 'Pid': 33}})
+            def stop(timeout=None, current=container):
+                current.status = 'exited'
+                current.attrs['State'] = {'Running': False, 'Pid': 0}
+            container.stop.side_effect = stop
+            containers.append(container)
+        by_id = {item.id: item for item in containers}
+        agy_runtime.client.containers.get.side_effect = by_id.__getitem__
+        agy_runtime.client.containers.list.return_value = containers
+        agy_runtime.client.images.get.return_value = Mock(attrs={'Config': {'Labels': {}}})
+        agy_runtime.reviews.serial_state = Mock(return_value=None)
+        agy_runtime._running_sender_active = Mock(return_value=0)
+
+        def seed_session(source_sha256: str, *, pre_sealed: bool = False):
+            """在真实 agy-tui-sessions 目录写入会话清单、对话库与分叉路由索引。@param source_sha256 二进制摘要。@param pre_sealed 是否已封存为 upgrade.db。@return 会话目录。"""
+            revision = 'a' * 64
+            scope_id = 'b' * 64
+            session_id = str(uuid.uuid4())
+            workspace_id = 'c' * 32
+            scope = agy_root / 'runtime/native/agy-tui-sessions' / revision / scope_id
+            scope.mkdir(parents=True, exist_ok=True)
+            atomic_json(scope / 'session.json', {
+                'phase': 'ready',
+                'restart': {
+                    'generation': 3,
+                    'revision': revision,
+                    'source_sha256': source_sha256,
+                    'session': session_id,
+                    'workspace': workspace_id,
+                },
+            })
+            (scope / 'history-workspaces').mkdir(exist_ok=True)
+            (scope / 'history-workspaces/index.json').write_text('{}')
+            if pre_sealed:
+                (scope / 'upgrade.db').write_bytes(b'sealed-db')
+                (scope / 'upgrade.db-wal').write_bytes(b'sealed-wal')
+            else:
+                conv = scope / 'workspaces' / workspace_id / 'home/.gemini/antigravity-cli/conversations'
+                conv.mkdir(parents=True, exist_ok=True)
+                (conv / f'{session_id}.db').write_bytes(b'live-db')
+                (conv / f'{session_id}.db-wal').write_bytes(b'live-wal')
+            return scope
+
+        # 1. 新节点同版 1.6.1 受管升级：fence(system_install=True) 封存 upgrade.db，随后 restore_fenced_source 必须保留且取消墓碑保持精确格式。
+        scope = seed_session(CANDIDATE_161_SHA256)
+        req1 = EnvironmentFence(operation_id='1' * 32, node_key='local', account_id=77,
+            environment_id=agy_row['environment_id'], assignment_revision=1, generation=3)
+        fenced = fence_environment(agy_runtime, agy_row, req1, agy=True, system_install=True)
+        self.assertTrue(fenced.get('system_install'))
+        self.assertTrue((scope / 'upgrade.db').is_file())
+        self.assertTrue((scope / 'upgrade.db-wal').is_file())
+        self.assertTrue((scope / 'history-workspaces/index.json').is_file())
+        restored = restore_fenced_source(agy_runtime, agy_row, req1, agy=True)
+        self.assertEqual('restored', restored['phase'])
+        self.assertTrue((scope / 'upgrade.db').is_file())
+        self.assertTrue((scope / 'upgrade.db-wal').is_file())
+        self.assertTrue((scope / 'history-workspaces/index.json').is_file())
+        tombstone = json.loads((agy_root / 'runtime/node-fence.json').read_text())
+        self.assertEqual({'protocol': 1, **req1.model_dump(), 'phase': 'cancelled'}, tombstone)
+
+        # 2. 老节点升级过来（旧版 node-fence.json 尚无 system_install 字段，已封存 upgrade.db）：
+        #    同版 1.6.1 保留，跨版 1.5.20 必须清除 upgrade.db。
+        req2 = req1.model_copy(update={'operation_id': '2' * 32})
+        atomic_json(agy_root / 'runtime/node-fence.json', {'protocol': 1, **req2.model_dump(), 'phase': 'fenced', 'stopped_containers': []})
+        restore_fenced_source(agy_runtime, agy_row, req2, agy=True)
+        self.assertTrue((scope / 'upgrade.db').is_file())
+
+        seed_session(CANDIDATE_SHA256, pre_sealed=True)
+        req3 = req1.model_copy(update={'operation_id': '3' * 32})
+        atomic_json(agy_root / 'runtime/node-fence.json', {'protocol': 1, **req3.model_dump(), 'phase': 'fenced', 'stopped_containers': []})
+        restore_fenced_source(agy_runtime, agy_row, req3, agy=True)
+        self.assertFalse((scope / 'upgrade.db').exists())
+        self.assertFalse((scope / 'upgrade.db-wal').exists())
+
+        # 3. 普通迁移（system_install=False）后取消恢复：保持原有清除策略，不保留 upgrade.db 或 history-workspaces。
+        seed_session(CANDIDATE_161_SHA256)
+        req4 = req1.model_copy(update={'operation_id': '4' * 32})
+        fenced_mig = fence_environment(agy_runtime, agy_row, req4, agy=True, system_install=False)
+        self.assertNotIn('system_install', fenced_mig)
+        self.assertFalse((scope / 'upgrade.db').exists())
+        self.assertFalse((scope / 'history-workspaces').exists())
+        restore_fenced_source(agy_runtime, agy_row, req4, agy=True)
+        self.assertFalse((scope / 'upgrade.db').exists())
+        self.assertFalse((scope / 'history-workspaces').exists())

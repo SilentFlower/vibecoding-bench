@@ -48,7 +48,7 @@ def sender_install_busy(runtime, row: dict, system_install: bool) -> bool:
 
 
 def fence_environment(runtime, row: dict, request: EnvironmentFence, *, agy: bool = False,
-                      system_install: bool = False) -> dict:
+                      system_install: bool = False, keep_upgrade: bool = False) -> dict:
     """在中央排空门禁及环境锁内停止原角色，持久拒绝旧源唤醒。
 
     :param runtime: 原节点的实际AccountRuntime。
@@ -56,6 +56,7 @@ def fence_environment(runtime, row: dict, request: EnvironmentFence, *, agy: boo
     :param request: 中央按原分配冻结的身份。
     :param agy: 源是已经核对的独立 AGY 网关环境。
     :param system_install: 已取得原账号排他许可的系统安装。
+    :param keep_upgrade: 仅保留已封存的同二进制升级对话库，不重新封存。
     :return: 包含真实停止容器的隔离回执，未知或活动状态抛错保留现场。
     """
     if (request.node_key != (getattr(runtime, 'node_key', None) or 'local')
@@ -111,12 +112,14 @@ def fence_environment(runtime, row: dict, request: EnvironmentFence, *, agy: boo
     if sender_install_busy(runtime, row, system_install and not agy):
         raise RuntimeBusy('源发送器仍有活动请求，请等待原请求完成')
     # 隔离意图先于Docker停止持久化，崩溃后普通准备也会因该记录拒绝旧源唤醒。
-    atomic_json(path, {**identity, 'phase': 'fencing'})
+    preserve_install = bool(agy and (system_install or keep_upgrade))
+    install_flag = {'system_install': True} if preserve_install else {}
+    atomic_json(path, {**identity, 'phase': 'fencing', **install_flag})
     if ownership is not None:
         atomic_json(root / 'runtime/node-assignment.json', {**ownership, 'phase': 'fencing', 'operation_id': request.operation_id})
     if agy:
         from agy_environment import stop_environment
-        stop_environment(runtime, row, remove=False, upgrade=system_install)
+        stop_environment(runtime, row, remove=False, upgrade=system_install, keep_upgrade=keep_upgrade)
     else:
         runtime._stop_environment(row)
     expected = runtime._labels(row)
@@ -135,7 +138,7 @@ def fence_environment(runtime, row: dict, request: EnvironmentFence, *, agy: boo
     runtime._update(row, state='stopped')
     if ownership is not None:
         atomic_json(root / 'runtime/node-assignment.json', {**ownership, 'phase': 'fenced', 'operation_id': request.operation_id})
-    result = {**identity, 'phase': 'fenced', 'stopped_containers': sorted(stopped), 'observed_at': time.time()}
+    result = {**identity, 'phase': 'fenced', 'stopped_containers': sorted(stopped), 'observed_at': time.time(), **install_flag}
     atomic_json(path, result)
     return result
 
@@ -162,15 +165,22 @@ def restore_fenced_source(runtime, row: dict, request: EnvironmentFence, *, agy:
     except FileNotFoundError:
         previous = None
     identity = {'protocol': 1, **request.model_dump()}
+    # 远端受管升级先经 fence_for_install(system_install=True) 封存同版 upgrade.db；
+    # 恢复阶段再次核对停机时透传 keep_upgrade=True，既保留已封存的同二进制 1.6.1 缓存
+    #（含首次从无 system_install 标记的老节点升级过来），又继续由 _preserve_conversation
+    # 拦截跨二进制旧库并确保普通迁移不会凭空封存或残留。
+    same_op = isinstance(previous, dict) and all(previous.get(key) == value for key, value in identity.items())
+    keep_upgrade = bool(agy and same_op and (
+        previous.get('system_install') is True or previous.get('phase') == 'fenced'))
     if previous is None or isinstance(previous, dict) and (previous.get('phase') == 'fencing'
             or agy and previous.get('phase') == 'cancelled' and previous.get('operation_id') != request.operation_id):
-        previous = fence_environment(runtime, row, request, agy=agy)
+        previous = fence_environment(runtime, row, request, agy=agy, keep_upgrade=keep_upgrade)
     if (not isinstance(previous, dict) or any(previous.get(key) != value for key, value in identity.items())
             or previous.get('phase') not in ('fenced', 'cancelled')):
         raise ValueError('源恢复缺少原操作的已停止隔离收据')
     if previous['phase'] == 'fenced':
         # 重复核对真实停止，取消不能把过期租约或旧磁盘收据当作当前进程已停止。
-        fence_environment(runtime, row, request, agy=agy)
+        fence_environment(runtime, row, request, agy=agy, keep_upgrade=keep_upgrade)
     if request.node_key != 'local':
         ownership_path = root / 'runtime/node-assignment.json'
         ownership = _read_json(ownership_path)

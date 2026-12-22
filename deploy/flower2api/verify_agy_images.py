@@ -1,4 +1,4 @@
-"""在候选导出与正式发布前验收镜像自身的AGY模块、固定1.5.20映像、V2运行依赖和物理退出。"""
+"""在候选导出与正式发布前验收镜像自身的AGY模块、固定1.6.1映像、V2运行依赖和物理退出。"""
 import argparse
 import json
 from pathlib import Path
@@ -6,7 +6,7 @@ from pathlib import Path
 import manage
 from agy_artifact import REGISTRATION_BYTES, REGISTRATION_IMAGE_PATH, REGISTRATION_SHA256
 from agy_auth import (
-    CANDIDATE_161_BINARY, CANDIDATE_BINARY, CANDIDATE_VERSION, LEGACY_BINARY,
+    CANDIDATE_161_BINARY, CANDIDATE_161_VERSION, CANDIDATE_BINARY, CANDIDATE_VERSION, LEGACY_BINARY,
     native_161_candidate_asset_identity, native_candidate_asset_identity, require_auth_asset,
 )
 from agy_kernel_release import PRESET_KERNELS
@@ -20,11 +20,9 @@ def verify_images(manifest: Path) -> dict:
     """验证当前同批镜像。@param manifest 本地联合清单。@return 零模型镜像验收证据。"""
     value = json.loads(manifest.read_text())
     auth = require_auth_asset(value.get('agy_auth'))
-    if auth['source_version'] != CANDIDATE_VERSION:
-        raise ValueError('AGY 发行镜像须使用统一 1.5.20 授权执行体')
+    if auth['source_version'] not in (CANDIDATE_VERSION, CANDIDATE_161_VERSION):
+        raise ValueError('AGY 发行镜像须使用受支持的 1.6.1 或过渡 1.5.20 授权制品声明')
     candidate = native_candidate_asset_identity(value.get('agy_native_candidate'), builtin=value.get('agy_auth'))
-    if candidate is None:
-        raise ValueError('AGY 发行镜像需要 1.5.20 请求内核配套')
     candidate_161 = native_161_candidate_asset_identity(
         value.get('agy_native_161_candidate'), builtin=value.get('agy_auth'))
     if candidate_161 is None:
@@ -34,6 +32,12 @@ def verify_images(manifest: Path) -> dict:
         path = '/app:/usr/local/bin' if role == 'control' else '/opt/v3/python:/usr/local/bin'
         probe = 'import agy_auth,agy_environment,agy_runtime.capture,agy_runtime.models'
         if role == 'account':
+            transitional_check = (
+                f'path = Path({CANDIDATE_BINARY!r})\nassert path.stat().st_size == {candidate["bytes"]}\n'
+                'with path.open("rb") as stream:\n'
+                f'    assert file_digest(stream, "sha256").hexdigest() == {candidate["sha256"]!r}\n'
+                if candidate is not None else ''
+            )
             probe = (
                 'import io\nfrom hashlib import file_digest\nfrom pathlib import Path\n'
                 'from PIL import Image\n'
@@ -56,10 +60,8 @@ def verify_images(manifest: Path) -> dict:
                 'assert not rule.is_symlink() and rule.is_file()\n'
                 'with rule.open("rb") as stream:\n'
                 f'    assert file_digest(stream, "sha256").hexdigest() == {HOMOGLYPH_RULE_SHA256!r}\n'
-                f'path = Path({CANDIDATE_BINARY!r})\nassert path.stat().st_size == {candidate["bytes"]}\n'
-                'with path.open("rb") as stream:\n'
-                f'    assert file_digest(stream, "sha256").hexdigest() == {candidate["sha256"]!r}\n'
-                f'path = Path({CANDIDATE_161_BINARY!r})\nassert path.stat().st_size == {candidate_161["bytes"]}\n'
+                + transitional_check
+                + f'path = Path({CANDIDATE_161_BINARY!r})\nassert path.stat().st_size == {candidate_161["bytes"]}\n'
                 'with path.open("rb") as stream:\n'
                 f'    assert file_digest(stream, "sha256").hexdigest() == {candidate_161["sha256"]!r}\n'
                 f'path = Path({REGISTRATION_IMAGE_PATH!r})\n'
@@ -68,7 +70,7 @@ def verify_images(manifest: Path) -> dict:
                 f'    assert file_digest(stream, "sha256").hexdigest() == {REGISTRATION_SHA256!r}\n'
                 'import struct, subprocess, sys, tarfile\n'
                 'with tarfile.open(path, "r:gz") as reg:\n'
-                f'    pdf_render_src = reg.extractfile({PRESET_KERNELS["1.5.20-v2"] + "/agy_runtime/pdf_render.py"!r}).read().decode("utf-8")\n'
+                f'    pdf_render_src = reg.extractfile({PRESET_KERNELS["1.6.1-v2"] + "/agy_runtime/pdf_render.py"!r}).read().decode("utf-8")\n'
                 'objs = [\n'
                 '    b"1 0 obj\\n<< /Type /Catalog /Pages 2 0 R >>\\nendobj\\n",\n'
                 '    b"2 0 obj\\n<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>\\nendobj\\n",\n'
@@ -111,12 +113,10 @@ def verify_images(manifest: Path) -> dict:
             '--security-opt', 'no-new-privileges:true', '--entrypoint', 'python3',
             '-e', 'PYTHONPATH=' + path, value['images'][role]['reference'], '-c', probe)
     account = value['images']['account']['reference']
-    normal = native_probe(account, image_package=True, preset='1.5.20-v2')
-    crash = native_probe(account, crash=True, image_package=True, preset='1.5.20-v2')
     normal_161 = native_probe(account, image_package=True, preset='1.6.1-v2')
     crash_161 = native_probe(account, crash=True, image_package=True, preset='1.6.1-v2')
     return {
-        'passed': True, 'normal': normal, 'crash': crash,
+        'passed': True, 'normal': normal_161, 'crash': crash_161,
         'normal_161': normal_161, 'crash_161': crash_161, 'real_model_requests': 0,
     }
 

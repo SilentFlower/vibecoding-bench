@@ -88,7 +88,7 @@ class PlatformFixture(AccountDesignFixture):
                                 v3_scheduling=summary, five_hour_usage_limit_percent=70, seven_day_usage_limit_percent=90)
         self.oauth_sessions = {}
         self.held_generate = None
-        self.kernels = {i: {'current': self.kernel_identity('1.5.20-v2'), 'pending': None,
+        self.kernels = {i: {'current': self.kernel_identity('1.6.1-v2'), 'pending': None,
             'revision': None, 'error': None} for i in (1, 2)}
         self.kernels[2]['current'] = {'kernel': None, 'preset': None, 'source_version': '1.5.9', 'backend': 'agy'}
         self.busy_kernels = set()
@@ -211,31 +211,25 @@ async def verify_kernels(page, fixture, first, second):
 
     async def open_editor(card):
         await card.get_by_role('button', name='编辑', exact=True).click()
-        await expect(group.get_by_role('radio', name='1.5.20 V2（交互终端）')).to_be_enabled()
+        await expect(group.get_by_role('radio', name='1.6.1 V2（交互终端）')).to_be_enabled()
 
     await open_editor(first)
-    await expect(group.get_by_role('radio')).to_have_count(2)
-    await expect(group.get_by_role('radio', name='1.5.20 V2（交互终端）')).to_be_checked()
-    await expect(group.get_by_role('radio', name='1.6.1 V2（交互终端）')).to_be_enabled()
+    await expect(group.get_by_role('radio')).to_have_count(1)
+    await expect(group.get_by_role('radio', name='1.6.1 V2（交互终端）')).to_be_checked()
     await expect(dialog.get_by_role('combobox', name='客户端系统提示词')).to_contain_text('保留客户端扩展上下文')
     await expect(dialog).not_to_contain_text('V1 沿用原设置')
-    # 验证 1.6.1 V2 灰度切换、卡片回读及切回 1.5.20 V2。
-    await group.get_by_role('radio', name='1.6.1 V2（交互终端）').click()
-    await save.click()
+    await dialog.get_by_role('button', name='取消', exact=True).click()
     await expect(dialog).to_have_count(0)
     await expect(first.locator('.account-routing')).to_contain_text('1.6.1 V2（交互终端）')
-    await page.reload()
-    await open_editor(first)
-    await expect(group.get_by_role('radio', name='1.6.1 V2（交互终端）')).to_be_checked()
-    await group.get_by_role('radio', name='1.5.20 V2（交互终端）').click()
-    await save.click()
-    await expect(dialog).to_have_count(0)
-    await expect(first.locator('.account-routing')).to_contain_text('1.5.20 V2（交互终端）')
     await expect(second_routing).to_contain_text('1.5.9（已退役）')
 
-    fixture.kernels[2]['current'] = {'kernel':'f'*64, 'preset':None, 'source_version':'1.5.20', 'backend':'agy'}
+    fixture.kernels[2]['current'] = {'kernel':'f'*64, 'preset':'1.5.20-v2', 'source_version':'1.5.20', 'backend':'agy_tui'}
     await page.reload()
-    await expect(second_routing).to_contain_text('1.5.20 V1（已退役） · ffffffffffff')
+    await expect(second_routing).to_contain_text('1.5.20 V2（已退役） · ffffffffffff')
+    await expect(second_routing).not_to_contain_text('待核对')
+    fixture.kernels[2]['current'] = {'kernel':'f'*64, 'preset':None, 'source_version':'1.5.20', 'backend':'agy_tui'}
+    await page.reload()
+    await expect(second_routing).to_contain_text('1.5.20 V2（已退役） · ffffffffffff')
     await open_editor(second)
     await expect(dialog).to_contain_text('ffffffffffff')
     await expect(group.get_by_role('radio', checked=True)).to_have_count(0)
@@ -246,24 +240,24 @@ async def verify_kernels(page, fixture, first, second):
 
     fixture.broken_kernels.add(2)
     await open_editor(second)
-    await group.get_by_role('radio', name='1.5.20 V2（交互终端）').click()
+    await group.get_by_role('radio', name='1.6.1 V2（交互终端）').click()
     await save.click()
     await expect(dialog.get_by_role('alert').filter(has_text='归档摘要失配')).to_be_visible()
-    await expect(dialog).to_contain_text('当前生效 1.5.20 V1（已退役）')
-    await expect(group.get_by_role('radio', name='1.5.20 V2（交互终端）')).to_be_checked()
+    await expect(dialog).to_contain_text('当前生效 1.5.20 V2（已退役）')
+    await expect(group.get_by_role('radio', name='1.6.1 V2（交互终端）')).to_be_checked()
     fixture.broken_kernels.discard(2)
     fixture.busy_kernels.add(2)
     await save.click()
     await expect(dialog).to_have_count(0)
-    await expect(second_routing).to_contain_text('1.5.20 V1（已退役）')
-    await expect(second_routing).to_contain_text('待切换至 1.5.20 V2（交互终端）')
+    await expect(second_routing).to_contain_text('1.5.20 V2（已退役）')
+    await expect(second_routing).to_contain_text('待切换至 1.6.1 V2（交互终端）')
     await page.reload()
     await open_editor(second)
-    await expect(dialog).to_contain_text('等待切换到 1.5.20 V2（交互终端）')
+    await expect(dialog).to_contain_text('等待切换到 1.6.1 V2（交互终端）')
     await dialog.get_by_role('button', name='取消', exact=True).click()
     fixture.settle_kernel(2)
     await page.reload()
-    await expect(second_routing).to_contain_text('1.5.20 V2（交互终端）')
+    await expect(second_routing).to_contain_text('1.6.1 V2（交互终端）')
     await expect(second_routing).not_to_contain_text('待切换至')
 
 
@@ -334,7 +328,7 @@ async def verify_routing_geometry(page, card):
             await page.set_viewport_size({'width':width, 'height':1000})
             routing = card.locator('.account-routing')
             kernel = routing.locator('.account-routing-kernel-name')
-            await expect(kernel).to_have_text('1.5.20 V2（交互终端）')
+            await expect(kernel).to_have_text('1.6.1 V2（交互终端）')
             geometry = await routing.evaluate("""row => {
               const name = row.querySelector('.account-routing-kernel-name');
               const badge = row.querySelector('.account-score-groups');
@@ -428,7 +422,7 @@ async def main():
         await verify_cost_windows(page, first.locator('.agy-account-usage'))
         # 反重力账号与 CC 账号同样按调度优先级展示并进入调度详情（主线 aa2ad36e 起不再显示「低负载优先」）。
         await expect(first.locator('.account-routing')).to_contain_text('调度优先级')
-        await expect(first.locator('.account-routing')).to_contain_text('1.5.20 V2（交互终端）')
+        await expect(first.locator('.account-routing')).to_contain_text('1.6.1 V2（交互终端）')
         badge = first.locator('.account-score-groups')
         await expect(badge).to_have_count(1)
         await expect(badge.locator('.account-score-group-row')).to_have_text(['Gemini84.2', 'Claude/GPT61.5'])
@@ -772,7 +766,7 @@ async def main():
             await expect(first.get_by_text('首次失败阶段', exact=False)).to_have_count(0)
         await verify_kernels(page, fixture, first, second)
         # 上游有四个窗口而网关账本缺失时，页面只提示一次。
-        fixture.kernels[1]['current'] = fixture.kernel_identity('1.5.20-v2')
+        fixture.kernels[1]['current'] = fixture.kernel_identity('1.6.1-v2')
         fixture.accounts[1]['usage_data']['platform_quota'] = copy.deepcopy(fixture.accounts[0]['usage_data']['platform_quota'])
         fixture.accounts[1]['v3_scheduling'] = copy.deepcopy(fixture.accounts[0]['v3_scheduling'])
         del fixture.accounts[1]['v3_scheduling']['groups']['gemini']

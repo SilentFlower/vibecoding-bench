@@ -7278,7 +7278,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        check=True)
 
     def test_registration_rebuild_matches_frozen_release(self) -> None:
-        """禁用站点依赖后实际登记双 V2 候选（1.5.20 与 1.6.1），核对归档、双收据与 adapter.json 摘要保护。@return 无。"""
+        """禁用站点依赖后实际登记唯一现役 1.6.1 V2 候选，核对归档、收据与 adapter.json 摘要保护。@return 无。"""
         with tempfile.TemporaryDirectory() as temporary:
             subprocess.run([sys.executable, '-B', '-E', '-S', artifact.__file__,
                 'prepare-registration', '--directory', temporary], check=True, stdout=subprocess.DEVNULL)
@@ -7291,36 +7291,31 @@ with tempfile.TemporaryDirectory() as tmp:
                 for kernel_id in artifact.REGISTRATION_KERNELS:
                     with archive.extractfile(f'{kernel_id}/kernel.json') as stream:
                         receipts[kernel_id] = json.loads(stream.read())
-            self.assertEqual(94, len(files))
-            self.assertEqual(2, len(artifact.REGISTRATION_KERNELS))
-            v1520, v161 = artifact.REGISTRATION_KERNELS
-            self.assertNotEqual(v1520, v161)
-            self.assertEqual('1.5.20', receipts[v1520]['source_version'])
-            self.assertEqual(artifact.CANDIDATE_SHA256, receipts[v1520]['source_sha256'])
+            self.assertEqual(47, len(files))
+            self.assertEqual(1, len(artifact.REGISTRATION_KERNELS))
+            v161, = artifact.REGISTRATION_KERNELS
             self.assertEqual('1.6.1', receipts[v161]['source_version'])
             self.assertEqual(artifact.CANDIDATE_161_SHA256, receipts[v161]['source_sha256'])
-            for v2_kernel in (v1520, v161):
-                self.assertIn(f'{v2_kernel}/agy_runtime/token_relay.py', files)
-                self.assertIn(f'{v2_kernel}/agy_runtime/subagent_prompt.py', files)
-                self.assertIn(f'{v2_kernel}/agy_runtime/tui_native_history.py', files)
-                self.assertIn(f'{v2_kernel}/agy_runtime/tui_stream.py', files)
-                self.assertIn(f'{v2_kernel}/agy_runtime/auto_compact.py', files)
-                self.assertIn(f'{v2_kernel}/agy_runtime/pdf_render.py', files)
-                self.assertIn(f'{v2_kernel}/agy_runtime/unicode17.py', files)
-                self.assertIn(f'{v2_kernel}/agy_runtime/adapter.json', files)
-            self.assertEqual({f'{v1520}/kernel.json', f'{v161}/kernel.json'},
+            self.assertIn(f'{v161}/agy_runtime/token_relay.py', files)
+            self.assertIn(f'{v161}/agy_runtime/subagent_prompt.py', files)
+            self.assertIn(f'{v161}/agy_runtime/tui_native_history.py', files)
+            self.assertIn(f'{v161}/agy_runtime/tui_stream.py', files)
+            self.assertIn(f'{v161}/agy_runtime/auto_compact.py', files)
+            self.assertIn(f'{v161}/agy_runtime/pdf_render.py', files)
+            self.assertIn(f'{v161}/agy_runtime/unicode17.py', files)
+            self.assertIn(f'{v161}/agy_runtime/adapter.json', files)
+            self.assertEqual({f'{v161}/kernel.json'},
                 {name for name in files if name.endswith('/kernel.json')})
             with tarfile.open(target, 'r:gz') as archive:
                 archive.extractall(temporary, filter='data')
             orchestrator = str(artifact.REPO / 'services/orchestrator')
-            for kernel_id, expected_budget in ((v1520, 17500), (v161, 19000)):
-                check_budget = (
-                    'import sys; sys.path[:0] = sys.argv[1:]; '
-                    'from agy_runtime.tui_caller_tools import eager_token_budget; '
-                    f'assert eager_token_budget() == {expected_budget}'
-                )
-                subprocess.run([sys.executable, '-B', '-E', '-S', '-c', check_budget,
-                                str(Path(temporary) / kernel_id), orchestrator], check=True)
+            check_budget = (
+                'import sys; sys.path[:0] = sys.argv[1:]; '
+                'from agy_runtime.tui_caller_tools import eager_token_budget; '
+                'assert eager_token_budget() == 19000'
+            )
+            subprocess.run([sys.executable, '-B', '-E', '-S', '-c', check_budget,
+                            str(Path(temporary) / v161), orchestrator], check=True)
 
     def test_registration_digest_failure_preserves_prior_output(self) -> None:
         """归档摘要不符时保全已存在的输出。@return 无。"""

@@ -46,9 +46,12 @@ use crate::service::account::{
     AccountService, AccountSlotPermit, AgyRefreshReason, AgySelectionRequest, CredentialActivity,
     DEFAULT_REQUEST_SLOT_UNITS,
 };
+#[cfg(test)]
+use crate::service::agy_contract::AGY_CANDIDATE_SHA256;
 use crate::service::agy_contract::{
-    AGY_CANDIDATE_SHA256, AGY_REQUEST_SECONDS, AGY_REQUEST_VERSION, AgyAccessSnapshot, AgyModelId,
-    AgyOperation, AgySession, AgySystemPromptPolicy, AgyToolContinuationMode, is_active_tui_source,
+    AGY_REQUEST_SECONDS, AGY_REQUEST_VERSION, AgyAccessSnapshot, AgyModelId,
+    AgyOperation, AgySession, AgySystemPromptPolicy, AgyToolContinuationMode,
+    is_recognized_tui_source,
 };
 use crate::service::diagnostics::agy::{AgyAttemptTrace, tui_error_code};
 use crate::service::diagnostics::{
@@ -8070,7 +8073,7 @@ fn tui_adapter_revision(event: &Value) -> Option<&str> {
         || event["protocol_version"] != 2
         || !event["source_sha256"]
             .as_str()
-            .is_some_and(is_active_tui_source)
+            .is_some_and(is_recognized_tui_source)
     {
         return None;
     }
@@ -20307,7 +20310,7 @@ async fn drive(
             if event["backend"] == "agy_tui"
                 && event["source_sha256"]
                     .as_str()
-                    .is_some_and(is_active_tui_source)
+                    .is_some_and(is_recognized_tui_source)
             {
                 if code == "agy_tui_system_prompt_session_changed"
                     && unsent_rejection

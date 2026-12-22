@@ -247,17 +247,17 @@ impl OAuthFlowService {
             "claude_code" => {
                 if req.kernel_preset.is_some() {
                     return Err(AppError::BadRequest(
-                        "初始请求内核预设仅支持新建 AGY 账号的 1.5.20-v2 或 1.6.1-v2".into(),
+                        "初始请求内核预设仅支持新建 AGY 账号的 1.6.1-v2".into(),
                     ));
                 }
                 Ok(self.generate_auth_url(req))
             }
             "antigravity" => {
                 if let Some(preset) = req.kernel_preset.as_deref()
-                    && (req.account_id.is_some() || !matches!(preset, "1.5.20-v2" | "1.6.1-v2"))
+                    && (req.account_id.is_some() || preset != "1.6.1-v2")
                 {
                     return Err(AppError::BadRequest(
-                        "初始请求内核预设仅支持新建 AGY 账号的 1.5.20-v2 或 1.6.1-v2".into(),
+                        "初始请求内核预设仅支持新建 AGY 账号的 1.6.1-v2".into(),
                     ));
                 }
                 let mut input = json!({"proxy_url":req.proxy_url.as_deref().unwrap_or(""),
@@ -269,7 +269,8 @@ impl OAuthFlowService {
                     // 新选线需要原生端保存可供重启对账的线路回执。
                     input["replace_proxy"] = json!(true);
                 }
-                if req.account_id.is_none() && req.kernel_preset.as_deref() == Some("1.6.1-v2") {
+                if req.account_id.is_none() {
+                    // 1.5.20 已退役，新建 AGY 账号 OAuth 统一显式使用 1.6.1 Unified 授权方式。
                     input["source_version"] = json!("1.6.1");
                 }
                 let result = agy_request("start", &input).await?;

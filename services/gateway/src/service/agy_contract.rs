@@ -16,23 +16,29 @@ pub(crate) const AGY_CANDIDATE_SHA256: &str =
     "f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48";
 pub(crate) const AGY_161_SHA256: &str =
     "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57";
-/// 现役默认请求内核的公开版本。历史及灰度执行身份仍从原尝试读取。
-pub(super) const AGY_REQUEST_VERSION: &str = "1.5.20";
+/// 现役默认请求内核的公开版本。历史及过渡期执行身份仍按各自摘要准确映射。
+pub(super) const AGY_REQUEST_VERSION: &str = "1.6.1";
 pub(super) const AGY_161_VERSION: &str = "1.6.1";
 
 /// 根据已核验发送器摘要读取固定版本。@param digest 执行体摘要。@return 支持的版本。
 pub(super) fn source_version(digest: &str) -> Option<&'static str> {
     match digest {
         AGY_SOURCE_SHA256 => Some("1.5.9"),
-        AGY_CANDIDATE_SHA256 => Some(AGY_REQUEST_VERSION),
+        AGY_CANDIDATE_SHA256 => Some("1.5.20"),
         AGY_161_SHA256 => Some(AGY_161_VERSION),
         _ => None,
     }
 }
 
-/// 判断执行体摘要是否属于现役受管 V2 交互内核（1.5.20 或 1.6.1）。
-/// @param digest 上报或配置的执行体 SHA-256。@return 属于现役 V2 摘要时为真。
+/// 判断执行体摘要是否属于现役受管 V2 交互内核（仅 1.6.1）。
+/// @param digest 上报或配置的执行体 SHA-256。@return 属于现役 1.6.1 V2 摘要时为真。
 pub(crate) fn is_active_tui_source(digest: &str) -> bool {
+    digest == AGY_161_SHA256
+}
+
+/// 判断执行体摘要是否属于中央网关可识别的 V2 交互内核（含滚动过渡期的历史 1.5.20 与现役 1.6.1）。
+/// @param digest 发送器或远端节点回执中的执行体 SHA-256。@return 可识别 V2 摘要时为真。
+pub(crate) fn is_recognized_tui_source(digest: &str) -> bool {
     matches!(digest, AGY_CANDIDATE_SHA256 | AGY_161_SHA256)
 }
 
@@ -651,9 +657,13 @@ mod tests {
         };
         assert!(cfg.validate().is_ok());
         assert_eq!(super::source_version(super::AGY_161_SHA256), Some("1.6.1"));
+        assert_eq!(super::source_version(super::AGY_CANDIDATE_SHA256), Some("1.5.20"));
         assert!(super::is_active_tui_source(super::AGY_161_SHA256));
-        assert!(super::is_active_tui_source(super::AGY_CANDIDATE_SHA256));
+        assert!(!super::is_active_tui_source(super::AGY_CANDIDATE_SHA256));
         assert!(!super::is_active_tui_source(super::AGY_SOURCE_SHA256));
+        assert!(super::is_recognized_tui_source(super::AGY_161_SHA256));
+        assert!(super::is_recognized_tui_source(super::AGY_CANDIDATE_SHA256));
+        assert!(!super::is_recognized_tui_source(super::AGY_SOURCE_SHA256));
 
         // 1.6.1 不允许绑定 1.5.20 二进制或退回 V1 协议。
         let mut wrong_bin = cfg.clone();

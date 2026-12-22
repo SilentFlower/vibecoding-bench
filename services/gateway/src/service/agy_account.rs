@@ -1589,9 +1589,8 @@ impl AccountService {
         let mut payload = json!({"document": document, "proxy_url": account.proxy_url});
         if account.id > 0 {
             payload["account_id"] = json!(account.id);
-        } else if !quota_only
-            && account.usage_data["initial_kernel_preset"].as_str() == Some("1.6.1-v2")
-        {
+        } else if !quota_only {
+            // 1.5.20 退役后，新建 AGY 账号首验统一走 1.6.1。
             payload["source_version"] = json!("1.6.1");
         }
         if quota_only {
@@ -4485,6 +4484,15 @@ mod eligibility_tests {
                 proxy_revision: None,
                 replace_proxy: false,
                 kernel_preset: Some("1.6.1-v2".into()),
+            },
+            GenerateAuthUrlRequest {
+                platform: Some("antigravity".into()),
+                account_id: None,
+                proxy_url: None,
+                proxy_id: None,
+                proxy_revision: None,
+                replace_proxy: false,
+                kernel_preset: Some("1.5.20-v2".into()),
             },
             GenerateAuthUrlRequest {
                 platform: Some("antigravity".into()),

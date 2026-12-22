@@ -37,7 +37,7 @@ class AgyImageTests(unittest.TestCase):
         self.manifest.write_text(json.dumps(self.value))
 
     def test_checks_actual_package_before_both_native_exit_modes(self) -> None:
-        """两个角色只用镜像自带目录，1.5.20 与 1.6.1 原生正常与异常退出均执行。@return 无。"""
+        """两个角色只用镜像自带目录，仅执行唯一现役 1.6.1 原生正常与异常退出验收。@return 无。"""
         with patch.object(verifier.manage, 'inspect_images') as inspect, patch.object(verifier.manage, 'command') as command, \
                 patch.object(verifier, 'native_probe', return_value={'passed': True, 'model_submissions': 0}) as probe:
             result = verifier.verify_images(self.manifest)
@@ -47,18 +47,15 @@ class AgyImageTests(unittest.TestCase):
             self.assertIn('none', call.args)
             self.assertNotIn('-v', call.args)
         self.assertIn('PYTHONPATH=/opt/v3/python:/usr/local/bin', command.call_args_list[1].args)
-        self.assertEqual(4, probe.call_count)
-        self.assertEqual(probe.call_args_list[0].kwargs, {'image_package': True, 'preset': '1.5.20-v2'})
-        self.assertEqual(probe.call_args_list[1].kwargs, {'crash': True, 'image_package': True, 'preset': '1.5.20-v2'})
-        self.assertEqual(probe.call_args_list[2].kwargs, {'image_package': True, 'preset': '1.6.1-v2'})
-        self.assertEqual(probe.call_args_list[3].kwargs, {'crash': True, 'image_package': True, 'preset': '1.6.1-v2'})
+        self.assertEqual(2, probe.call_count)
+        self.assertEqual(probe.call_args_list[0].kwargs, {'image_package': True, 'preset': '1.6.1-v2'})
+        self.assertEqual(probe.call_args_list[1].kwargs, {'crash': True, 'image_package': True, 'preset': '1.6.1-v2'})
         self.assertTrue(result['passed'])
 
     def test_missing_or_legacy_auth_asset_stops_before_any_container(self) -> None:
         """能力声明缺失（含缺 1.6.1）或仍声明已退役 1.5.9 时，发行验收保持零容器启动。@return 无。"""
         cases = [
             {name: value for name, value in self.value.items() if name != 'agy_auth'},
-            {name: value for name, value in self.value.items() if name != 'agy_native_candidate'},
             {name: value for name, value in self.value.items() if name != 'agy_native_161_candidate'},
             {**self.value, 'agy_auth': {'available': True, 'source_version': '1.5.9',
                 'bytes': LEGACY_SOURCE_BYTES, 'sha256': LEGACY_SOURCE_SHA256}},
@@ -103,11 +100,12 @@ class AgyImageTests(unittest.TestCase):
     def test_inspect_images_accepts_dual_161_and_legacy_manifests_and_rejects_missing_161_label(self) -> None:
         """宿主机镜像校验核对 1.6.1 标签、兼容历史 1.5.20/1.5.9 清单，拒绝缺失 1.6.1 标签的双版本清单。@return 无。"""
         def run_case(auth_asset: dict, label_sha: str, candidate_label: str,
-                     *, include_161: bool = False, label_161: str = '') -> None:
+                     *, include_1520: bool = True, include_161: bool = False, label_161: str = '') -> None:
             manifest = {
                 'schema': 3, 'layout_version': 2, 'release': 'ci-1-1', 'parent_revision': 'p' * 40, 'gateway_revision': 'g' * 40,
                 'credential_ownership_protocol': 1, 'system_update_protocol': 1,
-                'agy_auth': auth_asset, 'agy_native_candidate': self.value['agy_native_candidate'],
+                'agy_auth': auth_asset,
+                **({'agy_native_candidate': self.value['agy_native_candidate']} if include_1520 else {}),
                 **({'agy_native_161_candidate': self.value['agy_native_161_candidate']} if include_161 else {}),
                 'images': {
                     'control': {'reference': 'ghcr.io/silentflower/flower2api-control:v3-ci-1-1', 'digest': 'sha256:' + '1' * 64},
@@ -139,12 +137,17 @@ class AgyImageTests(unittest.TestCase):
 
         legacy_auth = {'available': True, 'source_version': '1.5.9',
                        'bytes': LEGACY_SOURCE_BYTES, 'sha256': LEGACY_SOURCE_SHA256}
-        # 新版双执行体（1.5.20 + 1.6.1）、仅 1.5.20 与历史 1.5.9 回退清单均应通过核验。
+        # 阶段 1 过渡双执行体、未来阶段 2 纯 1.6.1 清单、历史 1.5.20 与 1.5.9 回退清单均应通过核验。
         run_case(self.value['agy_auth'], CANDIDATE_SHA256, 'agy_tui', include_161=True, label_161='agy_tui')
+        run_case(self.value['agy_native_161_candidate'], CANDIDATE_161_SHA256, '',
+                 include_1520=False, include_161=True, label_161='agy_tui')
         run_case(self.value['agy_auth'], CANDIDATE_SHA256, 'agy_tui', include_161=False, label_161='')
         run_case(legacy_auth, LEGACY_SOURCE_SHA256, 'agy,agy_tui', include_161=False, label_161='')
         with self.assertRaisesRegex(ValueError, '1.6.1 候选执行能力'):
             run_case(self.value['agy_auth'], CANDIDATE_SHA256, 'agy_tui', include_161=True, label_161='')
+        with self.assertRaisesRegex(ValueError, '1.6.1 候选执行能力'):
+            run_case(self.value['agy_native_161_candidate'], CANDIDATE_161_SHA256, '',
+                     include_1520=False, include_161=True, label_161='')
         for rejected in ('agy', ''):
             with self.subTest(rejected=rejected):
                 with self.assertRaisesRegex(ValueError, '1.5.20 候选执行能力'):
@@ -197,10 +200,11 @@ class AgyImageTests(unittest.TestCase):
                 'account_id': 11, 'generation': 1, 'release': 'ci-2-1',
                 'module_root': f"/run/v3/agy-kernels/{PRESET_KERNELS['1.6.1-v2']}",
             }))
+            legacy_1520_kernel = '1' * 64
             (env1 / 'runtime/sender/sender.json').write_text(json.dumps({
                 'binding': {'account_id': 11},
                 'agy': {'source_sha256': CANDIDATE_SHA256, 'binary_path': CANDIDATE_BINARY,
-                        'module_root': f"/run/v3/agy-kernels/{PRESET_KERNELS['1.5.20-v2']}"},
+                        'module_root': f"/run/v3/agy-kernels/{legacy_1520_kernel}"},
             }))
             (env2 / 'runtime/agy-kernel-startup.json').unlink()
             (sel_dir / ('c' * 32 + '.json')).unlink()
@@ -239,7 +243,7 @@ class AgyImageTests(unittest.TestCase):
             }))
             remote_55_1520 = [{
                 'node_kind': 'ssh', 'environment_id': 'e' * 32, 'gateway_account_id': 55,
-                'agy_effective_kernel': {'kernel': PRESET_KERNELS['1.5.20-v2'], 'preset': '1.5.20-v2',
+                'agy_effective_kernel': {'kernel': legacy_1520_kernel, 'preset': None,
                                          'source_version': '1.5.20', 'backend': 'agy_tui'},
             }]
             remote_55_161 = [{
@@ -313,9 +317,10 @@ class AgyImageTests(unittest.TestCase):
             # 4. #62 已在本地切回 1.5.20（写入有效 agy-kernel-startup.json）后，不再受历史 initial_kernel_preset 误拦，回滚放行。
             env62 = root / 'bench/environments' / ('6' * 32)
             (env62 / 'runtime').mkdir(parents=True)
+            legacy_1520_kernel = '1' * 64
             (env62 / 'runtime/agy-kernel-startup.json').write_text(json.dumps({
                 'account_id': 62, 'generation': 0, 'release': 'r1',
-                'module_root': f"/run/v3/agy-kernels/{PRESET_KERNELS['1.5.20-v2']}",
+                'module_root': f"/run/v3/agy-kernels/{legacy_1520_kernel}",
             }))
             self.assertEqual([], host._agy_161_blocked_accounts())
             with patch.object(host, 'verify_images', side_effect=AssertionError('should allow rollback')):
@@ -351,7 +356,7 @@ class AgyImageTests(unittest.TestCase):
                 con.commit()
             remote_63_1520 = [{
                 'node_kind': 'ssh', 'environment_id': '7' * 32, 'gateway_account_id': 63,
-                'agy_effective_kernel': {'kernel': PRESET_KERNELS['1.5.20-v2'], 'preset': '1.5.20-v2',
+                'agy_effective_kernel': {'kernel': legacy_1520_kernel, 'preset': None,
                                          'source_version': '1.5.20', 'backend': 'agy_tui'},
             }]
             operation = {'original': {'release': 'orig'}, 'before': {'environments': []}}
@@ -389,4 +394,32 @@ class AgyImageTests(unittest.TestCase):
             self.assertEqual((set(), set(), set()), legacy_host._agy_gateway_usage_flags())
             with patch.object(legacy_host, 'verify_images', side_effect=AssertionError('should allow legacy upgrade')):
                 legacy_host._require_agy_161_target_support(selected)
+
+    def test_manage_build_rejects_missing_161_asset_before_registration_or_docker(self):
+        """启用 AGY 构建但缺失 V3_AGY_NATIVE_161_ASSET 时，manage.build 必须在打包登记包和 Docker 构建前即刻报错。@return 无。"""
+        import agy_artifact
+        import manage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / 'manifest.json'
+            fake_candidate = {'available': True, 'source_version': '1.5.20', 'bytes': 1, 'sha256': 'a' * 64}
+            fake_auth = {'available': True, 'source_version': '1.5.20', 'bytes': 1, 'sha256': 'a' * 64}
+
+            def fake_command(*args, **_kwargs):
+                if args[:2] == ('git', 'rev-parse'):
+                    return '0' * 40 + '\n'
+                if args[:2] == ('git', 'status'):
+                    return ''
+                raise AssertionError(f'缺失 1.6.1 执行体时不得继续执行构建命令: {args}')
+
+            with patch.object(manage, '_build_arguments', return_value=['docker', 'build']), \
+                    patch.object(manage, 'command', side_effect=fake_command), \
+                    patch.object(manage, 'stage_asset', return_value={'version': '1', 'sha256': 'b' * 64, 'bytes': 1}), \
+                    patch.object(manage, 'stage_native_candidate', return_value=(fake_auth, fake_candidate)), \
+                    patch.object(manage, 'stage_native_161_candidate', return_value=None), \
+                    patch.object(agy_artifact, 'prepare_registration', side_effect=AssertionError('不应执行登记包构建')):
+                with self.assertRaisesRegex(ValueError, 'V3_AGY_NATIVE_161_ASSET'):
+                    manage.build('ci-missing-161', manifest, prebuilt=False)
+            self.assertFalse(manifest.exists())
 

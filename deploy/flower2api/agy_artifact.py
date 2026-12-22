@@ -128,7 +128,7 @@ def _copy_tui_source(source: Path, target: Path, descriptor: dict) -> None:
 
 
 def prepare_registration(repo: Path, directory: Path) -> Path:
-    """用共享 V2 源码重建已核验的 1.5.20 + 1.6.1 双 V2 登记包。
+    """用共享 V2 源码重建已核验的单 1.6.1 V2 登记包。
     @param repo 当前源码根。@param directory 输出目录。@return 已核验归档路径。
     """
     from agy_kernel import KERNEL_FOLDER, stage
@@ -140,12 +140,9 @@ def prepare_registration(repo: Path, directory: Path) -> Path:
         source = repo / 'agy-candidates' / 'tui-1.5.20' / 'services/orchestrator/agy_runtime'
         sender = root / 'sender'
         sender.mkdir(mode=0o700)
-        v1520 = root / 'src-1520'
         v161 = root / 'src-161'
-        # 1.5.20-v2 沿用无 source_version 的 adapter.json 以完全兼容历史已登记目录；1.6.1-v2 显式声明目标版本。
-        _copy_tui_source(source, v1520, {'backend': TUI_BACKEND})
         _copy_tui_source(source, v161, {'backend': TUI_BACKEND, 'source_version': CANDIDATE_161_VERSION})
-        identifiers = (stage(v1520, sender), stage(v161, sender))
+        identifiers = (stage(v161, sender),)
         if identifiers != REGISTRATION_KERNELS:
             raise ValueError(f'AGY V2 登记身份不符，请核对发行源码与编译工具：{identifiers}')
         archive = root / REGISTRATION_ARCHIVE

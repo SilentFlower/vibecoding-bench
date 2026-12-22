@@ -71,7 +71,7 @@ export const agyPreparationReasons: Record<string, string> = {
   agy_status_failed: '读取进程状态失败',
   agy_credentials_unavailable: '运行凭据暂不可用',
   agy_warm_failed: '热进程启动失败',
-  agy_retired_kernel: 'AGY V1 / 1.5.9 请求内核已退役，请切换或重建为 1.5.20 V2',
+  agy_retired_kernel: 'AGY 1.5.20 / V1 / 1.5.9 请求内核已退役，请切换或重建为 1.6.1 V2',
   sender_upgrade_required: '发送器需升级',
 };
 

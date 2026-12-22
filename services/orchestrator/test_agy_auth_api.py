@@ -190,78 +190,23 @@ class AgyAuthApiTests(unittest.TestCase):
         with patch.dict(os.environ, {'V3_INTERNAL_TOKEN': secret}):
             asyncio.run(run())
 
-    def test_agy_account_source_version_resolves_local_and_remote_ssh_accounts(self):
-        """验证管理侧内核版本解析：本地直读、远端缓存命中、未登记默认 1.5.20，异常与失联 fail-closed。@return 无。"""
+    def test_get_agy_auth_manager_initializes_with_hostname_lookup_only(self):
+        """验证清理循环与管理路由共用 _get_agy_auth_manager，且不再注入已移除的多版本解析回调。@return 无。"""
         import tempfile
         from pathlib import Path
-        from agy_kernel_selection import record_observed_source_version
 
         with tempfile.TemporaryDirectory() as folder:
             runtime = SimpleNamespace(
                 data=Path(folder), client=Mock(), image='img', network='net',
             )
-            row = {'environment_id': 'a' * 32, 'gateway_account_id': 11, 'generation': 2}
-
-            # 0. 未登记环境（首次建号）或本地未选核环境默认 1.5.20；本地配置损坏返回 None 时 fail-closed。
-            with (patch.multiple(main, account_runtime=runtime, agy_placement=None),
-                  patch('agy_environment.lookup', return_value=None)):
-                self.assertEqual('1.5.20', main._agy_account_source_version(99))
-            with (patch.multiple(main, account_runtime=runtime, agy_placement=None),
-                  patch('agy_environment.lookup', return_value=row),
-                  patch('agy_kernel.effective_kernel', return_value={'kernel': None, 'preset': None})):
-                self.assertEqual('1.5.20', main._agy_account_source_version(11))
-            with (patch.multiple(main, account_runtime=runtime, agy_placement=None),
-                  patch('agy_environment.lookup', return_value=row),
-                  patch('agy_kernel.effective_kernel', return_value=None)):
-                with self.assertRaisesRegex(ValueError, 'AGY 账号内核版本待核对'):
-                    main._agy_account_source_version(11)
-
-            # 1. 本地账号：直读 effective_kernel。
-            with (patch.multiple(main, account_runtime=runtime, agy_placement=None),
-                  patch('agy_environment.lookup', return_value=row),
-                  patch('agy_kernel.effective_kernel', return_value={'source_version': '1.6.1'})):
-                self.assertEqual('1.6.1', main._agy_account_source_version(11))
-
-            # 2. 远端 SSH 账号且中央已有缓存：零 SSH 往返直接命中缓存。
-            record_observed_source_version(runtime, row, '1.6.1')
-            placement = SimpleNamespace(
-                store=SimpleNamespace(agy_assignment=Mock(return_value={'kind': 'ssh', 'phase': 'ready'})),
-                control=Mock(),
-            )
-            with (patch.multiple(main, account_runtime=runtime, agy_placement=placement),
-                  patch('agy_environment.lookup', return_value=row)):
-                self.assertEqual('1.6.1', main._agy_account_source_version(11))
-                placement.control.assert_not_called()
-
-            # 3. 远端 SSH 账号尚无缓存时按需触发一次 kernel-read；节点失联或归属库异常必须 fail-closed 报错，绝不静默降级 1.5.20。
-            row_uncached = {'environment_id': 'b' * 32, 'gateway_account_id': 12, 'generation': 1}
-            placement.control.return_value = (True, {'current': {'source_version': '1.6.1'}})
-            with (patch.multiple(main, account_runtime=runtime, agy_placement=placement),
-                  patch('agy_environment.lookup', return_value=row_uncached)):
-                self.assertEqual('1.6.1', main._agy_account_source_version(12))
-                placement.control.assert_called_once_with(row_uncached, 'kernel-read', {})
-
-            placement.control.reset_mock()
-            placement.control.side_effect = RuntimeError('ssh unreachable')
-            with (patch.multiple(main, account_runtime=runtime, agy_placement=placement),
-                  patch('agy_environment.lookup', return_value=row_uncached)):
-                with self.assertRaisesRegex(ValueError, 'AGY 账号内核版本待核对'):
-                    main._agy_account_source_version(12)
-
-            placement.store.agy_assignment.side_effect = RuntimeError('db error')
-            with (patch.multiple(main, account_runtime=runtime, agy_placement=placement),
-                  patch('agy_environment.lookup', return_value=row_uncached)):
-                with self.assertRaisesRegex(ValueError, 'AGY 账号内核版本待核对'):
-                    main._agy_account_source_version(12)
-
-            # 4. 清理循环与管理路由共用 _get_agy_auth_manager，均注入 hostname 与 source_version 回调。
+            self.assertFalse(hasattr(main, '_agy_account_source_version'))
             (Path(folder) / 'agy-auth').mkdir(mode=0o700)
             with patch.multiple(main, account_runtime=runtime, _agy_auth_manager=None,
                                 BENCH_DATA=Path(folder), HOST_BENCH_DATA=Path(folder)):
                 created = main._get_agy_auth_manager(require_existing_dir=True)
                 self.assertIsNotNone(created)
                 self.assertIs(created.hostname_lookup, main._agy_account_hostname)
-                self.assertIs(created.source_version_lookup, main._agy_account_source_version)
+                self.assertEqual('1.6.1', created._resolve_source_version({'kind': 'quota', 'account_id': 11}))
 
     def test_v3_agy_auth_exchange_maps_whitelisted_client_errors_to_400(self):
         """exchange 动作命中 3 条固定业务拒收文案时返回 HTTP 400 与原固定中文 detail，其余错误仍返回 503 通用文案。@return 无。"""

@@ -119,7 +119,7 @@ class ClusterUiFixture(Fixture):
                 if not match[2]:
                     assert re.fullmatch('[a-f0-9]{32}', body['operation_id'])
                     assert body['revision'] == assignment['revision']
-                    assert body['version'] == ('1.5.20' if agy else '2.1.293')
+                    assert body['version'] == ('1.6.1' if agy else '2.1.293')
                     target = next(row for row in self.nodes if row['id'] == body['node_id'])
                     source = next(row for row in self.nodes if row['id'] == assignment['node_id'])
                     payload = {'operation_id': body['operation_id'], 'account_id': account_id,

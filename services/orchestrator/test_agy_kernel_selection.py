@@ -69,7 +69,8 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.image_name = os.environ.get('AGY_KERNEL_TEST_IMAGE')
         self.labels = {'vibebench.product': 'v3', 'vibebench.role': 'account',
             'vibebench.release': 'synthetic-agy', 'vibebench.isolation-version': str(ISOLATION_VERSION),
-            CANDIDATE_LABEL: 'agy,agy_tui', 'vibebench.agy-tool-continuation-protocol': '1',
+            CANDIDATE_LABEL: 'agy_tui', CANDIDATE_161_LABEL: 'agy_tui',
+            'vibebench.agy-tool-continuation-protocol': '1',
             'vibebench.agy-progress-prompt-protocol': '1',
             'vibebench.agy-subagent-prompt-protocol': '1',
             'vibebench.agy-runtime-protocol': '1', 'vibebench.agy-runtime-source-sha256': CANDIDATE_SHA256}
@@ -258,14 +259,74 @@ class AgyKernelSelectionTests(unittest.TestCase):
             })
         return identifier
 
+    def seed_retired_1520_v2_environment(self, runtime: AccountRuntime, account: int, *,
+                                         write_sender: bool = True, release: str | None = None) -> str:
+        """在指定运行时落盘存量 1.5.20 V2 登记与发送配置，用于测试只读解析、退役拦截与自动收敛。
+        @param runtime 目标运行时。
+        @param account 网关账号。
+        @param write_sender 是否写入 sender.json。
+        @param release 可选批次号。
+        @return 历史 1.5.20 V2 摘要。
+        """
+        row = self.rows[account]
+        root = runtime._root(row)
+        sender = root / 'runtime/sender'
+        parent = sender / KERNEL_FOLDER
+        parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        sender.chmod(0o755)
+        parent.chmod(0o755)
+        files = {}
+        with tempfile.TemporaryDirectory(dir=parent) as tmp:
+            pkg = Path(tmp) / 'agy_runtime'
+            pkg.mkdir(parents=True, mode=0o755)
+            modules = {
+                '__init__.py': b'',
+                'adapter.py': b'VERSION = 2\n',
+                'interactive.py': b'SOURCE_VERSION = "1.5.20"\n',
+                'storage.py': b'VERSION = 2\n',
+                'tui_catalog.py': b'VERSION = 2\n',
+                'tui_supervisor.py': b'VERSION = 2\n',
+                'adapter.json': b'{"backend":"agy_tui"}\n',
+            }
+            for name, data in modules.items():
+                path = pkg / name
+                path.write_bytes(data)
+                path.chmod(0o444)
+                files[name] = hashlib.sha256(data).hexdigest()
+            metadata = {
+                'backend': 'agy_tui', 'protocol_version': 2,
+                'source_version': '1.5.20', 'source_sha256': CANDIDATE_SHA256,
+                'files': files,
+            }
+            identifier = _identity(metadata)
+            folder = parent / identifier
+            if not folder.exists():
+                folder.mkdir(mode=0o755)
+                copytree(pkg, folder / 'agy_runtime')
+                (folder / 'agy_runtime').chmod(0o755)
+                atomic_json(folder / 'kernel.json', metadata, 0o444)
+        if write_sender:
+            runtime._write_sender_config(row, {
+                'binding': {'account_id': account, 'environment_id': row['environment_id'],
+                    'generation': row['generation'], 'release_id': release or self.labels['vibebench.release'],
+                    'endpoint': 'http://127.0.0.1:8091', 'secret': 'synthetic-service-secret-32-bytes'},
+                'proxy_url': 'http://127.0.0.1:9',
+                'allowed_origin': 'https://cloudcode-pa.googleapis.com',
+                'agy': {'protocol_version': 2, 'backend': 'agy_tui', 'adapter_revision': identifier,
+                    'source_sha256': CANDIDATE_SHA256, 'binary_path': CANDIDATE_BINARY,
+                    'module_root': f'/run/v3/agy-kernels/{identifier}', 'work_root': f'/native/agy/kernels/{identifier}',
+                    'max_workers': 1, 'memory_mib': 768},
+            })
+        return identifier
+
     def test_release_first_choice_v2_isolation_and_v1_rejection(self) -> None:
-        """冷环境登记唯一 V2 预设，独立账号隔离，且拒绝登记或切换到已退役 V1。@return 无。"""
+        """冷环境登记唯一 1.6.1 V2 预设，独立账号隔离，且拒绝登记或切换到已退役 V1 与 1.5.20 V2。@return 无。"""
         self.assertEqual([], self.read(17)['candidates'])
         self.assertEqual([], self.read(18)['candidates'])
-        self.apply(18, '1.5.20-v2')
+        self.apply(18, '1.6.1-v2')
         self.assertEqual([], self.read(17)['candidates'])
-        self.assertEqual([PRESET_KERNELS['1.5.20-v2']], self.read(18)['candidates'])
-        self.assert_preset(18, '1.5.20-v2')
+        self.assertEqual([PRESET_KERNELS['1.6.1-v2']], self.read(18)['candidates'])
+        self.assert_preset(18, '1.6.1-v2')
 
         # 拒绝通过 stage() 登记 V1 包。
         v1_source = self.root / 'v1-source'
@@ -280,32 +341,41 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.assertEqual({'kernel': v1_id, 'preset': None, 'source_version': '1.5.20', 'backend': 'agy'},
             catalog['selection']['current'])
         self.assertEqual(422, self.submit(17, '1.5.20-v1').status_code)
+        self.assertEqual(422, self.submit(17, '1.5.20-v2').status_code)
 
-        # 管理员可将存量 V1 账号热切至现役 1.5.20-v2；切换后再向同一账号提交自身磁盘仍存的 V1 摘要，必须返回精确退役错误。
-        self.apply(17, '1.5.20-v2')
-        self.assert_preset(17, '1.5.20-v2')
-        self.assertEqual(PRESET_KERNELS['1.5.20-v2'],
+        # 存量 1.5.20-v2 盘面也可只读解析，不进可选候选；管理员可热切至 1.6.1-v2，且无法再切回 1.5.20-v2 摘要。
+        v1520_id = self.seed_retired_1520_v2_environment(self.runtime, 17)
+        catalog_1520 = self.read(17)
+        self.assertEqual([], catalog_1520['candidates'])
+        self.assertEqual({'kernel': v1520_id, 'preset': None, 'source_version': '1.5.20', 'backend': 'agy_tui'},
+            catalog_1520['selection']['current'])
+
+        # 管理员可将存量 1.5.20 账号热切至现役 1.6.1-v2；切换后再向同一账号提交磁盘仍存的 V1 或 1.5.20 V2 摘要，必须返回精确退役错误。
+        self.apply(17, '1.6.1-v2')
+        self.assert_preset(17, '1.6.1-v2')
+        self.assertEqual(PRESET_KERNELS['1.6.1-v2'],
             self.runtime.read_sender_configuration(self.rows[17])['agy']['adapter_revision'])
-        rejected = self.client.post(self.path(17), json={'expected_generation': self.rows[17]['generation'],
-            'expected_kernel': PRESET_KERNELS['1.5.20-v2'], 'kernel': v1_id})
-        self.assertEqual(409, rejected.status_code)
-        self.assertEqual(RETIRED_KERNEL_ERROR, rejected.json()['detail'])
-        self.assert_preset(17, '1.5.20-v2')
+        for retired_digest in (v1_id, v1520_id):
+            rejected = self.client.post(self.path(17), json={'expected_generation': self.rows[17]['generation'],
+                'expected_kernel': PRESET_KERNELS['1.6.1-v2'], 'kernel': retired_digest})
+            self.assertEqual(409, rejected.status_code)
+            self.assertEqual(RETIRED_KERNEL_ERROR, rejected.json()['detail'])
+        self.assert_preset(17, '1.6.1-v2')
         rows = self.client.get('/api/environments', params={'agy_accounts': 18}).json()
         self.assertEqual([18], [row['gateway_account_id'] for row in rows])
-        self.assertEqual('1.5.20-v2', rows[0]['agy_kernel']['current']['preset'])
+        self.assertEqual('1.6.1-v2', rows[0]['agy_kernel']['current']['preset'])
         self.assertEqual({}, self.leases)
 
     def test_cold_product_choice_enters_first_transport_binding(self) -> None:
-        """首次创建角色时复用已保存 V2 内核，并返回对应真实配置。@return 无。"""
-        self.apply(17, '1.5.20-v2')
+        """首次创建角色时复用已保存 1.6.1 V2 内核，并返回对应真实配置。@return 无。"""
+        self.apply(17, '1.6.1-v2')
         row = self.rows[17]
         configuration = {'account_id':17, 'platform':'antigravity', 'auth_type':'oauth', 'status':'active',
             'credential_state': {'phase':'ready'}, 'proxy_url':'http://127.0.0.1:9', 'concurrency':1}
 
         def create(runtime, environment, account, _name, _write):
             options = account['agy_sender']
-            self.assertEqual(PRESET_KERNELS['1.5.20-v2'], options['adapter_revision'])
+            self.assertEqual(PRESET_KERNELS['1.6.1-v2'], options['adapter_revision'])
             runtime._update(environment, generation=1)
             runtime._write_sender_config(environment, {'binding': {'account_id':17,
                 'environment_id':environment['environment_id'], 'generation':1,
@@ -327,7 +397,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
         else:
             self.assertNotIn('agy_subagent_prompt_protocol', binding)
         self.assertEqual(1, binding['generation'])
-        self.assert_preset(17, '1.5.20-v2')
+        self.assert_preset(17, '1.6.1-v2')
 
     def test_tui_stream_binding_requires_image_label_and_registered_kernel(self) -> None:
         """V2 长流预算由镜像标签与已登记内核的能力文件共同开启。@return 无。"""
@@ -336,7 +406,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
         for account, label in ((17, None), (18, '1800')):
             if label:
                 self.labels['vibebench.agy-tui-stream-seconds'] = label
-            self.apply(account, '1.5.20-v2')
+            self.apply(account, '1.6.1-v2')
             configuration = {'account_id':account, 'platform':'antigravity', 'auth_type':'oauth', 'status':'active',
                 'credential_state': {'phase':'ready'}, 'proxy_url':'http://127.0.0.1:9', 'concurrency':1}
 
@@ -371,7 +441,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
                 self.labels[prompt_label] = subagent_label
             else:
                 self.labels.pop(prompt_label, None)
-            self.apply(account, '1.5.20-v2')
+            self.apply(account, '1.6.1-v2')
             configuration = {'account_id':account, 'platform':'antigravity', 'auth_type':'oauth', 'status':'active',
                 'credential_state': {'phase':'ready'}, 'proxy_url':'http://127.0.0.1:9', 'concurrency':1}
 
@@ -404,7 +474,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
                 self.labels['vibebench.agy-credential-relay-protocol'] = label
             else:
                 self.labels.pop('vibebench.agy-credential-relay-protocol', None)
-            self.apply(account, '1.5.20-v2')
+            self.apply(account, '1.6.1-v2')
             configuration = {'account_id':account, 'platform':'antigravity', 'auth_type':'oauth', 'status':'active',
                 'credential_state': {'phase':'ready'}, 'proxy_url':'http://127.0.0.1:9', 'concurrency':1}
 
@@ -433,7 +503,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
                 self.labels['vibebench.sender-body-zstd-protocol'] = label
             else:
                 self.labels.pop('vibebench.sender-body-zstd-protocol', None)
-            self.apply(account, '1.5.20-v2')
+            self.apply(account, '1.6.1-v2')
             configuration = {'account_id': account, 'platform': 'antigravity', 'auth_type': 'oauth', 'status': 'active',
                 'credential_state': {'phase': 'ready'}, 'proxy_url': 'http://127.0.0.1:9', 'concurrency': 1}
 
@@ -463,7 +533,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
                     self.labels['vibebench.agy-pdf-render-protocol'] = label
                 else:
                     self.labels.pop('vibebench.agy-pdf-render-protocol', None)
-                self.apply(account, '1.5.20-v2')
+                self.apply(account, '1.6.1-v2')
                 configuration = {'account_id': account, 'platform': 'antigravity', 'auth_type': 'oauth', 'status': 'active',
                     'credential_state': {'phase': 'ready'}, 'proxy_url': 'http://127.0.0.1:9', 'concurrency': 1}
 
@@ -494,8 +564,8 @@ class AgyKernelSelectionTests(unittest.TestCase):
                     self.assertNotIn('agy_pdf_render_protocol', binding)
 
     def test_new_release_first_wake_preserves_v2_and_converges_retired_v1_and_159(self) -> None:
-        """跨批次首次启动保留现役 V2，并自动将原 1.5.20 V1 与 1.5.9 账号收敛至 1.5.20 V2。@return 无。"""
-        self.apply(17, '1.5.20-v2')
+        """跨批次首次启动保留现役 1.6.1 V2，并自动将原 1.5.20 V2、1.5.20 V1 与 1.5.9 账号收敛至 1.6.1 V2。@return 无。"""
+        self.apply(17, '1.6.1-v2')
         self.attach_configuration(17)
         self.seed_retired_v1_environment(self.runtime, 18)
         register(self.runtime, 19)
@@ -504,9 +574,12 @@ class AgyKernelSelectionTests(unittest.TestCase):
             'environment_id': legacy['environment_id'], 'generation': legacy['generation'],
             'release_id': self.labels['vibebench.release']},
             'agy': {'module_root': '/opt/v3/python', 'source_sha256': LEGACY_SOURCE_SHA256}})
+        row21 = register(self.runtime, 21)
+        self.rows[21] = row21
+        self.seed_retired_1520_v2_environment(self.runtime, 21)
         target_release = 'synthetic-agy-next'
         target_image = SimpleNamespace(id='synthetic-target', attrs={'Config': {'Labels': {
-            **self.labels, 'vibebench.release': target_release, CANDIDATE_LABEL: 'agy_tui'}}})
+            **self.labels, 'vibebench.release': target_release, CANDIDATE_161_LABEL: 'agy_tui'}}})
         target_docker = Mock()
         target_docker.images.get.return_value = target_image
         target_docker.containers.create.return_value.get_archive.side_effect = self.docker_archive
@@ -529,18 +602,21 @@ class AgyKernelSelectionTests(unittest.TestCase):
                 patch.object(self.runtime, '_make_room'), patch.object(self.runtime, '_wait_network'), \
                 patch.object(self.runtime, '_sender_active', return_value=0), \
                 patch('agy_environment.create_environment', side_effect=create):
-            for account in (17, 18, 19, 20):
+            for account in (17, 18, 19, 20, 21):
                 with self.subTest(account=account):
                     binding = transport(self.runtime, account)
                     self.assertEqual(target_release, binding['release_id'])
                     self.assertEqual('agy_tui', binding.get('agy_request_backend'))
                     row = self.client.get('/api/environments', params={'agy_accounts': account}).json()[0]
-                    self.assertEqual(PRESET_KERNELS['1.5.20-v2'], row['agy_kernel']['current']['kernel'])
-                    self.assertEqual('1.5.20-v2', row['agy_kernel']['current']['preset'])
+                    self.assertEqual(PRESET_KERNELS['1.6.1-v2'], row['agy_kernel']['current']['kernel'])
+                    self.assertEqual('1.6.1-v2', row['agy_kernel']['current']['preset'])
 
     def test_retired_presets_release_pending_lease_and_reject_resubmission(self) -> None:
-        """1.5.9 与 1.5.20-v1 旧待切记录均可对账释放租约并收口报错，且原预设及旧摘要不可再提交。@return 无。"""
-        for account, retired_preset, revision in ((17, '1.5.9', 'c' * 32), (18, '1.5.20-v1', 'd' * 32)):
+        """1.5.9、1.5.20-v1 与 1.5.20-v2 旧待切记录均可对账释放租约并收口报错，且原预设及旧摘要不可再提交。@return 无。"""
+        row19 = register(self.runtime, 19)
+        self.rows[19] = row19
+        self.active[19] = 0
+        for account, retired_preset, revision in ((17, '1.5.9', 'c' * 32), (18, '1.5.20-v1', 'd' * 32), (19, '1.5.20-v2', 'f' * 32)):
             with self.subTest(preset=retired_preset):
                 row = self.rows[account]
                 path = self.runtime.data / 'agy-kernel-selections' / (row['environment_id'] + '.json')
@@ -563,11 +639,11 @@ class AgyKernelSelectionTests(unittest.TestCase):
                     'expected_kernel': None, 'kernel': None})
                 self.assertEqual(409, response.status_code)
                 self.assertEqual(RETIRED_KERNEL_ERROR, response.json()['detail'])
-                self.apply(account, '1.5.20-v2')
-                self.assert_preset(account, '1.5.20-v2')
+                self.apply(account, '1.6.1-v2')
+                self.assert_preset(account, '1.6.1-v2')
 
     def test_mixed_version_running_v1_account_hot_switches_to_v2_from_target_image(self) -> None:
-        """控制面升级后运行在旧版双内核镜像上的存量 V1 账号，首次热切 V2 从目标镜像提取归档并校验旧容器能力。@return 无。"""
+        """控制面升级后运行在旧版双内核镜像上的存量 V1 / 1.5.20 账号，首次热切 1.6.1 V2 从目标镜像提取归档并校验旧容器能力。@return 无。"""
         if self.image_name:
             self.skipTest('混合旧镜像热切使用合成新旧镜像对象')
         old_release = 'ci-162-1'
@@ -576,9 +652,9 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.runtime._update(row, state='ready', sender_container_id='old-v1-sender')
         self.runtime._running_sender_active = Mock(return_value=0)
         old_image = SimpleNamespace(id='sha256:' + '1' * 64, attrs={'Config': {'Labels': {
-            **self.labels, 'vibebench.release': old_release, CANDIDATE_LABEL: 'agy,agy_tui'}}})
+            **self.labels, 'vibebench.release': old_release, CANDIDATE_161_LABEL: 'agy_tui'}}})
         new_image = SimpleNamespace(id='sha256:' + '2' * 64, attrs={'Config': {'Labels': {
-            **self.labels, 'vibebench.release': self.labels['vibebench.release'], CANDIDATE_LABEL: 'agy,agy_tui'}}})
+            **self.labels, 'vibebench.release': self.labels['vibebench.release'], CANDIDATE_161_LABEL: 'agy_tui'}}})
         atomic_json(self.runtime._root(row) / 'runtime/account-image.json', {
             'schema_version': 1, 'environment_id': row['environment_id'], 'release': old_release,
             'reference': f'ghcr.io/silentflower/flower2api-account:v3-{old_release}',
@@ -589,7 +665,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
         old_sender.exec_run.return_value = SimpleNamespace(exit_code=0, output=b'')
 
         def create_archive_container(image_id, **kwargs):
-            # 确认归档一定从新版目标镜像提取，绝不读取旧镜像的双内核归档。
+            # 确认归档一定从新版目标镜像提取，绝不读取旧镜像的归档。
             self.assertEqual(new_image.id, image_id)
             container = Mock()
             container.get_archive.side_effect = self.docker_archive
@@ -601,19 +677,20 @@ class AgyKernelSelectionTests(unittest.TestCase):
         gate_dir.mkdir(exist_ok=True)
         with patch.dict(os.environ, {'V3_UPDATE_GATE_DIR': str(gate_dir)}), \
                 patch('account_isolation.role_container', return_value=old_sender):
-            selection_state = self.apply(17, '1.5.20-v2')
-            self.assertEqual('1.5.20-v2', selection_state['current']['preset'])
-            self.assert_preset(17, '1.5.20-v2')
+            selection_state = self.apply(17, '1.6.1-v2')
+            self.assertEqual('1.6.1-v2', selection_state['current']['preset'])
+            self.assert_preset(17, '1.6.1-v2')
         old_sender.exec_run.assert_called_once()
         self.assertEqual({}, self.leases)
 
-        # 若旧运行镜像缺少 TUI_BACKEND，则热切在提取前直接拒绝，保留原配置。
+        # 若旧运行镜像缺少 1.6.1 TUI_BACKEND，则热切在提取前直接拒绝，保留原配置。
         legacy_release = 'ci-160-1'
         v1_id_18 = self.seed_retired_v1_environment(self.runtime, 18, release=legacy_release)
         row_18 = self.rows[18]
         self.runtime._update(row_18, state='ready', sender_container_id='old-v1-only-sender')
         legacy_only_image = SimpleNamespace(id='sha256:' + '3' * 64, attrs={'Config': {'Labels': {
-            **self.labels, 'vibebench.release': legacy_release, CANDIDATE_LABEL: 'agy'}}})
+            **{k: v for k, v in self.labels.items() if k != CANDIDATE_161_LABEL},
+            'vibebench.release': legacy_release, CANDIDATE_LABEL: 'agy_tui'}}})
         atomic_json(self.runtime._root(row_18) / 'runtime/account-image.json', {
             'schema_version': 1, 'environment_id': row_18['environment_id'], 'release': legacy_release,
             'reference': f'ghcr.io/silentflower/flower2api-account:v3-{legacy_release}',
@@ -623,13 +700,13 @@ class AgyKernelSelectionTests(unittest.TestCase):
         legacy_sender.attrs = {'Config': {'Labels': legacy_only_image.attrs['Config']['Labels']}}
         with patch.dict(os.environ, {'V3_UPDATE_GATE_DIR': str(gate_dir)}), \
                 patch('account_isolation.role_container', return_value=legacy_sender):
-            rejected = self.submit(18, '1.5.20-v2')
+            rejected = self.submit(18, '1.6.1-v2')
         self.assertEqual(409, rejected.status_code)
-        self.assertIn('未声明所选 1.5.20 内核能力', rejected.json()['detail'])
+        self.assertIn('未声明所选 1.6.1 内核能力', rejected.json()['detail'])
         self.assertEqual(v1_id_18, selection(self.runtime, row_18))
 
     def test_rollback_roundtrip_preserves_v162_compatible_config_and_selection(self) -> None:
-        """旧版 V1 账号升入本版收敛为 V2 并收口退役待切后，持久配置与待切文件仍兼容回退至 v1.62.0 读取。@return 无。"""
+        """旧版 1.5.20 待切收口后，热切至 1.6.1 V2 落盘的完整配置与目录清单保持契约兼容。@return 无。"""
         v1_id = self.seed_retired_v1_environment(self.runtime, 17)
         row = self.rows[17]
         revision = 'e' * 32
@@ -638,22 +715,21 @@ class AgyKernelSelectionTests(unittest.TestCase):
         atomic_json(selection_file, {
             'account_id': 17, 'generation': row['generation'], 'assignment_revision': 0,
             'release': self.labels['vibebench.release'], 'expected_kernel': v1_id,
-            'preset': '1.5.20-v1', 'revision': revision, 'error': None,
+            'preset': '1.5.20-v2', 'revision': revision, 'error': None,
         })
         self.leases[17] = {'owner': 'maintenance:agy-kernel:' + revision, 'generation': 'lease-fixture',
             'phase': 'draining', 'expires_at': int(time.time()) - 1, 'exclusive': True}
         reconcile(self.runtime, None, Mock())
         self.assertEqual({}, self.leases)
 
-        # 验证落盘后的待切文件字段集合与类型严格匹配 v1.62.0 的 _read() 契约（preset='1.5.20-v1' 在 v1.62.0 仍属合法预设）。
         settled = json.loads(selection_file.read_text())
         self.assertEqual({'account_id', 'generation', 'assignment_revision', 'release',
             'expected_kernel', 'preset', 'revision', 'error'}, set(settled))
-        self.assertEqual('1.5.20-v1', settled['preset'])
+        self.assertEqual('1.5.20-v2', settled['preset'])
         self.assertEqual(RETIRED_KERNEL_ERROR, settled['error'])
 
-        # 随后通过热切收敛为 V2，确认落盘完整 SenderConfig 与目录清单完全兼容 v1.62.0 及 Rust 发送器契约。
-        self.apply(17, '1.5.20-v2')
+        # 随后通过热切收敛为 1.6.1 V2，确认落盘完整 SenderConfig 与目录清单严格对齐 Rust 发送器契约。
+        self.apply(17, '1.6.1-v2')
         sender_cfg = self.runtime.read_sender_configuration(row)
         self.assertEqual({'binding', 'proxy_url', 'allowed_origin', 'agy'}, set(sender_cfg))
         self.assertEqual({'account_id', 'environment_id', 'generation', 'release_id', 'endpoint', 'secret'},
@@ -663,11 +739,12 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.assertEqual('http://127.0.0.1:9', sender_cfg['proxy_url'])
         self.assertEqual('https://cloudcode-pa.googleapis.com', sender_cfg['allowed_origin'])
         agy_cfg = sender_cfg['agy']
-        v2_id = PRESET_KERNELS['1.5.20-v2']
+        v2_id = PRESET_KERNELS['1.6.1-v2']
         self.assertEqual(2, agy_cfg['protocol_version'])
         self.assertEqual('agy_tui', agy_cfg['backend'])
         self.assertEqual(v2_id, agy_cfg['adapter_revision'])
-        self.assertEqual(CANDIDATE_SHA256, agy_cfg['source_sha256'])
+        self.assertEqual(CANDIDATE_161_SHA256, agy_cfg['source_sha256'])
+        self.assertEqual(CANDIDATE_161_BINARY, agy_cfg['binary_path'])
         self.assertEqual(f'/run/v3/agy-kernels/{v2_id}', agy_cfg['module_root'])
         self.assertEqual(f'/native/agy/kernels/{v2_id}', agy_cfg['work_root'])
         self.assertFalse(selection_file.exists())
@@ -675,20 +752,22 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.assertEqual({'backend', 'protocol_version', 'source_version', 'source_sha256', 'files'}, set(receipt))
 
     def test_legacy_remote_node_v1_candidates_are_filtered_and_rejected_centrally(self) -> None:
-        """旧版远端节点返回双候选目录时，中央 GET 过滤掉 V1、POST 精确提交 V1 摘要在持租前拦截且 V2 正常通过。@return 无。"""
+        """旧版远端节点返回混合候选目录时，中央 GET 过滤掉 V1 与 1.5.20 V2、POST 精确提交退役摘要在持租前拦截且现役 1.6.1 V2 正常通过。@return 无。"""
         row = self.rows[17]
         v1_id = '3' * 64
-        v2_id = PRESET_KERNELS['1.5.20-v2']
+        v1520_id = '2' * 64
+        v2_id = PRESET_KERNELS['1.6.1-v2']
         v2_alt = '4' * 64
         legacy_catalog = {
             'generation': row['generation'], 'kernel': v2_id,
-            'candidates': [v1_id, v2_id, v2_alt],
+            'candidates': [v1_id, v1520_id, v2_id, v2_alt],
             'candidate_implementations': {
                 v1_id: {'backend': 'agy', 'source_version': '1.5.20'},
-                v2_id: {'backend': 'agy_tui', 'source_version': '1.5.20'},
-                v2_alt: {'backend': 'agy_tui', 'source_version': '1.5.20'},
+                v1520_id: {'backend': 'agy_tui', 'source_version': '1.5.20'},
+                v2_id: {'backend': 'agy_tui', 'source_version': '1.6.1'},
+                v2_alt: {'backend': 'agy_tui', 'source_version': '1.6.1'},
             },
-            'current': {'kernel': v2_id, 'preset': '1.5.20-v2', 'source_version': '1.5.20', 'backend': 'agy_tui'},
+            'current': {'kernel': v2_id, 'preset': '1.6.1-v2', 'source_version': '1.6.1', 'backend': 'agy_tui'},
             'tool_continuation_supported': True,
         }
         actions = []
@@ -702,7 +781,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
             if action == 'kernel-apply':
                 applied = body['change']['kernel']
                 updated = {**legacy_catalog, 'kernel': applied,
-                    'current': {'kernel': applied, 'preset': None, 'source_version': '1.5.20', 'backend': 'agy_tui'}}
+                    'current': {'kernel': applied, 'preset': None, 'source_version': '1.6.1', 'backend': 'agy_tui'}}
                 return True, {'catalog': updated}
             raise AssertionError(f'unexpected action {action}')
 
@@ -711,30 +790,33 @@ class AgyKernelSelectionTests(unittest.TestCase):
             observed = self.read(17)
             self.assertEqual([v2_id, v2_alt], observed['candidates'])
             self.assertNotIn(v1_id, observed['candidate_implementations'])
+            self.assertNotIn(v1520_id, observed['candidate_implementations'])
             self.assertFalse(observed['tool_continuation_supported'])
 
-            # 提交旧远端仍持有的 V1 摘要：中央在持租和派发 kernel-apply 前直接拒绝。
-            actions.clear()
-            rejected = self.client.post(self.path(17), json={'expected_generation': row['generation'],
-                'expected_kernel': v2_id, 'kernel': v1_id})
-            self.assertEqual(409, rejected.status_code)
-            self.assertEqual(RETIRED_KERNEL_ERROR, rejected.json()['detail'])
-            self.assertEqual(['kernel-read'], actions)
-            self.assertEqual({}, self.leases)
+            # 提交旧远端仍持有的 V1 或 1.5.20 V2 摘要：中央在持租和派发 kernel-apply 前直接拒绝。
+            for retired_digest in (v1_id, v1520_id):
+                actions.clear()
+                rejected = self.client.post(self.path(17), json={'expected_generation': row['generation'],
+                    'expected_kernel': v2_id, 'kernel': retired_digest})
+                self.assertEqual(409, rejected.status_code)
+                self.assertEqual(RETIRED_KERNEL_ERROR, rejected.json()['detail'])
+                self.assertEqual(['kernel-read'], actions)
+                self.assertEqual({}, self.leases)
 
-            # 提交现役 V2 替代摘要：正常持租派发，返回目录也已过滤 V1。
+            # 提交现役 1.6.1 V2 替代摘要：正常持租派发，返回目录也已过滤退役项。
             actions.clear()
             switched = self.client.post(self.path(17), json={'expected_generation': row['generation'],
                 'expected_kernel': v2_id, 'kernel': v2_alt})
             self.assertEqual(200, switched.status_code, switched.text)
             self.assertEqual(v2_alt, switched.json()['kernel'])
             self.assertNotIn(v1_id, switched.json()['candidates'])
+            self.assertNotIn(v1520_id, switched.json()['candidates'])
             self.assertEqual(['kernel-read', 'kernel-apply'], actions)
             self.assertEqual({}, self.leases)
 
     def test_insufficient_target_image_leaves_the_original_sender_running(self) -> None:
-        """缺少已选 V2 能力的镜像在旧角色拆除前退出，同时核对存量 V1 账号滚动升级预检会自动收敛至 V2。@return 无。"""
-        self.apply(17, '1.5.20-v2')
+        """缺少已选 1.6.1 V2 能力的镜像在旧角色拆除前退出，同时核对存量 V1 / 1.5.20 V2 账号滚动升级预检会自动收敛至 1.6.1 V2。@return 无。"""
+        self.apply(17, '1.6.1-v2')
         self.attach_configuration(17)
         row = self.rows[17]
         self.runtime._update(row, state='ready', container_id='old-cli',
@@ -748,7 +830,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
             'roles': {'cli': 'old-cli', 'network': 'old-network', 'sender': 'old-sender'}}}}
         target_docker = Mock()
         target_docker.images.get.return_value = SimpleNamespace(attrs={'Config': {'Labels': {
-            **self.labels, CANDIDATE_LABEL: 'agy'}}})
+            **{k: v for k, v in self.labels.items() if k != CANDIDATE_161_LABEL}, CANDIDATE_LABEL: 'agy_tui'}}})
         configuration = {'work_enabled': True, 'status': 'active', 'credential_state': {'phase': 'ready'}}
         with patch.object(self.runtime, 'client', target_docker), \
                 patch.object(self.runtime.gateway, '_request', return_value=configuration), \
@@ -756,27 +838,32 @@ class AgyKernelSelectionTests(unittest.TestCase):
                 patch('system_updates.image_origin', return_value=origin), \
                 patch('system_updates.sender_install_busy', return_value=False), \
                 patch('system_updates.partial_restore_ready'), patch.object(self.runtime, '_stop_environment') as stop:
-            with self.assertRaisesRegex(ValueError, '未声明所选 1.5.20 内核能力'):
+            with self.assertRaisesRegex(ValueError, '未声明所选 1.6.1 内核能力'):
                 rollout_account(self.runtime, body, record)
         stop.assert_not_called()
         current = lookup_environment(self.runtime, row['environment_id'])
         self.assertEqual(('old-sender', 'ready', row['generation']),
             (current['sender_container_id'], current['state'], current['generation']))
-        self.assertEqual(PRESET_KERNELS['1.5.20-v2'], selection(self.runtime, current))
+        self.assertEqual(PRESET_KERNELS['1.6.1-v2'], selection(self.runtime, current))
 
-        # 存量 V1 运行中账号执行重建预检时，应从目标镜像自动准备并核验 V2。
+        # 存量 V1 与 1.5.20 V2 账号执行重建预检时，均从目标镜像自动准备并核验 1.6.1 V2。
         self.seed_retired_v1_environment(self.runtime, 18)
         row_18 = self.rows[18]
         from agy_kernel import verify_rebuild_kernel
         verify_rebuild_kernel(self.runtime, row_18, self.image_name or 'synthetic-image')
-        self.assertEqual([PRESET_KERNELS['1.5.20-v2']], self.read(18)['candidates'])
+        self.assertEqual([PRESET_KERNELS['1.6.1-v2']], self.read(18)['candidates'])
+        row_22 = register(self.runtime, 22)
+        self.rows[22] = row_22
+        self.seed_retired_1520_v2_environment(self.runtime, 22)
+        verify_rebuild_kernel(self.runtime, row_22, self.image_name or 'synthetic-image')
+        self.assertEqual([PRESET_KERNELS['1.6.1-v2']], self.read(22)['candidates'])
 
     def test_configured_v2_is_distinct_from_an_unobserved_running_version(self) -> None:
-        """发送器还未报告时，保留已选 V2 并显示运行版本待观测。@return 无。"""
-        self.apply(17, '1.5.20-v2')
+        """发送器还未报告时，保留已选 1.6.1 V2 并显示运行版本待观测。@return 无。"""
+        self.apply(17, '1.6.1-v2')
         self.attach_configuration(17)
         row = self.client.get('/api/environments', params={'agy_accounts': 17}).json()[0]
-        self.assertEqual('1.5.20-v2', row['agy_kernel']['current']['preset'])
+        self.assertEqual('1.6.1-v2', row['agy_kernel']['current']['preset'])
         self.assertIsNone(row['agy_runtime'].get('version'))
         self.assertIsNone(row['agy_runtime'].get('source_sha256'))
         self.assertNotIn('loaded_kernel', row['agy_runtime'])
@@ -784,23 +871,23 @@ class AgyKernelSelectionTests(unittest.TestCase):
         stored['binding'].update(endpoint='http://127.0.0.1:9', secret='synthetic')
         self.runtime._write_sender_config(self.rows[17], stored)
         status = {'environment_id': row['environment_id'], 'generation': row['generation'], 'active': 0,
-            'agy': {'state': 'ready', 'module_root': stored['agy']['module_root'], 'source_sha256': CANDIDATE_SHA256}}
+            'agy': {'state': 'ready', 'module_root': stored['agy']['module_root'], 'source_sha256': CANDIDATE_161_SHA256}}
         with patch.object(self.runtime, 'role_status', return_value={'sender': 'running'}), \
                 patch('agy_environment.build_opener') as opener:
             opener.return_value.open.return_value.__enter__.return_value.read.return_value = json.dumps(status).encode()
             row = self.client.get('/api/environments', params={'agy_accounts': 17}).json()[0]
-        self.assertEqual('1.5.20', row['agy_runtime']['version'])
-        self.assertEqual(PRESET_KERNELS['1.5.20-v2'], row['agy_runtime']['loaded_kernel'])
+        self.assertEqual('1.6.1', row['agy_runtime']['version'])
+        self.assertEqual(PRESET_KERNELS['1.6.1-v2'], row['agy_runtime']['loaded_kernel'])
 
     def test_active_generation_and_sender_tool_wait_reconcile(self) -> None:
-        """原请求和工具等待分别阻止存量 V1 切换至 V2，后台排空后自动提交。@return 无。"""
+        """原请求和工具等待分别阻止存量 V1 切换至 1.6.1 V2，后台排空后自动提交。@return 无。"""
         self.seed_retired_v1_environment(self.runtime, 17)
         original = self.runtime.read_sender_configuration(self.rows[17])
         self.active[17] = 1
         physical = Mock(return_value=0)
         self.runtime._running_sender_active = physical
-        saved = self.apply(17, '1.5.20-v2')
-        self.assertEqual('1.5.20-v2', saved['pending'])
+        saved = self.apply(17, '1.6.1-v2')
+        self.assertEqual('1.6.1-v2', saved['pending'])
         self.assertEqual(saved, self.read(17)['selection'])
         self.assertEqual(original, self.runtime.read_sender_configuration(self.rows[17]))
         self.assertEqual({}, self.leases)
@@ -825,7 +912,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
                     await worker
 
         asyncio.run(run_background())
-        self.assert_preset(17, '1.5.20-v2')
+        self.assert_preset(17, '1.6.1-v2')
         self.assertEqual({}, self.leases)
 
     def test_reconcile_forces_switch_after_bounded_drain(self) -> None:
@@ -833,9 +920,9 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.seed_retired_v1_environment(self.runtime, 17)
         self.active[17] = 1
         self.runtime._running_sender_active = Mock(return_value=0)
-        saved = self.apply(17, '1.5.20-v2')
+        saved = self.apply(17, '1.6.1-v2')
         # 改选请求只试一次空闲切换，忙时立即返回待切。
-        self.assertEqual('1.5.20-v2', saved['pending'])
+        self.assertEqual('1.6.1-v2', saved['pending'])
         self.assertEqual({}, self.leases)
         interrupted = []
 
@@ -851,7 +938,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
         with patch('agy_kernel.FORCE_DRAIN_SECONDS', 1), patch('agy_kernel.FORCE_SETTLE_SECONDS', 1):
             reconcile(self.runtime, None, control)
         self.assertEqual([self.rows[17]['environment_id']], interrupted)
-        self.assert_preset(17, '1.5.20-v2')
+        self.assert_preset(17, '1.6.1-v2')
         self.assertEqual({}, self.leases)
 
     def test_forced_switch_interrupts_sender_held_tool_wait_inside_the_lease(self) -> None:
@@ -860,7 +947,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.active[17] = 1
         physical = Mock(return_value=1)
         self.runtime._running_sender_active = physical
-        self.apply(17, '1.5.20-v2')
+        self.apply(17, '1.6.1-v2')
         self.active[17] = 0
         phases = []
 
@@ -874,7 +961,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
         with patch('agy_kernel.FORCE_DRAIN_SECONDS', 1), patch('agy_kernel.FORCE_SETTLE_SECONDS', 1):
             reconcile(self.runtime, None, control)
         self.assertEqual(['claimed'], phases)
-        self.assert_preset(17, '1.5.20-v2')
+        self.assert_preset(17, '1.6.1-v2')
         self.assertEqual({}, self.leases)
 
     def test_force_switch_renews_lease_during_interrupt(self) -> None:
@@ -918,7 +1005,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
         original = self.runtime.read_sender_configuration(self.rows[17])
         self.active[17] = 1
         self.runtime._running_sender_active = Mock(return_value=0)
-        saved = self.apply(17, '1.5.20-v2')
+        saved = self.apply(17, '1.6.1-v2')
 
         def control(row, action, body):
             if action == 'kernel-interrupt':
@@ -934,12 +1021,12 @@ class AgyKernelSelectionTests(unittest.TestCase):
 
     def test_reject_stale_revision_generation_and_cross_account_scope(self) -> None:
         """两个编辑者、过时代次与其他账号均只能变更当前授权选择。@return 无。"""
-        self.assertEqual(409, self.submit(17, '1.5.20-v2', expected_account_id=18).status_code)
-        self.assertEqual(409, self.submit(17, '1.5.20-v2', expected_generation=99).status_code)
+        self.assertEqual(409, self.submit(17, '1.6.1-v2', expected_account_id=18).status_code)
+        self.assertEqual(409, self.submit(17, '1.6.1-v2', expected_generation=99).status_code)
         self.active[17] = 1
-        self.apply(17, '1.5.20-v2')
-        self.assertEqual(409, self.submit(17, '1.5.20-v2', expected_revision=None).status_code)
-        self.assertEqual('1.5.20-v2', self.read(17)['selection']['pending'])
+        self.apply(17, '1.6.1-v2')
+        self.assertEqual(409, self.submit(17, '1.6.1-v2', expected_revision=None).status_code)
+        self.assertEqual('1.6.1-v2', self.read(17)['selection']['pending'])
         self.assertIsNone(self.read(18)['selection']['current']['preset'])
 
     def test_missing_or_changed_archive_fails_without_fictitious_selection(self) -> None:
@@ -948,19 +1035,19 @@ class AgyKernelSelectionTests(unittest.TestCase):
             self.skipTest('归档注入故障使用合成 Docker 响应')
         image = self.docker.containers.create.return_value
         image.get_archive.side_effect = NotFound('synthetic missing')
-        response = self.submit(17, '1.5.20-v2')
+        response = self.submit(17, '1.6.1-v2')
         self.assertEqual(409, response.status_code)
         self.assertIn('缺少', response.json()['detail'])
         self.assertIsNone(self.read(17)['selection']['current']['preset'])
         original = self.archive
         self.archive = original[:-1] + bytes([original[-1] ^ 1])
         image.get_archive.side_effect = self.docker_archive
-        self.assertEqual(409, self.submit(17, '1.5.20-v2').status_code)
+        self.assertEqual(409, self.submit(17, '1.6.1-v2').status_code)
         self.assertIn('摘要失配', self.read(17)['selection']['error'])
         self.assertEqual([], self.read(17)['candidates'])
         self.archive = original
-        self.apply(17, '1.5.20-v2')
-        self.assert_preset(17, '1.5.20-v2')
+        self.apply(17, '1.6.1-v2')
+        self.assert_preset(17, '1.6.1-v2')
 
     def test_registration_outer_tar_keeps_padding_and_bounds_excess(self) -> None:
         """文件靠近 tar 记录末端时接受正常补齐，多余整条记录仍拒绝。@return 无。"""
@@ -984,26 +1071,26 @@ class AgyKernelSelectionTests(unittest.TestCase):
                         _read_registration(runtime, SimpleNamespace(id='test'))
 
     def test_historical_digest_remains_distinct_from_product_preset(self) -> None:
-        """基线手工登记的同版 V2 摘要保持真实身份。@return 无。"""
-        self.apply(17, '1.5.20-v2')
+        """基线手工登记的同版 1.6.1 V2 摘要保持真实身份。@return 无。"""
+        self.apply(17, '1.6.1-v2')
         self.attach_configuration(17)
         row = self.rows[17]
         folder = self.runtime._root(row) / 'runtime/sender'
         package = self.root / 'history'
-        source = folder / 'agy-kernels' / PRESET_KERNELS['1.5.20-v2'] / 'agy_runtime'
+        source = folder / 'agy-kernels' / PRESET_KERNELS['1.6.1-v2'] / 'agy_runtime'
         copytree(source, package)
         with (package / 'tui_supervisor.py').open('a') as stream:
             stream.write('\n# 历史登记版本标记\n')
         historical = stage(package, folder)
         response = self.client.post(self.path(17), json={'expected_generation': row['generation'],
-            'expected_kernel': PRESET_KERNELS['1.5.20-v2'], 'kernel': historical})
+            'expected_kernel': PRESET_KERNELS['1.6.1-v2'], 'kernel': historical})
         self.assertEqual(200, response.status_code, response.text)
         current = self.read(17)['selection']['current']
-        self.assertEqual({'kernel':historical, 'preset':None, 'source_version':'1.5.20', 'backend':'agy_tui'}, current)
+        self.assertEqual({'kernel':historical, 'preset':None, 'source_version':'1.6.1', 'backend':'agy_tui'}, current)
         (folder / 'agy-kernels' / historical / 'kernel.json').unlink()
         self.assertEqual({'kernel':historical, 'preset':None}, self.read(17)['selection']['current'])
-        self.apply(17, '1.5.20-v2')
-        self.assert_preset(17, '1.5.20-v2')
+        self.apply(17, '1.6.1-v2')
+        self.assert_preset(17, '1.6.1-v2')
 
     def test_remote_scope_and_lost_apply_receipt_recover_actual_state(self) -> None:
         """所属节点执行登记及配置写入，中央恢复原租约和实际结果。@return 无。"""
@@ -1019,18 +1106,18 @@ class AgyKernelSelectionTests(unittest.TestCase):
             return True, result
         placement.control.side_effect = call
         with patch.object(main, 'agy_placement', placement):
-            self.apply(17, '1.5.20-v2')
+            self.apply(17, '1.6.1-v2')
             self.assertIn(17, self.leases)
-            self.assertEqual('1.5.20-v2', self.read(17)['selection']['current']['preset'])
+            self.assertEqual('1.6.1-v2', self.read(17)['selection']['current']['preset'])
             self.assertFalse(self.runtime._root(self.rows[17]).exists())
-            self.assertEqual(PRESET_KERNELS['1.5.20-v2'], selection(remote, self.rows[17]))
+            self.assertEqual(PRESET_KERNELS['1.6.1-v2'], selection(remote, self.rows[17]))
             self.leases[17]['expires_at'] = int(time.time()) - 1
             reconcile(self.runtime, placement, main._agy_kernel_control)
             self.assertEqual({}, self.leases)
             self.assertIsNone(self.read(17)['selection']['revision'])
 
     def test_remote_exact_digest_selection_uses_central_lease_and_handles_busy_and_lost_receipt(self) -> None:
-        """远端节点按精确 V2 摘要热切由中央持租并派发 kernel-apply，忙时释放租约、失联回执保留租约。@return 无。"""
+        """远端节点按精确 1.6.1 V2 摘要热切由中央持租并派发 kernel-apply，忙时释放租约、失联回执保留租约。@return 无。"""
         remote = self.make_runtime(self.root / 'remote-exact')
         remote.gateway = Mock()
         remote.gateway._request.side_effect = AssertionError('节点仅接受中央许可')
@@ -1050,9 +1137,9 @@ class AgyKernelSelectionTests(unittest.TestCase):
 
         placement.control.side_effect = call
         with patch.object(main, 'agy_placement', placement):
-            # 在远端先初始化 V2 发送配置，再登记一份非预设的自定义 V2 候选摘要。
-            kernel_control(remote, row, 'kernel-stage', {'preset': '1.5.20-v2'})
-            initial = PRESET_KERNELS['1.5.20-v2']
+            # 在远端先初始化 1.6.1 V2 发送配置，再登记一份非预设的自定义 1.6.1 V2 候选摘要。
+            kernel_control(remote, row, 'kernel-stage', {'preset': '1.6.1-v2'})
+            initial = PRESET_KERNELS['1.6.1-v2']
             metadata = candidate_receipt(remote._root(row), initial, verify=True)
             options = configured_paths({'max_workers': 1, 'memory_mib': 768}, initial, metadata, self.labels)
             remote._write_sender_config(row, {'binding': {'account_id': 17, 'environment_id': row['environment_id'],
@@ -1092,7 +1179,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('AGY_KERNEL_TEST_IMAGE'), '需要带同批归档与 V2 内核依赖的本地镜像')
     def test_running_image_probes_official_v2_kernel(self) -> None:
-        """在禁止联网的 Docker 发送器内执行 V2 启动探针和官方二进制核验。@return 无。"""
+        """在禁止联网的 Docker 发送器内执行 1.6.1 V2 启动探针和官方二进制核验。@return 无。"""
         self.seed_retired_v1_environment(self.runtime, 17)
         row = self.rows[17]
         self.runtime._running_sender_active = Mock(return_value=0)
@@ -1103,18 +1190,18 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.addCleanup(container.remove, force=True)
         self.runtime._update(row, sender_container_id=container.id)
         with patch('agy_kernel._probe_running', side_effect=ValueError('合成发送器启动检查失败')):
-            response = self.submit(17, '1.5.20-v2')
+            response = self.submit(17, '1.6.1-v2')
         self.assertEqual(409, response.status_code, response.text)
         self.assertIn('启动检查失败', self.read(17)['selection']['error'])
         self.assertEqual({}, self.leases)
-        self.apply(17, '1.5.20-v2')
-        self.assert_preset(17, '1.5.20-v2')
+        self.apply(17, '1.6.1-v2')
+        self.assert_preset(17, '1.6.1-v2')
         config = self.runtime.read_sender_configuration(row)['agy']
-        self.assertEqual(CANDIDATE_SHA256, config['source_sha256'])
+        self.assertEqual(CANDIDATE_161_SHA256, config['source_sha256'])
         self.assertEqual('agy_tui', config['backend'])
 
-    def test_dual_v2_presets_switch_between_1520_and_161_and_guard_image_label(self) -> None:
-        """支持 1.5.20-v2 与 1.6.1-v2 双预设热切与回切，并在镜像缺少 1.6.1 标签时明确拒绝。@return 无。"""
+    def test_sole_161_preset_guards_image_label_and_rejects_retired_1520(self) -> None:
+        """唯一现役预设为 1.6.1-v2：缺少 1.6.1 标签时受控拒绝（409），切回已退役 1.5.20-v2 直接 422 拒绝。@return 无。"""
         row = self.rows[17]
         # 1. 目标镜像未声明 vibebench.agy-runtime-161-candidates 时，切换 1.6.1-v2 必须受控失败（409）。
         self.labels.pop(CANDIDATE_161_LABEL, None)
@@ -1122,10 +1209,8 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.assertEqual(409, rejected.status_code, rejected.text)
         self.assertIn('1.6.1', rejected.text)
 
-        # 2. 镜像声明 1.6.1 能力后，新建默认仍为 1.5.20-v2；可单账号灰度切到 1.6.1-v2，再随时切回 1.5.20-v2。
+        # 2. 镜像声明 1.6.1 能力后，正常切换至 1.6.1-v2 并核对执行体身份；再提 1.5.20-v2 返回 422。
         self.labels[CANDIDATE_161_LABEL] = 'agy_tui'
-        self.apply(17, '1.5.20-v2')
-        self.assert_preset(17, '1.5.20-v2')
         self.apply(17, '1.6.1-v2')
         self.assert_preset(17, '1.6.1-v2')
         startup = json.loads((self.runtime._root(row) / 'runtime/agy-kernel-startup.json').read_bytes())
@@ -1136,6 +1221,4 @@ class AgyKernelSelectionTests(unittest.TestCase):
         paths = configured_paths({}, PRESET_KERNELS['1.6.1-v2'], receipt, self.labels)
         self.assertEqual(CANDIDATE_161_BINARY, paths['binary_path'])
         self.assertEqual(CANDIDATE_161_SHA256, paths['source_sha256'])
-        # 随时切回 1.5.20-v2 仍正常生效。
-        self.apply(17, '1.5.20-v2')
-        self.assert_preset(17, '1.5.20-v2')
+        self.assertEqual(422, self.submit(17, '1.5.20-v2').status_code)

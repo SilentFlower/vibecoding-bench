@@ -39,7 +39,7 @@ class MigrationStart(BaseModel):
     operation_id: StrictStr = Field(pattern=r'^[a-f0-9]{32}$')
     node_id: StrictInt = Field(ge=1)
     revision: StrictInt = Field(ge=1)
-    version: StrictStr = Field(pattern=r'^(2\.1\.[0-9]{1,6}|1\.5\.20|1\.5\.9)$')
+    version: StrictStr = Field(pattern=r'^(2\.1\.[0-9]{1,6}|1\.6\.1|1\.5\.20|1\.5\.9)$')
 
 
 class MigrationCoordinator:

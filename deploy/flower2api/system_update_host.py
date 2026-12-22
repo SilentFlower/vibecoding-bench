@@ -1647,7 +1647,7 @@ class HostDeployment:
                 missing_parts.append('目标控制镜像不支持 AGY 1.6.1 Unified OAuth 凭据管理')
             raise ValueError(
                 f'AGY 账号 {listed} 当前持有 1.6.1 Unified OAuth 凭据，{"且".join(missing_parts)}，'
-                '请先切回 1.5.20 V2 并在 1.5.20 下重新授权清标后再执行整批回滚')
+                '禁止回滚至不含 1.6.1 能力的旧版发行')
         if pending_cred_ids and not control_has_unified:
             listed = '、'.join(f'#{acc_id}' for acc_id in sorted(pending_cred_ids)[:10]) + (
                 f' 等 {len(pending_cred_ids)} 个' if len(pending_cred_ids) > 10 else ''
@@ -1666,7 +1666,7 @@ class HostDeployment:
             listed = '、'.join(blocked[:10]) + (f' 等 {len(blocked)} 个' if len(blocked) > 10 else '')
             raise ValueError(
                 f'AGY 账号 {listed} 当前已选或存在 1.6.1 V2 切换记录，目标账号镜像不含 AGY 1.6.1 执行体，'
-                '请先在账号管理页将其切回 1.5.20 V2 并收口待切记录后再执行整批回滚')
+                '禁止回滚至不含 1.6.1 能力的旧版发行')
         return verified_envs
 
     def prepare_switch(self, operation: dict, selected: dict) -> None:

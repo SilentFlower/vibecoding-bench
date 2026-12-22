@@ -13,7 +13,7 @@ use crate::model::request_diagnostics::{
     NativeRuntimeObservation, SystemPromptDiagnostic, ToolTurnDiagnostic,
 };
 use crate::service::agy_contract::{
-    AgyModelId, AgySystemPromptPolicy, AgyToolContinuationMode, is_active_tui_source,
+    AgyModelId, AgySystemPromptPolicy, AgyToolContinuationMode, is_recognized_tui_source,
     source_version,
 };
 use crate::service::gemini::tui_history_conflict;
@@ -213,7 +213,7 @@ impl AgyAttemptTrace {
         };
         let Some(digest) = envelope["source_sha256"]
             .as_str()
-            .filter(|value| is_active_tui_source(value))
+            .filter(|value| is_recognized_tui_source(value))
         else {
             return;
         };
@@ -260,7 +260,7 @@ impl AgyAttemptTrace {
                 })
             && envelope["backend"] == "agy_tui"
             && envelope["protocol_version"] == 2
-            && is_active_tui_source(expected_source)
+            && is_recognized_tui_source(expected_source)
             && envelope["source_sha256"].as_str() == Some(expected_source)
             && context.kernel.as_deref() == Some("agy_tui")
             && envelope["adapter_revision"].as_str() == Some(revision)
@@ -2918,5 +2918,24 @@ mod tests {
         assert_eq!(diag.pre_write_stage.as_deref(), Some("experiments_ready"));
         assert_eq!(diag.experiments_ready_ms, Some(1420));
         assert_eq!(diag.experiments_wait_timeout, Some(true));
+
+        // 过渡期远端/旧容器上报的 1.5.20 V2 回执仍被中央识别，且版本固定记录为 1.5.20 而非误标 1.6.1。
+        let (mut transitional, _, _) = fixture_protocol(Some("anthropic_messages")).await;
+        let mut env_1520 = env_161.clone();
+        env_1520["request_id"] = json!(transitional.record.attempt_id);
+        env_1520["source_sha256"] = json!(AGY_CANDIDATE_SHA256);
+        transitional.source(&env_1520);
+        assert_eq!(transitional.record.profile_version, "1.5.20");
+        assert_eq!(
+            transitional
+                .record
+                .context
+                .as_ref()
+                .unwrap()
+                .kernel_version
+                .as_deref(),
+            Some("1.5.20")
+        );
+        assert!(transitional.tui_diagnostic(&env_1520));
     }
 }
