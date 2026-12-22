@@ -92,7 +92,17 @@ class AgyPlacement:
                 return transport(self.runtime, account_id, wake=wake, allow_eviction=not background)
             node = self.store.get(assignment['node_id'])
             prepared = json.loads(node['preparation_json'] or '{}')
-            if prepared.get('state') != 'prepared' or prepared.get('release') != self.runtime.release_id:
+            admitted = prepared.get('state') == 'prepared' and prepared.get('release') == self.runtime.release_id
+            service = getattr(self, 'service', None)
+            if not admitted and service is not None and hasattr(service, 'node_account_admitted'):
+                admitted = service.node_account_admitted(
+                    node,
+                    kind='agy',
+                    account_id=account_id,
+                    environment_id=row['environment_id'],
+                    target_release=self.runtime.release_id,
+                )
+            if not admitted:
                 raise ValueError('AGY 所属节点需要准备同批运行组件')
             scope = self.scope(row, assignment)
             peer = self.command(assignment['node_id'], 'agy-prepare', AgyPreparation(

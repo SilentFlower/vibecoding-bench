@@ -61,6 +61,7 @@ from system_update_contract import strict_json
 from cluster_restart import PreservedRestart, restart_preserved
 from cluster_preparation_files import PreparationFiles, prepare_from_files, stage_preparation_files
 from cluster_migration_errors import migration_failure
+from cli_preload import CliVersionPrepareError
 
 
 class _GrantClosure(ExecutionScope):
@@ -310,6 +311,9 @@ def create_node_app(executor: NodeExecution, host: NodeRuntimeHost, token: str, 
             logging.getLogger(__name__).error('节点执行失败 operation=%s error_type=%s frames=%s',
                 operation if re.fullmatch('[a-z-]{1,80}', operation) else 'invalid', type(error).__name__, frames)
             result = {'ok': False, 'reason': 'node_preparation_failed', 'error_type': type(error).__name__}
+            if operation in ('prepare', 'prepare-files') and isinstance(error, CliVersionPrepareError):
+                # 仅透传受控枚举码与合法 CLI 版本号，绝不携带原始 npm 输出、路径或代理凭据。
+                result['cli_failure'] = error.to_wire()
             if operation in ('fence', 'export', 'verify-import', 'prepare-import', 'revoke-import', 'restore-source', 'stage-import'):
                 result['failure'] = migration_failure(error, operation)
             elif operation in AGY_NODE_OPERATIONS and operation.removeprefix('agy-') in (

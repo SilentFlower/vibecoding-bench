@@ -14,6 +14,7 @@ from cluster_draft_login_operations import DRAFT_LOGIN_OPERATIONS, DRAFT_LOGIN_S
 from cluster_owner_operations import OWNER_OPERATIONS
 from cluster_environment_operations import ENVIRONMENT_OPERATIONS, TRANSFER_CLEANUP, response_limit
 from agy_node_contract import AGY_NODE_LONG, AGY_NODE_OPERATIONS, AGY_NODE_SHORT
+from cli_preload import NODE_AGENT_PREPARE_TIMEOUT_SECONDS
 from system_update_contract import strict_json
 
 
@@ -69,6 +70,9 @@ def node_agent_request(data: Path, token: str, operation: str, raw: bytes, *, ma
         'terminal-capture', 'terminal-reconcile', 'terminal-verification-get', 'run-verification-get', 'run-project-facts', 'run-project-native', 'run-get', 'run-poll', 'run-quota-state', 'run-quota-read', 'run-artifact', 'run-files', 'run-file', 'run-stats', 'run-capture', 'run-session', 'run-refresh', 'run-refresh-get', 'run-owner-refresh-defer', 'continue-get', 'continue-input', 'continue-quota-state', 'continue-quota-read', 'continue-quota-control', 'continue-credentials') else 115
     if operation in ('export', 'verify-import', 'prepare-import', 'prepare-files'):
         timeout = None
+    elif operation == 'prepare':
+        # 节点准备可能触发兜底 CLI 补装，UDS 客户端超时须严格覆盖容器内单/双版本安装上限，避免 115s 先断。
+        timeout = NODE_AGENT_PREPARE_TIMEOUT_SECONDS
     if operation in AGY_NODE_LONG:
         timeout = None
     elif operation in AGY_NODE_SHORT:

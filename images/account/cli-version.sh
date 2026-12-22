@@ -1,27 +1,62 @@
 #!/usr/bin/env bash
 # 按精确版本缓存官方 CLI；完成标记只在版本检查通过后写入。
 set -euo pipefail
+# 显式关闭作业控制，确保后台 setsid 子进程始终具备独立 PGID（PID != 原 PGID 时 setsid 不二次 fork）。
+set +m
 # root 安装工具使用私有缓存，不能把账号用户的 HOME 缓存写成 root 所有。
 export HOME=/root
 export NPM_CONFIG_CACHE=/cli/.npm-cache
 version="${1:?需要 CLI 版本}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9._-]+)?$ ]] || exit 2
 [[ ! -L /cli && ! -L /cli/.npm-cache ]] || exit 4
-mkdir -p /cli
+mkdir -p /cli /run/v3
 chmod 755 /cli
 exec 9>/run/v3/cli-install.lock
-flock 9
+lock_timeout="${V3_CLI_LOCK_TIMEOUT:-30}"
+[[ "$lock_timeout" =~ ^[0-9]+$ ]] || lock_timeout=30
+flock -w "$lock_timeout" 9 || exit 5
 prefix="/cli/$version"
 [[ ! -L "$prefix" && ! -L "$prefix/.ready" ]] || exit 4
 cli_stage_dir=""
 cli_previous_dir=""
+cli_npm_pid=""
+cli_signal_exit=""
+
+# 向 npm 独立进程组发送 SIGTERM，宽限 3 秒后强制 SIGKILL，防止孙进程残留。
+# @return 始终返回 0。
+_terminate_npm_group() {
+  if [[ -n "$cli_npm_pid" ]]; then
+    kill -TERM -- "-$cli_npm_pid" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+      kill -0 -- "-$cli_npm_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL -- "-$cli_npm_pid" 2>/dev/null || true
+    wait "$cli_npm_pid" 2>/dev/null || true
+    cli_npm_pid=""
+  fi
+}
+
+# 捕获外层超时或中断信号时立即回收 npm 进程组并进入 EXIT 清理。
+# @param $1 信号编号。
+# @return 按 128 + 信号编号退出。
+_on_signal() {
+  local sig="$1"
+  cli_signal_exit=$((128 + sig))
+  _terminate_npm_group
+  exit "$cli_signal_exit"
+}
 
 # 保留原失败码和旧就绪版本，避免重装时改写其他账号共享的程序 inode。
 # @return 原安装退出码；已验证程序不因可重建缓存回收失败而停用。
 _cleanup_install() {
   cli_result=$?
+  if [[ -n "$cli_signal_exit" ]]; then
+    cli_result="$cli_signal_exit"
+  fi
   cli_install_result=$cli_result
-  trap - EXIT
+  trap - EXIT TERM INT HUP
+  _terminate_npm_group
   if [[ -n "$cli_previous_dir" && ! -e "$prefix" ]]; then
     mv -T -- "$cli_previous_dir" "$prefix" || cli_result=1
     cli_previous_dir=""
@@ -42,6 +77,9 @@ _cleanup_install() {
   exit "$cli_result"
 }
 
+trap '_on_signal 15' TERM
+trap '_on_signal 2' INT
+trap '_on_signal 1' HUP
 trap _cleanup_install EXIT
 # 取得安装锁后旧子进程已退出，SIGKILL 遗留的同版本暂存仅是可重建程序。
 for cli_orphan in "/cli/.install-$version."???????? "/cli/.previous-$version."????????; do
@@ -51,7 +89,7 @@ for cli_orphan in "/cli/.install-$version."???????? "/cli/.previous-$version."??
 done
 if [[ -f "$prefix/.ready" && -f "$prefix/.v3-cli-install.json" ]]; then
   # 原回执只含安装身份；一次迁移旧私有目录，最后公开回执以便中断后重试。
-  python3 -I - "$prefix" <<'PY'
+  python3 -I - "$prefix" 9>&- <<'PY' || exit 7
 import os
 from pathlib import Path
 from stat import S_ISREG
@@ -76,10 +114,18 @@ PY
 fi
 if [ ! -f "$prefix/.ready" ]; then
   cli_stage_dir="$(mktemp -d "/cli/.install-$version.XXXXXXXX")"
-  npm install --prefix "$cli_stage_dir" --save-exact --no-audit --no-fund "@anthropic-ai/claude-code@$version" >/var/log/v3-cli-install.log 2>&1
-  actual="$("$cli_stage_dir/node_modules/.bin/claude" --version)"
+  # 子进程严格关闭安装锁 fd 9 并置入独立进程组，超时或被杀时绝不残留锁占用或孤儿 node。
+  setsid npm install --prefix "$cli_stage_dir" --save-exact --no-audit --no-fund "@anthropic-ai/claude-code@$version" 9>&- </dev/null >/var/log/v3-cli-install.log 2>&1 &
+  cli_npm_pid=$!
+  cli_npm_status=0
+  wait "$cli_npm_pid" || cli_npm_status=$?
+  _terminate_npm_group
+  if [[ "$cli_npm_status" -ne 0 ]]; then
+    exit 6
+  fi
+  actual="$("$cli_stage_dir/node_modules/.bin/claude" --version 9>&-)" || exit 3
   [[ "$actual" == "$version "* || "$actual" == "$version" ]] || exit 3
-  python3 - "$cli_stage_dir" "$version" <<'PY'
+  python3 -I - "$cli_stage_dir" "$version" 9>&- <<'PY' || exit 7
 import hashlib
 import json
 import os

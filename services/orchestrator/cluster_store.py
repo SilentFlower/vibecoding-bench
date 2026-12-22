@@ -460,7 +460,27 @@ class ClusterStore:
                 if record.get('removal'):
                     removal = self.public_removal(record['removal'])
                 if record.get('state') in ('preparing', 'prepared', 'failed', 'needs_check'):
-                    preparation = {key: record[key] for key in ('state', 'release', 'protocol', 'updated_at', 'reason', 'phase', 'current_release', 'target_release', 'reason_code', 'retry_at') if key in record}
+                    preparation = {key: record[key] for key in (
+                        'state', 'release', 'protocol', 'updated_at', 'reason', 'phase',
+                        'current_release', 'target_release', 'reason_code', 'retry_at',
+                        'cli_version', 'restored_accounts_count', 'total_accounts_count',
+                    ) if key in record}
+                    raw_failed = record.get('failed_accounts')
+                    if isinstance(raw_failed, list):
+                        projected_failed = []
+                        for item in raw_failed[:64]:
+                            if not isinstance(item, dict):
+                                continue
+                            entry = {
+                                key: item[key] for key in (
+                                    'account_id', 'kind', 'name', 'environment_id',
+                                    'stage', 'code', 'cli_version', 'reason', 'updated_at',
+                                ) if key in item and item[key] is not None
+                            }
+                            if entry:
+                                projected_failed.append(entry)
+                        if projected_failed:
+                            preparation['failed_accounts'] = projected_failed
                 elif removal is None:
                     raise ValueError('节点安装记录无效')
             if observation is not None:

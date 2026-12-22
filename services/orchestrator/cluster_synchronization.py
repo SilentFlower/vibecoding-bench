@@ -22,7 +22,15 @@ from requests.exceptions import RequestException
 
 from account_runtime import RuntimeBusy
 from agy_node_contract import AgyControl, AgyLocation, AgyPreparation
-from cluster_deployment import image_config_digest, node_container_name, track_node_image_writes
+from cli_preload import (
+    CliVersionPrepareError,
+    inspect_control_direct_versions,
+    preload_cli_on_docker,
+    valid_cli_version,
+)
+from cluster_deployment import NodeImagePreparationError, image_config_digest, node_container_name, track_node_image_writes
+from cluster_ssh import NodeSshError
+from tui_direct_version import DIRECT_CLI_VERSIONS
 from cluster_execution import NodeInspection
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, ROLE_LABELS
 from cluster_environment import EnvironmentFence
@@ -53,6 +61,70 @@ _MIGRATION_PAGE_SIZE = 32
 
 class NodeSynchronizationWait(RuntimeBusy):
     """节点同步等待实际活动收口，保留原任务供后台重试。"""
+
+
+class NodeCliPreparationError(NodeImagePreparationError):
+    """节点升级前预下载或校验 CLI 失败的受控错误，严禁暴露凭据或原始命令日志。
+
+    :param cli_version: 失败的目标 CLI 版本号。
+    :param reason_code: 受控失败枚举码。
+    :param message: 脱敏后的中文说明。
+    """
+
+    def __init__(self, cli_version: str, reason_code: str, message: str) -> None:
+        self.cli_version = cli_version
+        self.reason_code = reason_code
+        super().__init__(message)
+
+
+class NodeAccountRestorePartialError(NodeImagePreparationError):
+    """节点组件已切换但部分账号恢复失败，其余成功账号已恢复接单，失败账号保留待重试。
+
+    :param failed_accounts: 脱敏后的失败账号记录列表。
+    :param restored_count: 已成功恢复的账号数。
+    :param total_count: 本次作业总账号数。
+    """
+
+    def __init__(self, failed_accounts: list[dict], restored_count: int, total_count: int) -> None:
+        self.failed_accounts = list(failed_accounts)
+        self.restored_count = restored_count
+        self.total_count = total_count
+        names = []
+        for item in self.failed_accounts[:3]:
+            label = str(item.get('name') or f"{item.get('kind', 'account')}#{item.get('account_id')}")
+            reason = str(item.get('reason') or '').strip()
+            version = item.get('cli_version')
+            if reason:
+                detail = reason if (not version or version in reason) else f'CLI {version}: {reason}'
+                names.append(f'{label}（{detail}）')
+            elif version:
+                names.append(f'{label}（CLI {version}）')
+            else:
+                names.append(label)
+        more = f' 等 {len(self.failed_accounts)} 个' if len(self.failed_accounts) > 3 else ''
+        summary = f'部分账号恢复未完成（已恢复 {restored_count}/{total_count}，待重试 {len(self.failed_accounts)}）：{"、".join(names)}{more}'
+        super().__init__(summary[:240])
+
+
+def _sanitize_account_reason(error: Exception) -> str:
+    """将单账号恢复异常收敛为脱敏中文短句，杜绝泄露代理凭据或私有路径。
+
+    :param error: 原始异常对象。
+    :return: 脱敏中文说明。
+    """
+    if isinstance(error, CliVersionPrepareError):
+        return error.public_message()
+    if isinstance(error, NodeSshError):
+        return '节点环境准备超时' if error.reason == 'timeout' else str(error)
+    if isinstance(error, RuntimeBusy):
+        return '账号正忙或等待可用容量'
+    if isinstance(error, MigrationFailure):
+        return str(error)[:160]
+    if isinstance(error, ValueError):
+        text = str(error).strip()
+        if text and len(text) <= 120 and not any(token in text for token in ('://', 'Bearer', '/data/', '/root/', 'http', '@', '\n', '\r')):
+            return text
+    return '账号环境恢复失败，请核对后重试'
 
 
 class NodeSynchronization:
@@ -208,11 +280,19 @@ class NodeSynchronization:
         :param current_release: 已核对原批次。
         :return: None。
         """
-        previous = self.service.store.get(node_id)
-        previous = json.loads(previous['preparation_json']) if previous['preparation_json'] else {}
+        previous_row = self.service.store.get(node_id)
+        previous = json.loads(previous_row['preparation_json']) if previous_row['preparation_json'] else {}
+        original = previous.get('original_preparation') or previous
         state = {'state': 'preparing', 'phase': phase, 'target_release': previous.get('target_release') or self.runtime.release_id,
-            'original_preparation': previous.get('original_preparation') or previous,
+            'original_preparation': original,
             'current_release': current_release}
+        # 仅在尚未进入 draining 停机且无未收口维护日志的只读预检/预下载阶段保留原已验证运行发行，重入 restoring 绝不回写旧 release。
+        if (phase in ('checking', 'prefetching', 'prefetching_cli')
+                and original.get('state') == 'prepared'
+                and not self.service._has_unfinished_maintenance(previous_row['node_key'])):
+            for key in ('release', 'account_release', 'account_image_id', 'account_reference'):
+                if original.get(key) is not None:
+                    state[key] = original[key]
         if reason:
             state['reason'] = reason
         if not self.service.store.save_preparation(node_id, revision, state):
@@ -576,13 +656,24 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
 
         thread = threading.Thread(target=heartbeat, name='cluster-node-sync-agy-lease', daemon=True)
         thread.start()
+        body_exc = False
         try:
             yield check
+        except BaseException:
+            body_exc = True
+            raise
         finally:
             stopped.set()
             thread.join(timeout=10)
             if not failed.is_set() and not thread.is_alive():
                 self.gateway._request('POST', path, {'operation': 'release', **proof})
+                # 仅在网关确认归还租约后才清除持久化证明，防止释放前崩溃遗留永久 503 租约。
+                if job.get('agy_leases', {}).get(str(account_id)) == proof:
+                    job['agy_leases'].pop(str(account_id), None)
+                    self._save_job(job)
+            elif not body_exc:
+                # 心跳已失联或未按时收口，必须显式上报释放未确认，杜绝静默返回误记完成。
+                raise NodeSynchronizationWait('节点 AGY 维护租约心跳中断，释放未确认待补归还')
 
     def _check_platform(self, job: dict) -> None:
         gate = UPDATE_GATE.state()
@@ -787,17 +878,207 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
 
         thread = threading.Thread(target=heartbeat, name='cluster-node-sync-lease', daemon=True)
         thread.start()
+        body_exc = False
         try:
             yield check
+        except BaseException:
+            body_exc = True
+            raise
         finally:
             stopped.set()
             thread.join(timeout=10)
             # 未确认停止的故障保留原租约；下次按原代次核对后收口。
             if not failed.is_set() and not thread.is_alive():
                 self.gateway._request('POST', path, {'operation': 'release', **proof})
+                # 仅在网关确认归还租约后才清除持久化证明，防止释放前崩溃遗留永久 503 租约。
+                if job.get('leases', {}).get(str(account['id'])) == proof:
+                    job['leases'].pop(str(account['id']), None)
+                    self._save_job(job)
+            elif not body_exc:
+                # 心跳已失联或未按时收口，必须显式上报释放未确认，杜绝静默返回误记完成。
+                raise NodeSynchronizationWait('节点维护租约心跳中断，释放未确认待补归还')
 
     def _save(self, job: dict) -> None:
         atomic_json(Path(job['journal']), job)
+
+    def _save_job(self, job: dict) -> None:
+        """在具备维护日志路径时原子保存作业状态，兼容内存单测字典。
+
+        :param job: 当前维护作业字典。
+        :return: None。
+        """
+        if job.get('journal'):
+            self._save(job)
+
+    def _release_residual_lease(self, path: str, proof: dict) -> None:
+        """幂等补归还本作业遗留的网关维护租约（仅针对已恢复成功但上次释放未确认的账号，不重建容器）。
+
+        :param path: 网关租约接口路径（``/admin/runtime/accounts/{id}/lease``）。
+        :param proof: ``current.json`` 中持久化保存的 ``{'owner', 'generation'}`` 证明。
+        :return: None。
+        """
+        if not isinstance(proof, dict) or not proof.get('owner') or 'generation' not in proof:
+            return
+        try:
+            snapshot = self.gateway._request('GET', path)
+        except Exception as error:
+            cause = error.__cause__ if not isinstance(error, HTTPError) else error
+            if isinstance(cause, HTTPError) and cause.code == 404:
+                return
+            raise
+        holders = snapshot.get('holders') or ()
+        current_lease = snapshot.get('lease')
+        matches_holder = any(
+            isinstance(holder, dict) and all(holder.get(key) == proof[key] for key in ('owner', 'generation'))
+            for holder in holders
+        )
+        matches_lease = (
+            isinstance(current_lease, dict)
+            and all(current_lease.get(key) == proof[key] for key in ('owner', 'generation'))
+        )
+        if matches_holder or matches_lease:
+            self.gateway._request('POST', path, {'operation': 'release', **proof})
+
+    def _verify_leases_released_before_complete(self, job: dict) -> None:
+        """写入 completed 前强制核对并尝试补归还残留租约，仍有残留时保持 restoring 拒绝虚报完成。
+
+        :param job: 当前非平台全停维护作业字典。
+        :return: None；存在无法确认归还的残留租约时抛出 ``NodeAccountRestorePartialError``。
+        """
+        if job.get('platform_operation'):
+            return
+        cc_by_key = {str(item['account']['id']): item for item in (job.get('accounts') or ())}
+        for account_key, proof in list((job.get('leases') or {}).items()):
+            item = cc_by_key.get(account_key)
+            account = item['account'] if item else {}
+            environment = item['environment'] if item else {}
+            gateway_id = account.get('cc2api_account_id')
+            released = False
+            if gateway_id is not None:
+                try:
+                    self._release_residual_lease(f'/admin/runtime/accounts/{gateway_id}/lease', proof)
+                    job['leases'].pop(account_key, None)
+                    (job.get('account_failures') or {}).pop(f'claude:{account_key}', None)
+                    self._save_job(job)
+                    released = True
+                except Exception:
+                    released = False
+            if not released:
+                job.setdefault('account_failures', {})[f'claude:{account_key}'] = {
+                    'account_id': int(account.get('id') or account_key),
+                    'kind': 'claude',
+                    'name': str(account.get('name') or f'claude#{account_key}')[:80],
+                    'environment_id': str(environment.get('environment_id') or ''),
+                    'stage': 'restoring',
+                    'code': 'lease_release_failed',
+                    'reason': '账号已恢复但维护租约释放未确认，等待自动补归还',
+                    'updated_at': time.time(),
+                }
+                self._save_job(job)
+        agy_by_key = {str(item['account_id']): item for item in (job.get('agy_accounts') or ())}
+        for account_key, proof in list((job.get('agy_leases') or {}).items()):
+            item = agy_by_key.get(account_key)
+            environment = item['environment'] if item else {}
+            released = False
+            try:
+                self._release_residual_lease(f'/admin/runtime/accounts/{account_key}/lease', proof)
+                job['agy_leases'].pop(account_key, None)
+                (job.get('account_failures') or {}).pop(f'agy:{account_key}', None)
+                self._save_job(job)
+                released = True
+            except Exception:
+                released = False
+            if not released:
+                job.setdefault('account_failures', {})[f'agy:{account_key}'] = {
+                    'account_id': int(account_key),
+                    'kind': 'agy',
+                    'name': f'AGY #{account_key}',
+                    'environment_id': str(environment.get('environment_id') or ''),
+                    'stage': 'restoring',
+                    'code': 'lease_release_failed',
+                    'reason': '账号已恢复但维护租约释放未确认，等待自动补归还',
+                    'updated_at': time.time(),
+                }
+                self._save_job(job)
+        if (job.get('leases') or job.get('agy_leases') or job.get('account_failures')):
+            failures = list((job.get('account_failures') or {}).values())
+            total_count = len(job.get('accounts', [])) + len(job.get('agy_accounts', []))
+            restored_count = (
+                len(set(job.get('restored_accounts', [])))
+                + len(set(job.get('agy_restored', [])) | set(job.get('agy_cleared', [])))
+            )
+            raise NodeAccountRestorePartialError(failures, restored_count, total_count)
+
+    def _preload_node_cli(self, node, remote, row: dict, job: dict, prefetched, *,
+                          maintenance: dict | None = None, activity: str | None = None) -> list[str]:
+        """在进入 draining/fencing 之前于目标节点预下载并校验活跃 Claude 账号所需 CLI 版本。
+
+        :param node: 远程 SSH 节点连接。
+        :param remote: 远程节点 Docker 客户端。
+        :param row: 当前节点中央记录。
+        :param job: 本次节点同步作业字典（尚未落盘或尚未进入停机阶段）。
+        :param prefetched: ``installer.prefetch_images`` 返回的 ``(account_release, control_img, account_img)``。
+        :param maintenance: 可选平台全停维护证明。
+        :param activity: 可选中央活动标识，供预下载期间让位于快切。
+        :return: 本次实际新下载的 CLI 版本列表。
+        """
+        if prefetched is None or len(prefetched) < 3:
+            return []
+        account_attrs = getattr(prefetched[2], 'attrs', None) or {}
+        labels = (account_attrs.get('Config') or {}).get('Labels') or {}
+        if labels.get('vibebench.cli-install-version') != '2':
+            return []
+        account_image_id = account_attrs.get('Id')
+        if not isinstance(account_image_id, str) or not account_image_id:
+            return []
+        connection = self.service.store.database()
+        try:
+            claude_rows = [dict(item) for item in connection.execute(
+                "SELECT a.* FROM accounts a JOIN account_node_assignments b ON b.account_id=a.id "
+                "JOIN account_environments e ON e.account_id=a.id "
+                "WHERE b.node_id=? AND a.deleted_at IS NULL AND e.state='ready'",
+                (row['id'],),
+            )]
+        finally:
+            connection.close()
+        if not claude_rows:
+            return []
+        versions: dict[str, str | None] = {'2.1.293': None}
+        try:
+            if labels.get('vibebench.tui-direct-protocol') == '1':
+                if job['target_release'] == self.runtime.release_id:
+                    direct_versions = dict(DIRECT_CLI_VERSIONS)
+                else:
+                    control_attrs = getattr(prefetched[1], 'attrs', None) or {}
+                    control_id = getattr(prefetched[1], 'id', None) or control_attrs.get('Id')
+                    direct_versions = (
+                        inspect_control_direct_versions(remote, control_id, label_owner=job['job_id'])
+                        if isinstance(control_id, str) and control_id else {}
+                    )
+                for ver, sha in direct_versions.items():
+                    versions[ver] = sha
+            if self.version is not None:
+                for account in claude_rows:
+                    effective = valid_cli_version(self.version(account))
+                    if effective is not None and effective not in versions:
+                        versions[effective] = DIRECT_CLI_VERSIONS.get(effective)
+            config = json.loads(row['config_json'])
+
+            def on_version(ver: str) -> None:
+                self.status(row['id'], row['revision'], 'prefetching_cli',
+                    current_release=job['old_release'], reason=f'正在预下载 CLI {ver}')
+
+            with UPDATE_GATE.node_image_fetch(activity) if maintenance is None else nullcontext():
+                return preload_cli_on_docker(
+                    remote,
+                    account_image_id,
+                    config['data_root'],
+                    versions,
+                    label_owner=job['job_id'],
+                    on_version=on_version,
+                )
+        except CliVersionPrepareError as error:
+            raise NodeCliPreparationError(error.version, error.code, error.public_message()) from error
 
     def install(self, installer, node_id: int, revision: int, *, maintenance: dict | None = None, stage_only: bool = False,
                 late_restore: bool = False, activity: str | None = None) -> dict:
@@ -815,7 +1096,11 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 raise NodeSynchronizationWait('平台取消已登记，原节点状态保持')
             previous = self.service.store.get(node_id)
             saved = json.loads(previous['preparation_json']) if previous['preparation_json'] else {}
-            self.status(node_id, revision, 'checking', current_release=saved.get('release') or saved.get('current_release'))
+            in_restoring = (saved.get('phase') in ('restoring', 'restoring_partial')
+                or self.service._has_unfinished_maintenance(previous['node_key']))
+            current_rel = ((saved.get('current_release') or saved.get('release')) if in_restoring
+                else (saved.get('release') or saved.get('current_release')))
+            self.status(node_id, revision, 'checking', current_release=current_rel)
             row = self.service.store.get(node_id)
             node = self.service.connection(node_id)
             remote = self.service.docker(node_id)
@@ -889,6 +1174,9 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 with UPDATE_GATE.node_image_fetch(activity) if maintenance is None else nullcontext():
                     prefetched = installer.prefetch_images(node, record=track_node_image_writes(node, row))
                 self._prepare_tui_kernel(node, remote, row, job, prefetched[2].attrs)
+                if job['phase'] == 'draining':
+                    # 在获取租约、隔离及停止任何账号之前完成节点 CLI 预下载与完整性校验，失败零停服。
+                    self._preload_node_cli(node, remote, row, job, prefetched, maintenance=maintenance, activity=activity)
                 if job.get('platform_operation'):
                     self._check_platform(job)
             if new_job:
@@ -900,8 +1188,28 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 self._save(job)
             elif prefetched is not None and (job.get('tui_kernel') or job.get('tui_install')):
                 self._save(job)
-            with ExitStack() as leases:
-                checks = []
+            lease_stacks: dict[tuple[str, str], tuple[ExitStack, Callable[[], None]]] = {}
+
+            def acquire_lease(kind: str, account_key: str, context_manager) -> Callable[[], None]:
+                stack = ExitStack()
+                try:
+                    check = stack.enter_context(context_manager)
+                except BaseException:
+                    stack.close()
+                    raise
+                lease_stacks[(kind, account_key)] = (stack, check)
+                return check
+
+            def release_lease(kind: str, account_key: str) -> None:
+                entry = lease_stacks.pop((kind, account_key), None)
+                if entry is not None:
+                    entry[0].close()
+
+            def check_all_leases() -> None:
+                for _, check in list(lease_stacks.values()):
+                    check()
+
+            try:
                 if job['phase'] == 'draining':
                     self.status(node_id, revision, 'draining', current_release=job['old_release'])
                     if job.get('tui_install'):
@@ -913,9 +1221,9 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     job.setdefault('agy_fences', {})
                     self._save(job)
                     for item in accounts:
-                        checks.append(leases.enter_context(self._lease(item['account'], job)))
+                        acquire_lease('claude', str(item['account']['id']), self._lease(item['account'], job))
                     for item in agy_accounts:
-                        checks.append(leases.enter_context(self._agy_lease(item, job)))
+                        acquire_lease('agy', str(item['account_id']), self._agy_lease(item, job))
                     gate_frozen = bool(job.get('tui_install_gate') and not job['tui_install_gate'].get('released'))
                     if not gate_frozen:
                         for item in agy_accounts:
@@ -946,8 +1254,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                         scope = EnvironmentFence(operation_id=job['job_id'], node_key=row['node_key'], account_id=account['id'],
                             environment_id=environment['environment_id'], assignment_revision=account['assignment_revision'],
                             generation=environment['generation'])
-                        for check in checks:
-                            check()
+                        check_all_leases()
                         try:
                             if install_gate:
                                 receipt = node.fence_environment_for_install(job['old_container'], scope.model_dump(),
@@ -971,8 +1278,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                         scope = EnvironmentFence(operation_id=job['job_id'], node_key=row['node_key'],
                             account_id=account_id, environment_id=environment['environment_id'],
                             assignment_revision=item['assignment_revision'], generation=environment['generation'])
-                        for check in checks:
-                            check()
+                        check_all_leases()
                         try:
                             if install_gate:
                                 receipt = node.fence_agy_environment_for_install(job['old_container'], scope.model_dump(), install_gate)
@@ -989,14 +1295,41 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                         self._save(job)
                     job['phase'] = 'fenced'
                     self._save(job)
-                if not checks:
+                if not lease_stacks:
+                    retrying_restore = job['phase'] == 'restoring'
+                    restored_cc = set(job.get('restored_accounts', ())) if retrying_restore else set()
+                    restored_agy = (set(job.get('agy_restored', ())) | set(job.get('agy_cleared', ()))) if retrying_restore else set()
                     for item in job['accounts']:
-                        checks.append(leases.enter_context(self._lease(item['account'], job)))
+                        account = item['account']
+                        account_key = str(account['id'])
+                        if account_key in restored_cc:
+                            # 已恢复账号不重申租约不打扰在线接单；仅补归还上次崩溃/失败遗留的同作业租约。
+                            if not job.get('platform_operation') and account.get('cc2api_account_id') is not None:
+                                residual = (job.get('leases') or {}).get(account_key)
+                                if residual is not None:
+                                    self._release_residual_lease(
+                                        f"/admin/runtime/accounts/{account['cc2api_account_id']}/lease", residual)
+                                    job['leases'].pop(account_key, None)
+                                    (job.get('account_failures') or {}).pop(f'claude:{account_key}', None)
+                                    self._save(job)
+                            continue
+                        acquire_lease('claude', account_key, self._lease(account, job))
                     for item in job.get('agy_accounts', []):
-                        checks.append(leases.enter_context(self._agy_lease(item, job)))
-                for check in checks:
-                    check()
-                self.status(node_id, revision, 'stopping', current_release=job['old_release'])
+                        account_key = str(item['account_id'])
+                        if account_key in restored_agy:
+                            if not job.get('platform_operation'):
+                                residual = (job.get('agy_leases') or {}).get(account_key)
+                                if residual is not None:
+                                    self._release_residual_lease(
+                                        f"/admin/runtime/accounts/{item['account_id']}/lease", residual)
+                                    job['agy_leases'].pop(account_key, None)
+                                    (job.get('account_failures') or {}).pop(f'agy:{account_key}', None)
+                                    self._save(job)
+                            continue
+                        acquire_lease('agy', account_key, self._agy_lease(item, job))
+                check_all_leases()
+                if job['phase'] != 'restoring':
+                    self.status(node_id, revision, 'stopping', current_release=job['old_release'])
                 if job['phase'] == 'fenced':
                     labels = {'vibebench.product': 'v3', 'vibebench.deployment': self.runtime.deployment,
                         'vibebench.cluster-node': row['node_key']}
@@ -1062,8 +1395,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     # backed_up沿用已安装宿主的排空完成回执；原地模式只保留小型作业日志。
                     job['phase'] = 'backed_up'
                     self._save(job)
-                for check in checks:
-                    check()
+                check_all_leases()
                 if self.stopping.is_set():
                     raise NodeSynchronizationWait('节点服务正在关闭，原同步资料已保留')
                 if stage_only:
@@ -1076,7 +1408,10 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     original.rename(name + '-previous-' + job['job_id'][:8])
                     job['phase'] = 'switching'
                     self._save(job)
-                self.status(node_id, revision, 'switching', current_release=job['old_release'])
+                if job['phase'] != 'restoring':
+                    self.status(node_id, revision, 'switching', current_release=job['old_release'])
+                else:
+                    self.status(node_id, revision, 'restoring', current_release=installer.release)
                 try:
                     if job['phase'] == 'switching':
                         self._apply_tui_kernel(node, job)
@@ -1087,7 +1422,10 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 except Exception:
                     # 已进入 restoring 后新控制容器与部分账号可能已推进代次，瞬态故障保留新现场供重试收口。
                     if job['phase'] != 'restoring':
-                        self._rollback_control(remote, node, name, job)
+                        self._rollback_control(
+                            remote, node, name, job,
+                            release_lease=None if job.get('platform_operation') else release_lease,
+                        )
                     raise
                 self.status(node_id, revision, 'restoring', current_release=installer.release)
                 # 控制镜像和账号镜像可以属于不同发行，使用安装器实际核验的账号批次。
@@ -1096,14 +1434,31 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 self._save(job)
                 if job.get('tui_install_gate'):
                     self._install_gate(node, result['container_id'], job, 'release')
-                self._restore_accounts(node, name, job, checks=checks)
+                self._restore_accounts(
+                    node,
+                    name,
+                    job,
+                    lease_checks={key: value[1] for key, value in lease_stacks.items()},
+                    release_lease=None if job.get('platform_operation') else release_lease,
+                )
+                self._verify_leases_released_before_complete(job)
                 try:
                     remote.containers.get(job['old_container']).remove()
                 except NotFound:
                     pass
+                job['account_failures'] = {}
                 job['phase'] = 'completed'
                 self._save(job)
                 return {**result, 'phase': 'ready', 'current_release': installer.release, 'target_release': installer.release}
+            finally:
+                for key in list(lease_stacks):
+                    entry = lease_stacks.pop(key, None)
+                    if entry is not None:
+                        try:
+                            entry[0].close()
+                        except Exception:
+                            # 释放失败时持久化租约证明保留在 job 中，下轮重试通过 _release_residual_lease 补归还。
+                            pass
 
     def _prepare_tui_kernel(self, node, remote, row: dict, job: dict, target: dict) -> None:
         if 'old_account_reference' not in job:
@@ -1198,25 +1553,81 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         health = node.agent_health(name)
         if health.get('release') != job['target_release'] or health.get('node_key') != row['node_key']:
             return False
-        with ExitStack() as leases:
-            checks = []
+        lease_stacks: dict[tuple[str, str], tuple[ExitStack, Callable[[], None]]] = {}
+
+        def acquire_lease(kind: str, account_key: str, context_manager) -> Callable[[], None]:
+            stack = ExitStack()
+            try:
+                check = stack.enter_context(context_manager)
+            except BaseException:
+                stack.close()
+                raise
+            lease_stacks[(kind, account_key)] = (stack, check)
+            return check
+
+        def release_lease(kind: str, account_key: str) -> None:
+            entry = lease_stacks.pop((kind, account_key), None)
+            if entry is not None:
+                entry[0].close()
+
+        restored_cc = set(job.get('restored_accounts', ()))
+        restored_agy = set(job.get('agy_restored', ())) | set(job.get('agy_cleared', ()))
+        try:
             for item in job['accounts']:
+                account = item['account']
+                account_key = str(account['id'])
+                if account_key in restored_cc:
+                    if account.get('cc2api_account_id') is not None:
+                        residual = (job.get('leases') or {}).get(account_key)
+                        if residual is not None:
+                            self._release_residual_lease(
+                                f"/admin/runtime/accounts/{account['cc2api_account_id']}/lease", residual)
+                            job['leases'].pop(account_key, None)
+                            (job.get('account_failures') or {}).pop(f'claude:{account_key}', None)
+                            self._save(job)
+                    continue
                 # 旧作业的 tui_install 归属上一版网关记录，收口阶段不再携带旧安装范围以免被新版网关误拒。
-                checks.append(leases.enter_context(self._lease(item['account'], job, allow_install_scope=False)))
+                acquire_lease('claude', account_key, self._lease(account, job, allow_install_scope=False))
             for item in job.get('agy_accounts', []):
-                checks.append(leases.enter_context(self._agy_lease(item, job)))
-            for check in checks:
+                account_key = str(item['account_id'])
+                if account_key in restored_agy:
+                    residual = (job.get('agy_leases') or {}).get(account_key)
+                    if residual is not None:
+                        self._release_residual_lease(
+                            f"/admin/runtime/accounts/{item['account_id']}/lease", residual)
+                        job['agy_leases'].pop(account_key, None)
+                        (job.get('account_failures') or {}).pop(f'agy:{account_key}', None)
+                        self._save(job)
+                    continue
+                acquire_lease('agy', account_key, self._agy_lease(item, job))
+            for _, check in list(lease_stacks.values()):
                 check()
             if job.get('tui_install_gate'):
                 self._install_gate(node, control.id, job, 'release')
-            self._restore_accounts(node, name, job, checks=checks)
+            self._restore_accounts(
+                node,
+                name,
+                job,
+                lease_checks={key: value[1] for key, value in lease_stacks.items()},
+                release_lease=release_lease,
+            )
+            self._verify_leases_released_before_complete(job)
             if job.get('old_container') and job['old_container'] != control.id:
                 try:
                     remote.containers.get(job['old_container']).remove()
                 except NotFound:
                     pass
+            job['account_failures'] = {}
             job['phase'] = 'completed'
             self._save(job)
+        finally:
+            for key in list(lease_stacks):
+                entry = lease_stacks.pop(key, None)
+                if entry is not None:
+                    try:
+                        entry[0].close()
+                    except Exception:
+                        pass
         return True
 
     def _rebuilt_in_job(self, node, name: str, job: dict, account: dict, environment: dict, scope: dict,
@@ -1556,76 +1967,239 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                         and entry.gateway_account_id == account['cc2api_account_id'] and entry.generation == environment['generation']):
                     del transports.entries[key]
 
-    def _restore_accounts(self, node, name: str, job: dict, *, preserve: bool = True,
-                          checks: Sequence[Callable[[], None]] = ()) -> None:
-        """根据原作业恢复账号。@param node 原连接。@param name 节点容器。@param job 原作业。
-        @param preserve 是否正向换版。@param checks 按原账号顺序持有的租约或门禁复核。@return 无。
+    def _record_account_failure(self, job: dict, *, kind: str, account_id: int, name: str,
+                                environment_id: str, error: Exception, stage: str = 'restoring') -> None:
+        """记录单个账号的脱敏结构化恢复失败原因并持久化，不影响其余账号继续恢复。
+
+        :param job: 当前节点维护作业。
+        :param kind: 账号类型（``claude`` 或 ``agy``）。
+        :param account_id: 账号数字标识。
+        :param name: 展示用账号名称。
+        :param environment_id: 环境标识。
+        :param error: 本账号触发的异常。
+        :param stage: 失败所处阶段。
+        :return: None。
         """
-        for index, item in enumerate(job['accounts']):
+        if isinstance(error, CliVersionPrepareError):
+            code = 'cli_' + error.code
+            cli_version = error.version or None
+        elif isinstance(error, NodeSynchronizationWait):
+            code = 'waiting'
+            cli_version = None
+        elif isinstance(error, NodeSshError):
+            code = error.reason
+            cli_version = None
+        elif isinstance(error, RuntimeBusy):
+            code = 'busy'
+            cli_version = None
+        elif isinstance(error, MigrationFailure):
+            code = error.code
+            cli_version = None
+        else:
+            code = 'restore_failed'
+            cli_version = None
+        reason = str(error)[:160] if isinstance(error, NodeSynchronizationWait) else _sanitize_account_reason(error)[:160]
+        entry = {
+            'account_id': int(account_id),
+            'kind': kind,
+            'name': str(name)[:80],
+            'environment_id': str(environment_id),
+            'stage': stage,
+            'code': str(code)[:64],
+            'reason': reason,
+            'updated_at': time.time(),
+        }
+        if cli_version:
+            entry['cli_version'] = cli_version
+        job.setdefault('account_failures', {})[f'{kind}:{account_id}'] = entry
+        self._save_job(job)
+
+    def _release_account_lease_safely(self, job: dict, *, kind: str, account_id: int, name: str,
+                                      environment_id: str,
+                                      release_lease: Callable[[str, str], None] | None) -> None:
+        """在账号已成功恢复后立即释放其独立网关租约；释放失败时留待下轮补归还，不虚报完成。
+
+        :param job: 当前维护作业。
+        :param kind: ``claude`` 或 ``agy``。
+        :param account_id: 账号数字标识。
+        :param name: 账号名称。
+        :param environment_id: 环境标识。
+        :param release_lease: 租约释放回调（全停模式或回滚时为 None）。
+        :return: None。
+        """
+        if release_lease is None:
+            return
+        try:
+            release_lease(kind, str(account_id))
+        except Exception:
+            job.setdefault('account_failures', {})[f'{kind}:{account_id}'] = {
+                'account_id': int(account_id),
+                'kind': kind,
+                'name': str(name)[:80],
+                'environment_id': str(environment_id),
+                'stage': 'restoring',
+                'code': 'lease_release_failed',
+                'reason': '账号已恢复但维护租约释放未确认，等待自动补归还',
+                'updated_at': time.time(),
+            }
+            self._save_job(job)
+
+    def _is_fatal_restore_error(self, job: dict, error: Exception) -> bool:
+        """判断异常是否属于整节点或网关级不可继续的故障（进程关闭、断连或平台全局门禁失配）。
+
+        :param job: 当前维护作业。
+        :param error: 捕获到的异常。
+        :return: 必须中止整轮恢复时返回 True；属于单账号隔离故障返回 False。
+        """
+        if self.stopping.is_set():
+            return True
+        if isinstance(error, ConnectionError):
+            return True
+        if isinstance(error, NodeSshError) and error.reason != 'timeout':
+            return True
+        if isinstance(error, NodeSynchronizationWait) and job.get('platform_operation'):
+            return True
+        return False
+
+    def _restore_accounts(self, node, name: str, job: dict, *, preserve: bool = True,
+                          checks: Sequence[Callable[[], None]] = (),
+                          lease_checks: dict[tuple[str, str], Callable[[], None]] | None = None,
+                          release_lease: Callable[[str, str], None] | None = None) -> None:
+        """按方向隔离与单账号故障隔离编排恢复全部账号：正向时优先恢复不依赖 npm 的 AGY 账号。
+
+        :param node: 原连接。
+        :param name: 节点控制容器。
+        :param job: 原维护作业。
+        :param preserve: 正向换版为 True，失败回滚为 False。
+        :param checks: 按原账号顺序持有的租约或门禁复核（兼容旧单测调用）。
+        :param lease_checks: 按 ``(kind, account_key)`` 索引的逐账号租约核对回调。
+        :param release_lease: 独立同步时单账号恢复成功后即刻释放租约的回调。
+        :return: None；存在任一失败账号时保留已成功结果并抛出 ``NodeAccountRestorePartialError``。
+        """
+        cc_done_key = 'restored_accounts' if preserve else 'rollback_restored_accounts'
+        agy_done_key = 'agy_restored' if preserve else 'rollback_agy_restored'
+        agy_cleared_key = 'agy_cleared' if preserve else 'rollback_agy_cleared'
+        prior_failures = dict(job.get('account_failures') or {})
+
+        agy_kwargs: dict = {}
+        if lease_checks is not None:
+            agy_kwargs['lease_checks'] = lease_checks
+        if release_lease is not None:
+            agy_kwargs['release_lease'] = release_lease
+        # 正向恢复时优先恢复不依赖外网 npm 的 AGY 账号，确保单 Claude CLI 异常不拖垮同节点 AGY。
+        if preserve:
+            self._restore_agy_accounts(node, name, job, preserve=True, **agy_kwargs)
+
+        # 未失败过的 Claude 账号优先于历史失败账号，缩短健康账号恢复接单时间。
+        indexed_accounts = list(enumerate(job['accounts']))
+        if preserve and prior_failures:
+            indexed_accounts.sort(key=lambda pair: f"claude:{pair[1]['account']['id']}" in prior_failures)
+
+        for index, item in indexed_accounts:
             account, environment = item['account'], item['environment']
-            scope = job['fences'].get(str(account['id']))
-            if (scope is None and job.get('phase') == 'rolling_back_control'
-                    and job.get('rollback_from', 'draining') == 'draining'):
-                scope = self._draining_fence(node, name, job, account, environment)
-                if scope is None:
-                    continue
-            resumed = str(account['id']) in job.get('source_restored', [])
-            if scope and not resumed:
-                node.migration_environment(name, scope, 'restore-source')
-                job.setdefault('source_restored', []).append(str(account['id']))
-                self._save(job)
-            frozen_identity = job.get('cli_identities', {}).get(str(account['id']))
-            if frozen_identity and self._cli_identity(node, name, environment, frozen_identity['version']) != frozen_identity['identity']:
-                raise ValueError('节点恢复后的原CLI设备或账号身份不一致')
-            if environment['state'] != 'ready' or account.get('deleted_at') is not None:
+            account_key = str(account['id'])
+            account_name = str(account.get('name') or f'claude#{account_key}')
+            if account_key in job.get(cc_done_key, []):
                 continue
-            control = self.service.docker(job['node_id']).containers.get(name)
-            values = dict(value.split('=', 1) for value in control.attrs['Config'].get('Env', []) if '=' in value)
-            selected_release = values.get('V3_ACCOUNT_RELEASE') or values.get('V3_RELEASE')
-            if not selected_release:
-                raise ValueError('节点恢复缺少实际账号镜像来源')
-            projected = {key: value for key, value in account.items() if key not in ('assignment_revision', 'assignment_phase')}
-            gateway_id = account.get('cc2api_account_id')
-            request = self.service.build_preparation(projected, environment, job['node_key'], account['assignment_revision'],
-                self.runtime, self.gateway, self.quota(account), cli_only=gateway_id is None)
-            # 凭据归属 ready 与网关是否允许唤醒相互独立。复用同一份配置，先判断再启动任何角色。
-            inactive = gateway_id is not None and self._inactive_cc(request.gateway_config, account)
-            retry = preserve and resumed and job.get('phase') == 'restoring'
-            if inactive or retry and str(account['id']) in job.get('cc_stop_fences', {}):
-                scope = self._settle_cc_restore(node, name, job, account, environment, retry=retry,
-                    selected_release=selected_release, image=values.get('V3_ACCOUNT_IMAGE'), inactive=inactive,
-                    check=checks[index] if checks else None)
-                if inactive:
+            check = (lease_checks.get(('claude', account_key)) if lease_checks is not None
+                     else (checks[index] if index < len(checks) else None))
+            try:
+                scope = job['fences'].get(account_key)
+                if (scope is None and job.get('phase') == 'rolling_back_control'
+                        and job.get('rollback_from', 'draining') == 'draining'):
+                    scope = self._draining_fence(node, name, job, account, environment)
+                    if scope is None:
+                        continue
+                resumed = account_key in job.get('source_restored', [])
+                if scope and not resumed:
+                    node.migration_environment(name, scope, 'restore-source')
+                    job.setdefault('source_restored', []).append(account_key)
+                    self._save_job(job)
+                frozen_identity = job.get('cli_identities', {}).get(account_key)
+                if frozen_identity and self._cli_identity(node, name, environment, frozen_identity['version']) != frozen_identity['identity']:
+                    raise ValueError('节点恢复后的原CLI设备或账号身份不一致')
+                if environment['state'] != 'ready' or account.get('deleted_at') is not None:
+                    if account_key not in job.setdefault(cc_done_key, []):
+                        job[cc_done_key].append(account_key)
+                    (job.get('account_failures') or {}).pop(f'claude:{account_key}', None)
+                    self._save_job(job)
+                    self._release_account_lease_safely(job, kind='claude', account_id=account['id'],
+                        name=account_name, environment_id=environment['environment_id'], release_lease=release_lease)
                     continue
-            if job.get('phase') == 'platform_restoring':
-                # 平台回退只为允许恢复的账号复用原角色，保留原代次。角色缺失交由后续准备流程重建。
-                remote = self.service.docker(job['node_id'])
-                try:
-                    roles = {role: remote.containers.get(environment[column]) for role, column in ROLE_COLUMNS.items()}
-                except NotFound:
-                    pass
-                else:
-                    for role in ('network', 'cli', 'sender'):
-                        roles[role].start()
-            elif preserve and scope and self.service.preparation_capabilities(job['node_id'], name)['restart']:
-                selected = self.service.docker(job['node_id']).images.get(values['V3_ACCOUNT_IMAGE'])
-                if not self._rebuilt_in_job(node, name, job, account, environment, scope, selected.id, selected_release):
-                    node.migration_environment(name, {**scope, 'expected_image_id': selected.id}, 'restart-preserved')
-            peer = self.service.deliver_preparation(job['node_id'], name, request, operation_id=job['job_id'])
-            if frozen_identity and self._cli_identity(node, name, environment, frozen_identity['version']) != frozen_identity['identity']:
-                raise ValueError('节点准备后原CLI设备或账号身份不一致')
-            assignment = self.service.store.assignment(account['id'])
-            if assignment['node_id'] != job['node_id'] or assignment['revision'] != account['assignment_revision']:
-                raise ValueError('节点恢复期间原账号归属已变化')
-            binding = self.service._adopt_remote(account, environment, assignment, self.service.store.get(job['node_id']), peer,
-                self.runtime, self.gateway, cli_only=account.get('cc2api_account_id') is None, maintenance=True,
-                expected_release=selected_release)
-            if preserve and self._install_account_scope(job, account, environment):
-                # 只登记已核验并发布的目标绑定，下一次安装据此核对相邻代次。
-                job.setdefault('tui_install_targets', {})[str(account['id'])] = {key: binding[key] for key in
-                    ('account_id', 'environment_id', 'generation', 'release_id')}
-                self._save(job)
-        self._restore_agy_accounts(node, name, job, preserve=preserve)
+                control = self.service.docker(job['node_id']).containers.get(name)
+                values = dict(value.split('=', 1) for value in control.attrs['Config'].get('Env', []) if '=' in value)
+                selected_release = values.get('V3_ACCOUNT_RELEASE') or values.get('V3_RELEASE')
+                if not selected_release:
+                    raise ValueError('节点恢复缺少实际账号镜像来源')
+                projected = {key: value for key, value in account.items() if key not in ('assignment_revision', 'assignment_phase')}
+                gateway_id = account.get('cc2api_account_id')
+                request = self.service.build_preparation(projected, environment, job['node_key'], account['assignment_revision'],
+                    self.runtime, self.gateway, self.quota(account), cli_only=gateway_id is None)
+                # 凭据归属 ready 与网关是否允许唤醒相互独立。复用同一份配置，先判断再启动任何角色。
+                inactive = gateway_id is not None and self._inactive_cc(request.gateway_config, account)
+                retry = preserve and resumed and job.get('phase') == 'restoring'
+                if inactive or retry and account_key in job.get('cc_stop_fences', {}):
+                    scope = self._settle_cc_restore(node, name, job, account, environment, retry=retry,
+                        selected_release=selected_release, image=values.get('V3_ACCOUNT_IMAGE'), inactive=inactive,
+                        check=check)
+                    if inactive:
+                        (job.get('account_failures') or {}).pop(f'claude:{account_key}', None)
+                        self._save_job(job)
+                        self._release_account_lease_safely(job, kind='claude', account_id=account['id'],
+                            name=account_name, environment_id=environment['environment_id'], release_lease=release_lease)
+                        continue
+                if job.get('phase') == 'platform_restoring':
+                    # 平台回退只为允许恢复的账号复用原角色，保留原代次。角色缺失交由后续准备流程重建。
+                    remote = self.service.docker(job['node_id'])
+                    try:
+                        roles = {role: remote.containers.get(environment[column]) for role, column in ROLE_COLUMNS.items()}
+                    except NotFound:
+                        pass
+                    else:
+                        for role in ('network', 'cli', 'sender'):
+                            roles[role].start()
+                elif preserve and scope and self.service.preparation_capabilities(job['node_id'], name)['restart']:
+                    selected = self.service.docker(job['node_id']).images.get(values['V3_ACCOUNT_IMAGE'])
+                    if not self._rebuilt_in_job(node, name, job, account, environment, scope, selected.id, selected_release):
+                        node.migration_environment(name, {**scope, 'expected_image_id': selected.id}, 'restart-preserved')
+                peer = self.service.deliver_preparation(job['node_id'], name, request, operation_id=job['job_id'])
+                if frozen_identity and self._cli_identity(node, name, environment, frozen_identity['version']) != frozen_identity['identity']:
+                    raise ValueError('节点准备后原CLI设备或账号身份不一致')
+                assignment = self.service.store.assignment(account['id'])
+                if assignment['node_id'] != job['node_id'] or assignment['revision'] != account['assignment_revision']:
+                    raise ValueError('节点恢复期间原账号归属已变化')
+                binding = self.service._adopt_remote(account, environment, assignment, self.service.store.get(job['node_id']), peer,
+                    self.runtime, self.gateway, cli_only=account.get('cc2api_account_id') is None, maintenance=True,
+                    expected_release=selected_release)
+                if preserve and self._install_account_scope(job, account, environment):
+                    # 只登记已核验并发布的目标绑定，下一次安装据此核对相邻代次。
+                    job.setdefault('tui_install_targets', {})[account_key] = {key: binding[key] for key in
+                        ('account_id', 'environment_id', 'generation', 'release_id')}
+                if account_key not in job.setdefault(cc_done_key, []):
+                    job[cc_done_key].append(account_key)
+                (job.get('account_failures') or {}).pop(f'claude:{account_key}', None)
+                self._save_job(job)
+                self._release_account_lease_safely(job, kind='claude', account_id=account['id'],
+                    name=account_name, environment_id=environment['environment_id'], release_lease=release_lease)
+            except Exception as error:
+                if self._is_fatal_restore_error(job, error):
+                    raise
+                self._record_account_failure(job, kind='claude', account_id=account['id'], name=account_name,
+                    environment_id=environment['environment_id'], error=error, stage='restoring' if preserve else 'rolling_back')
+
+        if not preserve:
+            self._restore_agy_accounts(node, name, job, preserve=False, **agy_kwargs)
+
+        failures = list((job.get('account_failures') or {}).values())
+        if failures:
+            if all(item.get('code') == 'waiting' for item in failures):
+                raise NodeSynchronizationWait(str(failures[0].get('reason') or '节点账号仍在等待原操作收口'))
+            total_count = len(job.get('accounts', [])) + len(job.get('agy_accounts', []))
+            restored_count = (
+                len(set(job.get(cc_done_key, [])))
+                + len(set(job.get(agy_done_key, [])) | set(job.get(agy_cleared_key, [])))
+            )
+            raise NodeAccountRestorePartialError(failures, restored_count, total_count)
 
     def _mirror_agy_remote(self, account_id: int, environment: dict, assignment_revision: int,
                            node_id: int, actual: dict) -> None:
@@ -1712,18 +2286,24 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             agy=True, gateway_account_id=account_id, release_id=binding['release_id']))
         return binding
 
-    def _restore_agy_accounts(self, node, name: str, job: dict, *, preserve: bool = True) -> None:
-        """在节点组件切换或回滚后撤销 AGY 隔离并原地恢复运行角色。
+    def _restore_agy_accounts(self, node, name: str, job: dict, *, preserve: bool = True,
+                              lease_checks: dict[tuple[str, str], Callable[[], None]] | None = None,
+                              release_lease: Callable[[str, str], None] | None = None) -> None:
+        """在节点组件切换或回滚后撤销 AGY 隔离并按单账号故障隔离原地恢复运行角色。
 
         :param node: 远程 SSH 连接。
         :param name: 节点控制容器名称。
         :param job: 节点维护持久日志。
         :param preserve: 正向换批为 True，失败回滚恢复旧版为 False。
-        :return: None。
+        :param lease_checks: 按 ``(kind, account_key)`` 索引的租约核对回调。
+        :param release_lease: 独立同步时单账号恢复成功后即刻释放租约的回调。
+        :return: None；单账号失败记录至 ``job['account_failures']``，不阻塞其余账号。
         """
         agy_accounts = job.get('agy_accounts') or []
         if not agy_accounts:
             return
+        agy_done_key = 'agy_restored' if preserve else 'rollback_agy_restored'
+        agy_cleared_key = 'agy_cleared' if preserve else 'rollback_agy_cleared'
         control = self.service.docker(job['node_id']).containers.get(name)
         values = dict(value.split('=', 1) for value in control.attrs['Config'].get('Env', []) if '=' in value)
         selected_release = values.get('V3_ACCOUNT_RELEASE') or values.get('V3_RELEASE')
@@ -1737,84 +2317,127 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         )
         for item in agy_accounts:
             account_id = item['account_id']
+            account_key = str(account_id)
+            account_name = f'AGY #{account_id}'
             environment = item['environment']
             revision = item['assignment_revision']
-            scope = job.get('agy_fences', {}).get(str(account_id))
-            if scope and str(account_id) not in job.get('agy_source_restored', []):
-                node.agy_environment(name, scope, 'agy-restore-source')
-                job.setdefault('agy_source_restored', []).append(str(account_id))
-                self._save(job)
-            wake_ready = environment['state'] == 'ready'
-            configuration = None
-            if wake_ready:
-                try:
-                    configuration = self.gateway._request('GET', f'/admin/runtime/accounts/{account_id}/config')
-                except Exception as error:
-                    cause = error.__cause__ if not isinstance(error, HTTPError) else error
-                    if isinstance(cause, HTTPError) and cause.code == 404:
-                        wake_ready = False
-                    else:
-                        raise
-                else:
-                    if (configuration.get('account_id') != account_id or configuration.get('platform') != 'antigravity'
-                            or configuration.get('auth_type') != 'oauth'):
-                        raise ValueError('AGY 网关账号身份已变化')
-                    if (configuration.get('status') != 'active' or configuration.get('work_enabled') is False
-                            or configuration.get('credential_state', {}).get('phase') != 'ready'):
-                        wake_ready = False
-            if not wake_ready:
-                if str(account_id) in job.get('agy_cleared', []) or str(account_id) in job.get('agy_restored', []):
-                    continue
-                with self.service.store.lock:
-                    connection = self.service.store.database()
-                    try:
-                        current_row = connection.execute(
-                            'SELECT generation,state,container_id,network_container_id,sender_container_id '
-                            'FROM account_environments WHERE environment_id=? AND account_id IS NULL',
-                            (environment['environment_id'],)).fetchone()
-                    finally:
-                        connection.close()
-                current_env = dict(current_row) if current_row is not None else None
-                if current_env is not None and current_env['generation'] > environment['generation']:
-                    # 上一轮已按新批次完成恢复并镜像中央库，但在写维护日志前中断；补记已恢复，避免旧代次冲突。
-                    job.setdefault('agy_restored', []).append(str(account_id))
-                    self._save(job)
-                    continue
-                source_env = current_env if current_env is not None else environment
-                has_roles = any(source_env.get(column) for column in ROLE_COLUMNS.values())
-                needs_stop = source_env['state'] == 'ready'
-                if image_changed and has_roles:
-                    # 停机 AGY 环境的旧批次容器在换批时原地摘除，保留个人资料与内核供后续按新镜像冷启。
-                    clear_request = AgyControl(node_key=job['node_key'], account_id=account_id,
-                        environment_id=environment['environment_id'], assignment_revision=revision,
-                        generation=environment['generation'], action='rebuild', body={}).model_dump()
-                    reply = node.agy_environment(name, clear_request, 'agy-control')
-                    self._mirror_agy_remote(account_id, environment, revision, job['node_id'], reply['environment'])
-                    job.setdefault('agy_cleared', []).append(str(account_id))
-                    self._save(job)
-                elif image_changed and any(environment.get(column) for column in ROLE_COLUMNS.values()):
-                    # 上一轮已完成摘除并镜像中央库，但在写维护日志前中断；补记已清理且避免重复摘除。
-                    if needs_stop:
-                        self._mirror_agy_remote(account_id, environment, revision, job['node_id'],
-                            {**environment, 'state': 'stopped', 'container_id': None,
-                             'network_container_id': None, 'sender_container_id': None})
-                    job.setdefault('agy_cleared', []).append(str(account_id))
-                    self._save(job)
-                elif needs_stop:
-                    self._mirror_agy_remote(account_id, environment, revision, job['node_id'],
-                        {**environment, 'state': 'stopped'})
+            if account_key in job.get(agy_cleared_key, []) or account_key in job.get(agy_done_key, []):
                 continue
-            request = AgyPreparation(node_key=job['node_key'], account_id=account_id,
-                environment_id=environment['environment_id'], assignment_revision=revision,
-                generation=environment['generation'], environment=environment,
-                configuration=configuration, wake=True).model_dump(exclude_none=True)
-            peer = node.agy_environment(name, request, 'agy-prepare')
-            self._adopt_agy_remote(account_id, environment, revision, job['node_id'], peer, selected_release)
-            if str(account_id) not in job.get('agy_restored', []):
-                job.setdefault('agy_restored', []).append(str(account_id))
-                self._save(job)
+            try:
+                if lease_checks is not None and ('agy', account_key) in lease_checks:
+                    lease_checks[('agy', account_key)]()
+                scope = job.get('agy_fences', {}).get(account_key)
+                if scope and account_key not in job.get('agy_source_restored', []):
+                    node.agy_environment(name, scope, 'agy-restore-source')
+                    job.setdefault('agy_source_restored', []).append(account_key)
+                    self._save_job(job)
+                wake_ready = environment['state'] == 'ready'
+                configuration = None
+                if wake_ready:
+                    try:
+                        configuration = self.gateway._request('GET', f'/admin/runtime/accounts/{account_id}/config')
+                    except Exception as error:
+                        cause = error.__cause__ if not isinstance(error, HTTPError) else error
+                        if isinstance(cause, HTTPError) and cause.code == 404:
+                            wake_ready = False
+                        else:
+                            raise
+                    else:
+                        if (configuration.get('account_id') != account_id or configuration.get('platform') != 'antigravity'
+                                or configuration.get('auth_type') != 'oauth'):
+                            raise ValueError('AGY 网关账号身份已变化')
+                        if (configuration.get('status') != 'active' or configuration.get('work_enabled') is False
+                                or configuration.get('credential_state', {}).get('phase') != 'ready'):
+                            wake_ready = False
+                if not wake_ready:
+                    with self.service.store.lock:
+                        connection = self.service.store.database()
+                        try:
+                            current_row = connection.execute(
+                                'SELECT generation,state,container_id,network_container_id,sender_container_id '
+                                'FROM account_environments WHERE environment_id=? AND account_id IS NULL',
+                                (environment['environment_id'],)).fetchone()
+                        finally:
+                            connection.close()
+                    current_env = dict(current_row) if current_row is not None else None
+                    if preserve and current_env is not None and current_env['generation'] > environment['generation']:
+                        # 上一轮已按新批次完成恢复并镜像中央库，但在写维护日志前中断；补记已恢复，避免旧代次冲突。
+                        if account_key not in job.setdefault(agy_done_key, []):
+                            job[agy_done_key].append(account_key)
+                        (job.get('account_failures') or {}).pop(f'agy:{account_key}', None)
+                        self._save_job(job)
+                        self._release_account_lease_safely(job, kind='agy', account_id=account_id,
+                            name=account_name, environment_id=environment['environment_id'], release_lease=release_lease)
+                        continue
+                    source_env = current_env if current_env is not None else environment
+                    has_roles = any(source_env.get(column) for column in ROLE_COLUMNS.values())
+                    needs_stop = source_env['state'] == 'ready'
+                    if image_changed and has_roles:
+                        # 停机 AGY 环境的旧批次容器在换批时原地摘除，保留个人资料与内核供后续按新镜像冷启。
+                        clear_request = AgyControl(node_key=job['node_key'], account_id=account_id,
+                            environment_id=environment['environment_id'], assignment_revision=revision,
+                            generation=environment['generation'], action='rebuild', body={}).model_dump()
+                        reply = node.agy_environment(name, clear_request, 'agy-control')
+                        self._mirror_agy_remote(account_id, environment, revision, job['node_id'], reply['environment'])
+                    elif image_changed and any(environment.get(column) for column in ROLE_COLUMNS.values()):
+                        # 上一轮已完成摘除并镜像中央库，但在写维护日志前中断；补记已清理且避免重复摘除。
+                        if needs_stop:
+                            self._mirror_agy_remote(account_id, environment, revision, job['node_id'],
+                                {**environment, 'state': 'stopped', 'container_id': None,
+                                 'network_container_id': None, 'sender_container_id': None})
+                    elif needs_stop:
+                        self._mirror_agy_remote(account_id, environment, revision, job['node_id'],
+                            {**environment, 'state': 'stopped'})
+                    if account_key not in job.setdefault(agy_cleared_key, []):
+                        job[agy_cleared_key].append(account_key)
+                    (job.get('account_failures') or {}).pop(f'agy:{account_key}', None)
+                    self._save_job(job)
+                    self._release_account_lease_safely(job, kind='agy', account_id=account_id,
+                        name=account_name, environment_id=environment['environment_id'], release_lease=release_lease)
+                    continue
+                request = AgyPreparation(node_key=job['node_key'], account_id=account_id,
+                    environment_id=environment['environment_id'], assignment_revision=revision,
+                    generation=environment['generation'], environment=environment,
+                    configuration=configuration, wake=True).model_dump(exclude_none=True)
+                peer = node.agy_environment(name, request, 'agy-prepare')
+                binding = self._adopt_agy_remote(account_id, environment, revision, job['node_id'], peer, selected_release)
+                if binding is None:
+                    # 容量等待未取得有效发送绑定，严禁记入 agy_restored，保留在待重试集合以便容量释放后单独重试。
+                    job.setdefault('account_failures', {})[f'agy:{account_key}'] = {
+                        'account_id': int(account_id),
+                        'kind': 'agy',
+                        'name': account_name,
+                        'environment_id': environment['environment_id'],
+                        'stage': 'restoring' if preserve else 'rolling_back',
+                        'code': 'waiting_capacity',
+                        'reason': '节点可用容量不足，等待释放后自动重试',
+                        'updated_at': time.time(),
+                    }
+                    self._save_job(job)
+                    continue
+                if account_key not in job.setdefault(agy_done_key, []):
+                    job[agy_done_key].append(account_key)
+                (job.get('account_failures') or {}).pop(f'agy:{account_key}', None)
+                self._save_job(job)
+                self._release_account_lease_safely(job, kind='agy', account_id=account_id,
+                    name=account_name, environment_id=environment['environment_id'], release_lease=release_lease)
+            except Exception as error:
+                if self._is_fatal_restore_error(job, error):
+                    raise
+                self._record_account_failure(job, kind='agy', account_id=account_id, name=account_name,
+                    environment_id=environment['environment_id'], error=error, stage='restoring' if preserve else 'rolling_back')
 
-    def _rollback_control(self, remote, node, name: str, job: dict) -> None:
+    def _rollback_control(self, remote, node, name: str, job: dict, *,
+                          release_lease: Callable[[str, str], None] | None = None) -> None:
+        """在控制容器切换失败后恢复原控制容器与账号，并确认所有排他租约已归还后才写入 rolled_back。
+
+        :param remote: 远程节点 Docker 客户端。
+        :param node: 远程 SSH 节点连接。
+        :param name: 节点控制容器名。
+        :param job: 当前维护作业日志。
+        :param release_lease: 本次 ``install()`` 活跃租约释放回调（独立重入或全停回滚时为 None）。
+        :return: None；存在租约归还未确认时保持 ``rolling_back_control`` 供下次重试补归还。
+        """
         try:
             helper = remote.containers.get('flower-node-backup-' + job['job_id'][:24])
         except NotFound:
@@ -1827,6 +2450,11 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 raise NodeSynchronizationWait('原节点备份仍在收口，完成后恢复原组件')
         if job['phase'] != 'rolling_back_control':
             job['rollback_from'] = job['phase']
+            # 进入回滚方向时清空独立回滚成功集与正向残留失败记录，绝不沿用正向成功集跳过停机账号。
+            job['rollback_restored_accounts'] = []
+            job['rollback_agy_restored'] = []
+            job['rollback_agy_cleared'] = []
+            job['account_failures'] = {}
         job['phase'] = 'rolling_back_control'
         self._save(job)
         original = remote.containers.get(job['old_container'])
@@ -1862,7 +2490,47 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     time.sleep(.2)
             if job.get('tui_install_gate'):
                 self._install_gate(node, original.id, job, 'release')
-            self._restore_accounts(node, name, job, preserve=False)
+            # 重入 rolling_back_control 时先清理已回滚账号上次残留的租约证明，避免旧 lease_release_failed 阻断收口。
+            if not job.get('platform_operation') and release_lease is None:
+                done_cc = set(job.get('rollback_restored_accounts', ()))
+                done_agy = set(job.get('rollback_agy_restored', ())) | set(job.get('rollback_agy_cleared', ()))
+                for item in job.get('accounts', []):
+                    account = item['account']
+                    account_key = str(account['id'])
+                    if account_key in done_cc and account.get('cc2api_account_id') is not None:
+                        residual = (job.get('leases') or {}).get(account_key)
+                        if residual is not None:
+                            self._release_residual_lease(
+                                f"/admin/runtime/accounts/{account['cc2api_account_id']}/lease", residual)
+                            job['leases'].pop(account_key, None)
+                            (job.get('account_failures') or {}).pop(f'claude:{account_key}', None)
+                            self._save(job)
+                for item in job.get('agy_accounts', []):
+                    account_key = str(item['account_id'])
+                    if account_key in done_agy:
+                        residual = (job.get('agy_leases') or {}).get(account_key)
+                        if residual is not None:
+                            self._release_residual_lease(
+                                f"/admin/runtime/accounts/{item['account_id']}/lease", residual)
+                            job['agy_leases'].pop(account_key, None)
+                            (job.get('account_failures') or {}).pop(f'agy:{account_key}', None)
+                            self._save(job)
+            self._restore_accounts(node, name, job, preserve=False, release_lease=release_lease)
+        # 写入 rolled_back 终态前必须主动收口仍持有的活跃租约并核验无残留证明，杜绝回滚后遗留永久 503 租约。
+        if not job.get('platform_operation'):
+            if release_lease is not None:
+                for item in job.get('accounts', []):
+                    try:
+                        release_lease('claude', str(item['account']['id']))
+                    except Exception:
+                        pass
+                for item in job.get('agy_accounts', []):
+                    try:
+                        release_lease('agy', str(item['account_id']))
+                    except Exception:
+                        pass
+            self._verify_leases_released_before_complete(job)
+        job['account_failures'] = {}
         job['phase'] = 'rolled_back'
         self._save(job)
 
@@ -2168,6 +2836,12 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             return {'state': 'preparing', 'phase': 'restoring', 'target_release': job['old_release']}
         node.observe()
         job.pop('resume_boot_id', None)
+        # 每次平台回滚都会全量停止节点所有容器，因此必须无条件重置回滚成功集与失败记录，
+        # 避免二次续跑重停第一轮已恢复的账号后又被旧回滚成功集误跳过。
+        job['rollback_restored_accounts'] = []
+        job['rollback_agy_restored'] = []
+        job['rollback_agy_cleared'] = []
+        job['account_failures'] = {}
         job['phase'] = 'platform_restoring'
         self._save(job)
         remote = self.service.docker(node_id)
@@ -2224,6 +2898,11 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     job['agy_source_restored'] = []
                     job['agy_cleared'] = []
                     job['agy_restored'] = []
+                    job['restored_accounts'] = []
+                    job['rollback_restored_accounts'] = []
+                    job['rollback_agy_restored'] = []
+                    job['rollback_agy_cleared'] = []
+                    job['account_failures'] = {}
                     self._save(job)
             finally:
                 client.close()
@@ -2263,19 +2942,11 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 if time.monotonic()>=deadline:
                     raise
                 time.sleep(.2)
-        for scope in job['fences'].values():
-            if str(scope['account_id']) not in job.get('source_restored', []):
-                node.migration_environment(name, scope, 'restore-source')
-                job.setdefault('source_restored', []).append(str(scope['account_id']))
-                self._save(job)
-        for scope in job.get('agy_fences', {}).values():
-            if str(scope['account_id']) not in job.get('agy_source_restored', []):
-                node.agy_environment(name, scope, 'agy-restore-source')
-                job.setdefault('agy_source_restored', []).append(str(scope['account_id']))
-                self._save(job)
-        self._restore_accounts(node,name,job,preserve=False)
+        # 撤销隔离与角色恢复统一在 _restore_accounts 内按单账号隔离执行，避免首个账号撤销失败拖垮其余账号。
+        self._restore_accounts(node, name, job, preserve=False)
         if not job['old_running']:
             original.stop(timeout=5)
-        job['phase']='platform_restored'
+        job['account_failures'] = {}
+        job['phase'] = 'platform_restored'
         self._save(job)
-        return {'state':'prepared','release':job['old_release'],'phase':'ready'}
+        return {'state': 'prepared', 'release': job['old_release'], 'phase': 'ready'}

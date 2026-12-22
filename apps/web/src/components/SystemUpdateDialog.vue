@@ -16,6 +16,7 @@ import { UPDATE_PHASE_LABELS, databaseLabel, migrationStateLabel, snapshotLabel,
 import { usePlatformVersion } from '../composables/usePlatformVersion';
 import { formatTransferSize, useSystemUpdate } from '../composables/useSystemUpdate';
 import { useToast } from '../composables/useToast';
+import { nodeApi, type ExecutionNode } from './runtime/nodeApi';
 import { Button } from '@/components/ui/button';
 import { NumberInput } from '@/components/ui/controls';
 import { ConfirmationDialog } from '@/components/ui/feedback';
@@ -72,6 +73,7 @@ const NODE_PHASES: Record<string, string> = {
   registering: '等待同步',
   checking: '核对组件',
   prefetching: '准备目标材料',
+  prefetching_cli: '预下载 CLI',
   prefetched: '目标材料已准备',
   prepared: '目标材料已准备',
   failed: '目标材料准备失败',
@@ -82,6 +84,7 @@ const NODE_PHASES: Record<string, string> = {
   backed_up: '已停止，等待切换',
   switching: '切换组件',
   restoring: '恢复账号',
+  restoring_partial: '部分账号待重试',
   completed: '同步完成',
   rolled_back: '已恢复原组件',
   rolling_back_control: '恢复原组件',
@@ -569,6 +572,44 @@ async function recoverReceipt(receipt: SystemTuiReceipt): Promise<void> {
   }
 }
 
+const liveRemoteNodes = ref<ExecutionNode[]>([]);
+let liveNodesController: AbortController | null = null;
+let liveNodesTimer: ReturnType<typeof setInterval> | null = null;
+
+/** 拉取远端 SSH 节点实时同步进度与失败账号列表，供快速换版后台阶段直接展示。@return 加载完成。 */
+async function loadLiveBackgroundNodes(): Promise<void> {
+  if (!alive || progress.value?.cluster_nodes?.phase !== 'background') return;
+  liveNodesController?.abort();
+  const controller = new AbortController();
+  liveNodesController = controller;
+  try {
+    const result = await nodeApi.list(controller.signal);
+    if (!alive || controller.signal.aborted) return;
+    const expectedIds = new Set((progress.value?.cluster_nodes?.nodes ?? []).map(item => item.node_id));
+    liveRemoteNodes.value = result.items.filter(item => item.kind === 'ssh' && (!expectedIds.size || expectedIds.has(item.id)));
+  } catch {
+    // 后台节点进度读取为增强观测，单次网络波动静默等待下次轮询。
+  }
+}
+
+watch(
+  () => progress.value?.cluster_nodes?.phase === 'background' && open.value,
+  (active) => {
+    if (liveNodesTimer) {
+      clearInterval(liveNodesTimer);
+      liveNodesTimer = null;
+    }
+    if (active) {
+      void loadLiveBackgroundNodes();
+      liveNodesTimer = setInterval(() => { void loadLiveBackgroundNodes(); }, 4000);
+    } else {
+      liveNodesController?.abort();
+      liveRemoteNodes.value = [];
+    }
+  },
+  { immediate: true },
+);
+
 watch(() => status.value?.current_release, (next, prev) => {
   if (next && next !== prev) {
     void refreshPlatformVersion(versionController.signal);
@@ -594,6 +635,11 @@ onMounted(async () => {
 
 onUnmounted(() => {
   alive = false;
+  if (liveNodesTimer) {
+    clearInterval(liveNodesTimer);
+    liveNodesTimer = null;
+  }
+  liveNodesController?.abort();
   versionController.abort();
   detachDialog();
 });
@@ -770,10 +816,28 @@ onUnmounted(() => {
           </div>
 
           <ul v-if="progress.blockers?.length" class="su-blockers" aria-label="在途工作"><li v-for="blocker in progress.blockers" :key="blocker">{{ blocker }}</li></ul>
-          <div v-if="progress.cluster_nodes?.phase === 'background'" class="su-background" data-update-nodes="background">
-            <Server /><span>{{ progress.admission_reopened_at ? '远程节点独立更新' : '远程节点将在中央切换后独立更新' }}</span>
-            <router-link :to="{ name: 'nodes' }" class="su-link">查看节点进度<ArrowRight /></router-link>
-          </div>
+          <template v-if="progress.cluster_nodes?.phase === 'background'">
+            <div class="su-background" data-update-nodes="background">
+              <Server /><span>{{ progress.admission_reopened_at ? '远程节点独立更新' : '远程节点将在中央切换后独立更新' }}</span>
+              <router-link :to="{ name: 'nodes' }" class="su-link">查看节点进度<ArrowRight /></router-link>
+            </div>
+            <ul v-if="liveRemoteNodes.length" class="su-nodes" aria-label="远程节点实时进度" data-update-nodes="background-live">
+              <li v-for="node in liveRemoteNodes" :key="node.id">
+                <div>
+                  <Server /><b>{{ node.name }}</b>
+                  <span>{{ NODE_PHASES[node.preparation?.phase ?? ''] ?? (node.preparation?.state === 'prepared' ? '同步完成' : node.preparation?.state === 'failed' ? '同步失败' : '正在核对') }}</span>
+                </div>
+                <p v-if="node.preparation?.reason">{{ node.preparation.reason }}</p>
+                <ul v-if="node.preparation?.failed_accounts?.length" class="su-node-failures" aria-label="待重试账号">
+                  <li v-for="item in node.preparation.failed_accounts" :key="`${item.kind}-${item.account_id}`">
+                    <b>{{ item.name || `${item.kind}#${item.account_id}` }}</b>
+                    <code v-if="item.cli_version">CLI {{ item.cli_version }}</code>
+                    <span>{{ item.reason }}</span>
+                  </li>
+                </ul>
+              </li>
+            </ul>
+          </template>
           <ul v-else-if="progress.cluster_nodes?.nodes.length" class="su-nodes" aria-label="节点同步进度">
             <li v-for="node in progress.cluster_nodes.nodes" :key="node.node_id">
               <div>
@@ -782,6 +846,13 @@ onUnmounted(() => {
                 <span>{{ NODE_PHASES[node.preparation?.phase ?? node.phase] ?? NODE_PHASES[node.phase] ?? '正在核对' }}</span>
               </div>
               <p v-if="node.preparation?.reason">{{ node.preparation.reason }}</p>
+              <ul v-if="node.preparation?.failed_accounts?.length" class="su-node-failures" aria-label="待重试账号">
+                <li v-for="item in node.preparation.failed_accounts" :key="`${item.kind}-${item.account_id}`">
+                  <b>{{ item.name || `${item.kind}#${item.account_id}` }}</b>
+                  <code v-if="item.cli_version">CLI {{ item.cli_version }}</code>
+                  <span>{{ item.reason }}</span>
+                </li>
+              </ul>
             </li>
           </ul>
         </section>

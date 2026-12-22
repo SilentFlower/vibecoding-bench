@@ -14756,8 +14756,26 @@ def _transport_install_blocked(account: dict) -> bool:
             node = cluster_service.store.get(assignment['node_id'])
             if not tui_install_node(record, node):
                 return False
-            prepared = json.loads(node['preparation_json'] or '{}')
-            return prepared.get('state') != 'prepared' or prepared.get('release') != record['control_release']
+            env_id = None
+            connection = account_runtime.database()
+            try:
+                env_row = connection.execute(
+                    'SELECT environment_id FROM account_environments WHERE account_id=?',
+                    (account['id'],),
+                ).fetchone()
+                if env_row is not None:
+                    env_id = env_row['environment_id']
+            finally:
+                connection.close()
+            return not cluster_service.node_account_admitted(
+                node,
+                kind='claude',
+                account_id=account['id'],
+                environment_id=env_id,
+                target_release=record['control_release'],
+                account_release=record.get('account_release'),
+                check_tui_install=True,
+            )
     entry = next((identifier for identifier, origin in record['environments'].items()
         if origin['account_id'] == account['id'] and origin['gateway_account_id'] == account['cc2api_account_id']), None)
     if entry is None:

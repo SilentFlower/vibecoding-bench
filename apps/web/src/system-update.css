@@ -106,6 +106,9 @@
   .su-nodes li > div span { margin-left: auto; flex: none; color: var(--ui-color-text-3); }
   .su-node-strategy { padding: 1px 6px; border-radius: 999px; background: var(--ui-color-fill); color: var(--ui-color-text-3); font-style: normal; font-size: var(--ui-font-size-xs); font-weight: 650; }
   .su-nodes p { margin: calc(var(--ui-space-unit) * 1) 0 0; color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); }
+  .su-node-failures { display: flex; flex-direction: column; gap: 4px; margin: calc(var(--ui-space-unit) * 1.5) 0 0; padding: calc(var(--ui-space-unit) * 1.5) calc(var(--ui-space-unit) * 2); list-style: none; border-radius: var(--ui-radius-control); background: var(--ui-color-danger-bg, var(--ui-color-surface-subtle)); }
+  .su-node-failures li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 0; background: transparent; color: var(--ui-color-danger-text); font-size: var(--ui-font-size-sm); }
+  .su-node-failures code { font-family: var(--ui-font-family-mono); font-size: var(--ui-font-size-xs); }
 
   /* ---------- 实时终端日志流（类 codex-proxy-rs 等宽滚底卡） ---------- */
   .su-terminal { display: flex; flex-direction: column; gap: 4px; max-height: 200px; overflow-y: auto; padding: calc(var(--ui-space-unit) * 2.5); border-radius: calc(var(--ui-radius-control) + 2px); background: var(--ui-color-surface); font-family: var(--ui-font-family-mono); font-size: var(--ui-font-size-xs); font-variant-numeric: tabular-nums; }

@@ -25,6 +25,20 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from agy_auth import CANDIDATE_161_BINARY, CANDIDATE_161_LABEL, CANDIDATE_161_SHA256, CANDIDATE_161_VERSION, TUI_BACKEND
 from agy_kernel_release import PRESET_KERNELS
+from cli_preload import (
+    CLI_INSTALL_KILL_AFTER_SECONDS,
+    CLI_INSTALL_TIMEOUT_SECONDS,
+    CLI_LOCK_TIMEOUT_SECONDS,
+    CLI_PRELOAD_DIRNAME,
+    CLI_PRELOAD_LOCK_DIRNAME,
+    CliVersionPrepareError,
+    HOST_ENVIRONMENT_TIMEOUT_SECONDS,
+    build_direct_versions_probe_script,
+    build_readonly_verify_script,
+    classify_cli_exit_code,
+    parse_direct_versions_probe_output,
+    valid_cli_version,
+)
 from manage import _check_local_reference, _local_image_matches, _container_image_matches, load_bundle, load_environment
 from runtime_files import atomic_json, atomic_text, directory_fd, private_directory
 from runtime_names import account_container_prefix, account_rebuild_required, deployment_network_names, image_reference
@@ -399,6 +413,7 @@ class HostDeployment:
             fingerprint = (control['Config'].get('Labels') or {}).get(PROJECT_LIBRARY_FINGERPRINT)
             self._prepare_project_library(binding, control['Id'], fingerprint=fingerprint,
                 original_control=original_control)
+        self._ensure_local_cli_preloaded(images, label_owner=release['release'])
         return {role: images[role]['Id'] for role in ROLES}
 
     def verify_prepared(self, release: dict, selection: dict, folder: Path, *,
@@ -422,8 +437,164 @@ class HostDeployment:
             binding = self._project_library_binding(selection['control'], images['control'])
             if binding:
                 self._prepared_project_library(binding)
+            self._ensure_local_cli_preloaded(images, label_owner=release['release'])
+        except CliVersionPrepareError:
+            raise
         except (OSError, ValueError, RuntimeError) as error:
             raise ValueError('本地准备材料已失效，请重新下载更新') from error
+
+    def _local_required_cli_versions(self, images: dict) -> dict[str, str | None]:
+        """只读扫描本机活跃 Claude 账号并从已验签候选控制镜像提取所需预下载 CLI 版本集合。
+
+        :param images: 已核验的 ``control`` 与 ``account`` 镜像字典。
+        :return: ``{version: expected_sha256_or_None}`` 映射；无本机活跃 Claude 账号返回空字典。
+        """
+        account_labels = (images['account'].get('Config') or {}).get('Labels') or {}
+        if account_labels.get('vibebench.cli-install-version') != '2':
+            return {}
+        db_path = self.data / 'bench/db.sqlite'
+        if db_path.is_symlink() or not db_path.is_file():
+            return {}
+        try:
+            with closing(sqlite3.connect('file:' + quote(str(db_path), safe='/') + '?mode=ro', uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute('PRAGMA query_only=ON')
+                has_nodes = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cluster_nodes'"
+                ).fetchone() is not None
+                if has_nodes:
+                    rows = conn.execute(
+                        "SELECT a.claude_code_version FROM accounts a "
+                        "JOIN account_node_assignments b ON b.account_id=a.id "
+                        "JOIN cluster_nodes n ON n.id=b.node_id "
+                        "JOIN account_environments e ON e.account_id=a.id "
+                        "WHERE n.kind='local' AND n.deleted_at IS NULL AND a.deleted_at IS NULL AND e.state='ready'"
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT a.claude_code_version FROM accounts a "
+                        "JOIN account_environments e ON e.account_id=a.id "
+                        "WHERE a.deleted_at IS NULL AND e.state='ready'"
+                    ).fetchall()
+                if not rows:
+                    return {}
+                setting = conn.execute(
+                    "SELECT value FROM app_settings WHERE key='claude_code_version'"
+                ).fetchone()
+        except sqlite3.Error:
+            return {}
+        versions: dict[str, str | None] = {'2.1.293': None}
+        if account_labels.get('vibebench.tui-direct-protocol') == '1':
+            try:
+                raw = docker(
+                    'run', '--rm', '--network', 'none', '--read-only',
+                    '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+                    '--tmpfs', '/tmp:rw,nosuid,nodev,size=8m',
+                    '--entrypoint', 'python3', images['control']['Id'], '-I', '-c',
+                    build_direct_versions_probe_script(),
+                    timeout=20,
+                )
+            except RuntimeError as error:
+                raise CliVersionPrepareError('receipt_failed', '', detail='候选控制镜像直发 CLI 清单读取失败') from error
+            versions.update(parse_direct_versions_probe_output(raw))
+        global_ver = valid_cli_version(setting['value']) if setting else None
+        if global_ver and global_ver not in versions:
+            versions[global_ver] = None
+        for row in rows:
+            acc_ver = valid_cli_version(row['claude_code_version'])
+            if acc_ver and acc_ver not in versions:
+                versions[acc_ver] = None
+        return versions
+
+    def _check_local_preloaded_cli(self, account_image_id: str, preload_root: Path,
+                                   versions: dict[str, str | None]) -> dict[str, str]:
+        """以只读无网候选账号镜像核验本机 ``cli-preload`` 内各版本完整性。
+
+        :param account_image_id: 已验签目标账号镜像 ID。
+        :param preload_root: 本机 ``<data>/bench/cli-preload`` 目录。
+        :param versions: 待校验版本与可选摘要映射。
+        :return: ``{version: 'ok' | 错误码}``。
+        """
+        if not preload_root.is_dir():
+            return {ver: 'missing' for ver in versions}
+        try:
+            raw = docker(
+                'run', '--rm', '--network', 'none', '--read-only',
+                '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+                '--mount', f'type=bind,src={preload_root},dst=/cli,readonly',
+                '--tmpfs', '/tmp:rw,nosuid,nodev,size=16m',
+                '--entrypoint', 'python3', account_image_id, '-I', '-c',
+                build_readonly_verify_script(), json.dumps(versions, separators=(',', ':')),
+                timeout=30,
+            )
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return {ver: str(parsed.get(ver, 'missing')) for ver in versions}
+        except (RuntimeError, ValueError):
+            pass
+        return {ver: 'missing' for ver in versions}
+
+    def _ensure_local_cli_preloaded(self, images: dict, *, label_owner: str) -> list[str]:
+        """在本机进入停机/阻断门禁前预下载并核验缺失的受管 CLI 版本，失败零停服中止。
+
+        :param images: 已验签候选 ``control``/``account`` 镜像字典。
+        :param label_owner: 短命容器归属标识。
+        :return: 本次新下载完成的 CLI 版本列表。
+        """
+        versions = self._local_required_cli_versions(images)
+        if not versions:
+            return []
+        bench = self.data / 'bench'
+        preload_root = bench / CLI_PRELOAD_DIRNAME
+        lock_root = bench / CLI_PRELOAD_LOCK_DIRNAME
+        preload_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+        lock_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        account_image_id = images['account']['Id']
+        checked = self._check_local_preloaded_cli(account_image_id, preload_root, versions)
+        missing = [ver for ver in sorted(versions) if checked.get(ver) != 'ok']
+        if not missing:
+            return []
+        downloaded: list[str] = []
+        proxy_args: list[str] = ['-e', f'V3_CLI_LOCK_TIMEOUT={CLI_LOCK_TIMEOUT_SECONDS}']
+        for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy'):
+            if os.environ.get(key):
+                proxy_args.extend(['-e', key])
+        for ver in missing:
+            cname = f'flower-cli-preload-{uuid.uuid4().hex[:16]}'
+            command = [
+                'docker', 'run', '--rm', '--name', cname,
+                '--label', f'vibebench.cli-preload-owner={label_owner}',
+                '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+                '--mount', f'type=bind,src={preload_root},dst=/cli',
+                '--mount', f'type=bind,src={lock_root},dst=/run/v3',
+                '--tmpfs', '/tmp:rw,nosuid,nodev,size=64m',
+                '--tmpfs', '/root:rw,nosuid,nodev,size=64m',
+                '--tmpfs', '/var/log:rw,nosuid,nodev,size=32m',
+                *proxy_args,
+                '--entrypoint', '/usr/bin/timeout', account_image_id,
+                f'--kill-after={CLI_INSTALL_KILL_AFTER_SECONDS}', str(CLI_INSTALL_TIMEOUT_SECONDS),
+                '/usr/local/bin/v3-cli-version', ver,
+            ]
+            try:
+                proc = subprocess.run(
+                    command, capture_output=True, text=True,
+                    timeout=CLI_INSTALL_TIMEOUT_SECONDS + CLI_INSTALL_KILL_AFTER_SECONDS + 15,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as error:
+                try:
+                    docker('rm', '-f', cname, timeout=20)
+                except RuntimeError:
+                    pass
+                raise CliVersionPrepareError('timeout', ver) from error
+            if proc.returncode != 0:
+                raise classify_cli_exit_code(proc.returncode, ver)
+            verified = self._check_local_preloaded_cli(account_image_id, preload_root, {ver: versions[ver]})
+            ver_status = verified.get(ver, 'receipt_failed')
+            if ver_status != 'ok':
+                raise CliVersionPrepareError(ver_status, ver)
+            downloaded.append(ver)
+        return downloaded
 
     def _verify_build_manifests(self, release: dict, folder: Path, *, download: bool) -> dict | None:
         # 原始联合清单也逐字节核对，外层签名不能替代构建来源证据。
@@ -942,14 +1113,57 @@ class HostDeployment:
                 self.request('orchestrator', '/internal/v3/system-updates/nodes', body, timeout=30)
             time.sleep(1)
 
-    def prefetch_nodes(self, operation: dict, selected: dict, save, cancelled, *, emit=None) -> None:
+    def _managed_ssh_nodes_readonly(self) -> list[dict]:
+        """以只读方式查询中央库中全部已安装受管 SSH 节点（含暂停接单节点），供兼容全停门禁核对完整性。
+
+        :return: ``[{'node_id': int, 'name': str}]`` 列表；库或表缺失时返回空列表。
+        """
+        database = self.data / 'bench/db.sqlite'
+        if not database.is_file():
+            return []
+        try:
+            with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as connection:
+                connection.row_factory = sqlite3.Row
+                connection.execute('PRAGMA query_only=ON')
+                rows = connection.execute(
+                    "SELECT id,name,preparation_json FROM cluster_nodes "
+                    "WHERE kind='ssh' AND deleted_at IS NULL ORDER BY id"
+                ).fetchall()
+        except sqlite3.Error:
+            return []
+        managed = []
+        for row in rows:
+            try:
+                saved = json.loads(row['preparation_json'] or '{}')
+            except ValueError:
+                saved = {}
+            if saved.get('release') or saved.get('current_release'):
+                managed.append({'node_id': int(row['id']), 'name': str(row['name'] or f"节点 {row['id']}")[:64]})
+        return managed
+
+    def prefetch_nodes(self, operation: dict, selected: dict, save, cancelled, *, emit=None,
+                       include_disabled: bool = False) -> None:
         """在原版接单时用可信候选预取节点材料，取消只收口本维护容器。
 
         @param operation 原操作。@param selected 已验证目标。@param save 持久回调。
-        @param cancelled 本次取消状态。@param emit 可选脱敏进度事件回调。@return 无；离线节点继续原独立同步。
+        @param cancelled 本次取消状态。@param emit 可选脱敏进度事件回调。
+        @param include_disabled 兼容全停模式纳入已暂停接单的受管节点一并核验。@return 无；离线节点继续原独立同步。
         """
         image = self.verify_images(selected['selection'])['control']
         if (image['Config'].get('Labels') or {}).get('vibebench.node-image-prefetch') != '1':
+            if include_disabled:
+                missing = self._managed_ssh_nodes_readonly()
+                if missing:
+                    operation['cluster_nodes'] = {
+                        'phase': 'partial',
+                        'nodes': [
+                            {'node_id': item['node_id'], 'name': item['name'], 'phase': 'failed', 'running': False,
+                             'preparation': {'state': 'failed', 'phase': 'failed',
+                                             'reason': '候选版本不支持停机前节点材料预取'}}
+                            for item in missing
+                        ],
+                    }
+                    save()
             return
         bench = self.data / 'bench'
         folder = self.root / 'operations' / operation['operation_id']
@@ -963,7 +1177,8 @@ class HostDeployment:
         # 意图先落盘，执行器掉电后仍可精确收口本次维护容器。
         operation['node_prefetch_image'] = image['Id']
         request = {key: operation[key] for key in ('operation_id', 'epoch', 'target_release')}
-        request.update(deployment=self.policy['deployment'], selection=selected['selection'])
+        request.update(deployment=self.policy['deployment'], selection=selected['selection'],
+                       include_disabled=bool(include_disabled))
         operation['cluster_nodes'] = {'phase': 'prefetching', 'nodes': []}
         save()
         if cancelled():
@@ -1010,6 +1225,7 @@ class HostDeployment:
             node_phase = ('prepared' if event_phase == 'ready' and role is None
                 else 'waiting' if event_phase == 'waiting'
                 else 'failed' if event_phase == 'failed'
+                else 'prefetching_cli' if event_phase == 'prefetching_cli'
                 else 'prefetching')
             prep_phase = ('prefetched' if node_phase == 'prepared' else node_phase)
             prep_state = ('prepared' if node_phase == 'prepared'
@@ -1102,9 +1318,26 @@ class HostDeployment:
         receipt = strict_json(raw, NODE_MAINTENANCE_JOURNAL_LIMIT)
         if any(receipt.get(key) != request[key] for key in ('operation_id', 'epoch', 'target_release')):
             raise ValueError('节点材料准备回执归属无效')
+        nodes = list(receipt['nodes'])
+        if include_disabled:
+            # 历史候选镜像可能忽略 include_disabled 并漏报已暂停受管节点；宿主按只读中央库补齐缺失集合以防绕过停机门禁。
+            reported_ids = {item.get('node_id') for item in nodes if isinstance(item, dict)}
+            for item in self._managed_ssh_nodes_readonly():
+                if item['node_id'] not in reported_ids:
+                    nodes.append({
+                        'node_id': item['node_id'],
+                        'name': item['name'],
+                        'phase': 'failed',
+                        'running': False,
+                        'preparation': {
+                            'state': 'failed',
+                            'phase': 'failed',
+                            'reason': '候选版本预取未覆盖已暂停受管节点',
+                        },
+                    })
         # 目标来源已由verify_images核对。单节点问题继续原独立换版，保留具体原因供该节点重试。
-        partial = any(node.get('phase') != 'prepared' for node in receipt['nodes'])
-        operation['cluster_nodes'] = {'phase': 'partial' if partial else 'prefetched', 'nodes': receipt['nodes']}
+        partial = any(node.get('phase') != 'prepared' for node in nodes)
+        operation['cluster_nodes'] = {'phase': 'partial' if partial else 'prefetched', 'nodes': nodes}
         save()
 
     def cancel_node_prefetch(self, operation: dict, save) -> None:
@@ -1239,7 +1472,7 @@ class HostDeployment:
             body = {**body, 'central_only': True}
         while True:
             try:
-                return self.request('orchestrator', '/internal/v3/system-updates/environment', body, timeout=180)
+                return self.request('orchestrator', '/internal/v3/system-updates/environment', body, timeout=HOST_ENVIRONMENT_TIMEOUT_SECONDS)
             except HTTPError as error:
                 if error.code != 409:
                     raise
@@ -2288,7 +2521,7 @@ class HostDeployment:
         """请求新编排服务更新一个本机账号。@param operation 控制切换凭证。@param item 账号及原代次。@return 实际更新回执。"""
         body = {key: operation[key] for key in ('operation_id', 'epoch')}
         body.update({key: item[key] for key in ('environment_id', 'generation')}, action='rollout')
-        return self.request('orchestrator', '/internal/v3/system-updates/environment', body, timeout=180)
+        return self.request('orchestrator', '/internal/v3/system-updates/environment', body, timeout=HOST_ENVIRONMENT_TIMEOUT_SECONDS)
 
     def health(self, operation: dict, selected: dict, *, restoring: bool = False) -> None:
         """核对镜像、身份、环境及明确允许的软件字段变化。

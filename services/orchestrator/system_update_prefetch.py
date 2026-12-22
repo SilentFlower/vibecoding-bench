@@ -10,21 +10,23 @@ import sys
 from threading import Lock
 from types import SimpleNamespace
 
-from docker import from_env
+from docker import DockerClient, from_env
 from docker.errors import DockerException
 from requests.exceptions import RequestException
 
+from cli_preload import CliVersionPrepareError, preload_cli_on_docker, valid_cli_version
 from cluster_deployment import NodeDeployment, NodeImagePreparationError
 from cluster_nodes import NodeConfiguration
 from cluster_ssh import NodeSshError, SshNode
 from runtime_files import atomic_json, private_directory
 from system_update_contract import MANIFEST_LIMIT, safe_read, strict_json
 from system_update_image_records import NODE_KEY, PREFETCH_RECORD_MOUNT
+from tui_direct_version import DIRECT_CLI_VERSIONS
 
 OPERATION_LIMIT = 8 * 1024 * 1024
 PROGRESS_LINE_LIMIT = 2048
 _PROGRESS_LOCK = Lock()
-_ALLOWED_PHASES = ('starting', 'pulling', 'fallback_ssh', 'ready', 'waiting', 'failed')
+_ALLOWED_PHASES = ('starting', 'pulling', 'fallback_ssh', 'prefetching_cli', 'ready', 'waiting', 'failed')
 _ALLOWED_STRATEGIES = ('cached', 'registry', 'ssh', 'ssh_fallback')
 
 
@@ -88,8 +90,52 @@ def prefetch(request: dict, data: Path, sockets: Path, operation_path: Path, *, 
         with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as connection:
             connection.row_factory = sqlite3.Row
             connection.execute('PRAGMA query_only=ON')
+            if request.get('include_disabled'):
+                # 兼容全停升级覆盖全部已安装受管 SSH 节点（含暂停接单节点），避免遗漏停机后才发现缺材料。
+                return [dict(row) for row in connection.execute("SELECT id,node_key,name,revision,config_json,preparation_json "
+                    "FROM cluster_nodes WHERE kind='ssh' AND deleted_at IS NULL ORDER BY id")]
             return [dict(row) for row in connection.execute("SELECT id,node_key,name,revision,config_json,preparation_json "
                 "FROM cluster_nodes WHERE kind='ssh' AND enabled=1 AND deleted_at IS NULL ORDER BY id")]
+
+    def read_node_cli_versions(node_id: int, account_labels: dict) -> dict[str, str | None]:
+        """按目标账号镜像能力与只读中央库计算该 SSH 节点活跃 Claude 账号所需预下载 CLI 版本。
+
+        :param node_id: 节点 ID。
+        :param account_labels: 目标账号镜像标签。
+        :return: ``{version: expected_sha256_or_None}`` 映射；无活跃 Claude 账号返回空字典。
+        """
+        if account_labels.get('vibebench.cli-install-version') != '2':
+            return {}
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute('PRAGMA query_only=ON')
+            try:
+                rows_cc = connection.execute(
+                    "SELECT a.claude_code_version FROM accounts a "
+                    "JOIN account_node_assignments b ON b.account_id=a.id "
+                    "JOIN account_environments e ON e.account_id=a.id "
+                    "WHERE b.node_id=? AND a.deleted_at IS NULL AND e.state='ready'",
+                    (node_id,),
+                ).fetchall()
+            except sqlite3.Error:
+                return {}
+            if not rows_cc:
+                return {}
+            setting_row = connection.execute(
+                "SELECT value FROM app_settings WHERE key='claude_code_version'"
+            ).fetchone()
+        versions: dict[str, str | None] = {'2.1.293': None}
+        if account_labels.get('vibebench.tui-direct-protocol') == '1':
+            for ver, sha in DIRECT_CLI_VERSIONS.items():
+                versions[ver] = sha
+        global_ver = valid_cli_version(setting_row['value']) if setting_row else None
+        if global_ver and global_ver not in versions:
+            versions[global_ver] = DIRECT_CLI_VERSIONS.get(global_ver)
+        for item in rows_cc:
+            acc_ver = valid_cli_version(item['claude_code_version'])
+            if acc_ver and acc_ver not in versions:
+                versions[acc_ver] = DIRECT_CLI_VERSIONS.get(acc_ver)
+        return versions
 
     selection = request['selection']
     with closing(from_env()) as client:
@@ -128,9 +174,38 @@ def prefetch(request: dict, data: Path, sockets: Path, operation_path: Path, *, 
                 _emit_progress(row['id'], row['name'], 'starting')
                 options = {'record': record, 'selection': selection} if records is not None else {}
                 _, control, account = deployment.prefetch_images(node, progress=on_progress, **options)
+                account_labels = (getattr(account, 'attrs', None) or {}).get('Config', {}).get('Labels') or {}
+                cli_versions = read_node_cli_versions(row['id'], account_labels)
+                if cli_versions:
+                    require_current()
+                    config_data = json.loads(row['config_json'])
+                    remote_docker = DockerClient(base_url='unix://' + str(node.docker_socket()), version='auto', timeout=200)
+                    try:
+                        preload_cli_on_docker(
+                            remote_docker,
+                            account.id,
+                            config_data['data_root'],
+                            cli_versions,
+                            label_owner=request['operation_id'],
+                            on_version=lambda ver: _emit_progress(
+                                row['id'], row['name'], 'prefetching_cli', reason=f'正在预下载 CLI {ver}',
+                            ),
+                        )
+                    finally:
+                        remote_docker.close()
                 result.update(phase='prepared', images={'control': control.id, 'account': account.id})
                 result['preparation'].update(state='prepared', phase='prefetched')
                 _emit_progress(row['id'], row['name'], 'ready')
+            except CliVersionPrepareError as error:
+                result['phase'] = 'failed'
+                result['preparation'].update(
+                    state='failed',
+                    phase='prefetching_cli',
+                    cli_version=error.version,
+                    reason_code=error.code,
+                    reason=error.public_message(),
+                )
+                _emit_progress(row['id'], row['name'], 'failed', reason=error.public_message())
             except NodeSshError as error:
                 retryable = error.reason in ('timeout', 'connection_failed')
                 result['phase'] = 'waiting' if retryable else 'failed'

@@ -308,8 +308,8 @@ function preparationState(node: ExecutionNode): string {
     checking: '核对远程归属', retiring_components: '移除远程组件', clearing_data: '清理远程数据', completed: '已移除',
   }[node.removal.phase];
   const phase = node.preparation?.phase;
-  const labels: Record<string, string> = { checking: '核对现有组件', prefetching: '准备新镜像', draining: '等待原工作完成',
-    waiting: '等待同步', waiting_for_platform: '已停止，等待平台切换', stopping: '停止原组件', backing_up: '备份节点资料', switching: '切换组件', restoring: '恢复原账号环境', ready: '已就绪' };
+  const labels: Record<string, string> = { checking: '核对现有组件', prefetching: '准备新镜像', prefetching_cli: '预下载 CLI', draining: '等待原工作完成',
+    waiting: '等待同步', waiting_for_platform: '已停止，等待平台切换', stopping: '停止原组件', backing_up: '备份节点资料', switching: '切换组件', restoring: '恢复原账号环境', restoring_partial: '部分账号待重试', ready: '已就绪' };
   return (phase && labels[phase]) || (node.preparation ?
     { preparing: '后台同步中', prepared: '已就绪', failed: '同步失败', needs_check: '待核对' }[node.preparation.state] : '待安装');
 }
@@ -369,6 +369,13 @@ onUnmounted(() => { alive = false; loadGeneration++; proxyLoadGeneration++; if (
         <p v-if="node.preparation?.target_release && node.preparation.target_release !== (node.preparation.current_release || node.preparation.release)" class="node-note">{{ node.preparation.current_release || node.preparation.release || '首次安装' }} → {{ node.preparation.target_release }}</p>
         <p v-if="node.observation?.reason" class="node-alert" role="status">{{ node.observation.reason }}</p>
         <p v-if="node.removal?.reason || (!node.removal && node.preparation?.reason)" class="node-alert" role="status">{{ node.removal?.reason || node.preparation?.reason }}</p>
+        <ul v-if="!node.removal && node.preparation?.failed_accounts?.length" class="node-failed-accounts" aria-label="待重试账号">
+          <li v-for="item in node.preparation.failed_accounts" :key="`${item.kind}-${item.account_id}`">
+            <b>{{ item.name || `${item.kind}#${item.account_id}` }}</b>
+            <code v-if="item.cli_version">CLI {{ item.cli_version }}</code>
+            <span>{{ item.reason }}</span>
+          </li>
+        </ul>
         <details v-if="node.kind === 'ssh'" class="node-identity"><summary><ShieldCheck :size="14" />主机身份与版本 ›</summary><p>组件版本：<code>{{ node.preparation?.release || '待安装' }}</code></p><p><code>{{ node.host_key_sha256 }}</code></p><p>认证方式：{{ node.auth_method === 'password' ? 'SSH 密码' : 'SSH 私钥' }}</p><p>节点数据目录：<code>{{ node.data_root }}</code></p></details>
         <div class="node-actions">
           <template v-if="!node.removal">

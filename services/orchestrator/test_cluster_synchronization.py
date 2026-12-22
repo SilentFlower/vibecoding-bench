@@ -1899,7 +1899,12 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.service.deliver_preparation = Mock(side_effect=deliver)
         with self.assertRaisesRegex(ConnectionError, '第二个账号'):
             self.sync._restore_accounts(self.node, self.name, job)
-        self.sync._restore_agy_accounts.assert_not_called()
+        # 正向恢复优先执行 AGY 恢复，确保后续 Claude 账号失败不阻塞 AGY。
+        self.sync._restore_agy_accounts.assert_called_once_with(self.node, self.name, job, preserve=True)
+        self.sync._restore_agy_accounts.reset_mock()
+        # 模拟首账号在写完中央绑定后、落盘 restored_accounts 前中断（或旧版维护日志），供后续用例核验 _settle_cc_restore 防线。
+        job['restored_accounts'] = []
+        self.sync._save(job)
         for role in roles:
             role.status = 'running'
             role.attrs['State'] = {'Running': True, 'Pid': 200}
@@ -1954,7 +1959,8 @@ class NodeSynchronizationTests(unittest.TestCase):
         for _ in range(2):
             self.sync._restore_accounts(self.node, self.name, case.read())
         self.node.fence_environment.assert_called_once()
-        self.assertEqual([23, 24, 24, 24], case.delivered)
+        # 账号 22（gid=24）在首轮重试成功后记入 restored_accounts，二次续跑不再重复投递。
+        self.assertEqual([23, 24, 24], case.delivered)
         self.assertEqual(2, self.sync._restore_agy_accounts.call_count)
         self.assertEqual(9, case.read()['accounts'][0]['environment']['generation'])
         self.assertEqual(case.job['fences'], case.read()['fences'])
@@ -1992,6 +1998,7 @@ class NodeSynchronizationTests(unittest.TestCase):
         with self.fixture.database() as connection:
             self.assertEqual('ready', connection.execute('SELECT state FROM account_environments WHERE account_id=21').fetchone()[0])
         self.node.migration_environment.side_effect = restore
+        self.sync._restore_agy_accounts.reset_mock()
         self.sync._restore_accounts(self.node, self.name, case.read())
         self.assertEqual(2, self.node.fence_environment.call_count)
         self.assertEqual([23, 24, 24], case.delivered)
@@ -2015,6 +2022,7 @@ class NodeSynchronizationTests(unittest.TestCase):
             return {'protocol': 1, 'node_key': self.row['node_key'], 'reused': True}
 
         self.node.migration_environment.side_effect = restart
+        self.sync._restore_agy_accounts.reset_mock()
         self.sync._restore_accounts(self.node, self.name, case.read())
         self.node.fence_environment.assert_called_once()
         self.assertEqual([23, 24, 23, 24], case.delivered)
@@ -2062,6 +2070,7 @@ class NodeSynchronizationTests(unittest.TestCase):
             with self.subTest(change=change), patch.dict(peer, change), self.assertRaises(ValueError):
                 self.sync._restore_accounts(self.node, self.name, case.read())
         self.node.fence_environment.assert_not_called()
+        self.sync._restore_agy_accounts.reset_mock()
         self.sync._restore_accounts(self.node, self.name, case.read())
         self.node.fence_environment.assert_called_once()
         self.assertEqual([23, 24, 24], case.delivered)
@@ -2077,6 +2086,7 @@ class NodeSynchronizationTests(unittest.TestCase):
             with self.subTest(change=change), patch.dict(cli.attrs['State'], change), self.assertRaises(ValueError):
                 self.sync._restore_accounts(self.node, self.name, case.read())
         self.node.fence_environment.assert_not_called()
+        self.sync._restore_agy_accounts.reset_mock()
         self.sync._restore_accounts(self.node, self.name, case.read())
         self.node.fence_environment.assert_called_once()
         self.sync._restore_agy_accounts.assert_called_once()
@@ -2104,8 +2114,9 @@ class NodeSynchronizationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '归属'):
             self.sync._restore_accounts(self.node, self.name, case.read())
         self.node.fence_environment.assert_not_called()
-        self.node.migration_environment.assert_not_called()
-        self.assertEqual([23, 24], case.delivered)
+        # 异常的账号 21 绝不发停机或迁移，且健康兄弟账号 22 仅在首次隔离恢复后保持不再重复投递。
+        self.assertTrue(all(call.args[1]['account_id'] != 21 for call in self.node.migration_environment.call_args_list))
+        self.assertEqual([23, 24, 24], case.delivered)
 
     def test_recovered_cc_stop_requires_fresh_stopped_receipt(self) -> None:
         """隔离已撤销时仍要检查实际停机回执，不能凭本地日志把运行账号写成停机。@return 无。"""
@@ -2122,16 +2133,25 @@ class NodeSynchronizationTests(unittest.TestCase):
             self.sync._restore_accounts(self.node, self.name, case.read())
         with self.fixture.database() as connection:
             self.assertEqual('ready', connection.execute('SELECT state FROM account_environments WHERE account_id=21').fetchone()[0])
-        self.sync._restore_agy_accounts.assert_not_called()
+        self.sync._restore_agy_accounts.assert_called_once()
 
     def test_recovered_cc_stop_can_resume_enabled_account_with_latest_fence(self) -> None:
         """后续账号再次失败，停用账号重新启用时沿最新隔离收据恢复，保留原安装范围。@return 无。"""
         case = self._interrupted_cc_restore(rebuilt=True)
-        self.sync._restore_agy_accounts.side_effect = ConnectionError('模拟 AGY 断流')
-        with self.assertRaisesRegex(ConnectionError, 'AGY'):
+        original_deliver = self.service.deliver_preparation.side_effect
+        fail_peer = [True]
+
+        def fail_peer_once(node_id, container, request, *, operation_id):
+            if request.gateway_config['account_id'] == 24 and fail_peer[0]:
+                fail_peer[0] = False
+                raise ConnectionError('模拟兄弟账号断流')
+            return original_deliver(node_id, container, request, operation_id=operation_id)
+
+        self.service.deliver_preparation.side_effect = fail_peer_once
+        with self.assertRaisesRegex(ConnectionError, '兄弟账号'):
             self.sync._restore_accounts(self.node, self.name, case.read())
         case.statuses[23] = 'active'
-        self.sync._restore_agy_accounts.side_effect = None
+        self.service.deliver_preparation.side_effect = original_deliver
         self.node.migration_environment.side_effect = None
         self.node.migration_environment.reset_mock()
         self.sync._restore_accounts(self.node, self.name, case.read())
@@ -2139,7 +2159,7 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.assertEqual('restart-preserved', first.args[2])
         self.assertEqual(case.marker['operation_id'], first.args[1]['operation_id'])
         self.assertEqual(10, first.args[1]['generation'])
-        self.assertEqual([23, 24, 24, 23, 24], case.delivered)
+        self.assertEqual([23, 24, 23, 24], case.delivered)
         self.assertEqual(case.job['fences'], case.read()['fences'])
         self.assertEqual({23, 24}, {entry.gateway_account_id for entry in self.service.transports.entries.values()})
 
@@ -2160,7 +2180,7 @@ class NodeSynchronizationTests(unittest.TestCase):
             self.sync._restore_accounts(self.node, self.name, case.read())
         with patch.dict(case.roles[2].attrs, Image='sha256:' + 'a' * 64), self.assertRaisesRegex(ValueError, '代次'):
             self.sync._restore_accounts(self.node, self.name, case.read())
-        self.node.migration_environment.assert_not_called()
+        self.assertTrue(all(call.args[1]['account_id'] != 21 for call in self.node.migration_environment.call_args_list))
         restore = self.node.migration_environment.side_effect
 
         def finish(name, scope, operation):
@@ -2370,4 +2390,764 @@ class NodeSynchronizationTests(unittest.TestCase):
             atomic_json(directory / (job['job_id'] + '.json'), job)
             with self.assertRaisesRegex(ValueError, '镜像'):
                 self.sync.environment_snapshot(row, account)
+
+    def test_cli_predownload_runs_before_draining_and_aborts_without_stopping_on_failure(self) -> None:
+        """升级前 CLI 预下载必须在 draining/fencing 之前完成；预下载失败时零账号停机且暴露版本与原因。@return 无。"""
+        from cli_preload import CliVersionPrepareError
+        from cluster_synchronization import NodeCliPreparationError
+
+        self._seed_remote_cc(41, gateway_id=410, generation=2)
+        self.account_image.attrs['Config']['Labels'] = {
+            'vibebench.cli-install-version': '2',
+            'vibebench.tui-direct-protocol': '1',
+        }
+        self.old.attrs['Config'] = {'Env': ['V3_ACCOUNT_IMAGE=old:account', 'V3_ACCOUNT_RELEASE=old-account']}
+        self.remote.images.get.return_value = Mock(attrs={'Id': 'sha256:' + 'a' * 64, 'Config': {'Labels': {
+            'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'old-account',
+        }}})
+        self.sync.version = lambda _: '2.1.354'
+        self.node.fence_environment = Mock()
+        self.node.agy_environment = Mock()
+
+        # 1. 预下载失败：在 draining/fencing 之前中止，原组件零停机。
+        with patch('cluster_synchronization.preload_cli_on_docker',
+                   side_effect=CliVersionPrepareError('timeout', '2.1.354')) as preload_mock:
+            with self.assertRaises(NodeCliPreparationError) as ctx:
+                self.sync.install(self.installer, self.row['id'], 1)
+        preload_mock.assert_called_once()
+        self.assertIn('2.1.354', preload_mock.call_args.args[3])
+        self.assertEqual((ctx.exception.cli_version, ctx.exception.reason_code), ('2.1.354', 'timeout'))
+        self.old.stop.assert_not_called()
+        self.node.fence_environment.assert_not_called()
+        self.node.agy_environment.assert_not_called()
+        self.assertEqual(self.old.status, 'running')
+        self.assertFalse((self.node.private / 'maintenance/current.json').exists())
+
+        # 2. 通过 _install_node 核实结构化失败投影（phase='prefetching_cli' + cli_version）。
+        self.service.synchronization = self.sync
+        lock = self.service.operation_locks.setdefault(self.row['id'], __import__('threading').Lock())
+        lock.acquire()
+        with patch('cluster_synchronization.preload_cli_on_docker',
+                   side_effect=CliVersionPrepareError('timeout', '2.1.354')):
+            self.service._install_node(self.installer, self.row['id'], 1, lock, None)
+        projected = next(item for item in self.service.store.list() if item['id'] == self.row['id'])
+        self.assertEqual(projected['preparation']['state'], 'failed')
+        self.assertEqual(projected['preparation']['phase'], 'prefetching_cli')
+        self.assertEqual(projected['preparation']['cli_version'], '2.1.354')
+        self.assertEqual(projected['preparation']['reason_code'], 'timeout')
+        self.assertIn('2.1.354', projected['preparation']['reason'])
+
+    def test_account_recovery_isolates_failed_claude_admits_peers_and_retries_only_failed(self) -> None:
+        """Claude A 恢复超时失败时，AGY C 优先恢复且与 Claude B 即刻释放租约并开放接单；重试仅恢复 A 不打扰 B、C。@return 无。"""
+        from cli_preload import CliVersionPrepareError
+        from cluster_synchronization import NodeAccountRestorePartialError
+
+        acc_a, env_a, _ = self._seed_remote_cc(41, gateway_id=410, generation=2, release='old-account')
+        acc_b, env_b, _ = self._seed_remote_cc(42, gateway_id=420, generation=3, release='old-account')
+        eid_c = self._seed_remote_agy(43, state='ready', generation=4)
+        with self.fixture.database() as conn:
+            env_c = dict(conn.execute('SELECT * FROM account_environments WHERE environment_id=?', (eid_c,)).fetchone())
+        env_c.update(account_id=None, gateway_account_id=43, platform='antigravity')
+
+        # 跟踪网关租约：区分 prepare / claim / release 顺序。
+        lease_events: list[tuple[int, str]] = []
+        lease_state: dict[int, list[dict]] = {410: [], 420: [], 43: []}
+
+        def gateway_request(method, path, body=None, **kwargs):
+            gid = int(path.split('/')[-2])
+            if path.endswith('/config'):
+                if gid == 43:
+                    return {'account_id': 43, 'platform': 'antigravity', 'auth_type': 'oauth', 'status': 'active',
+                            'work_enabled': True, 'concurrency': 2, 'proxy_url': 'http://127.0.0.1:8080',
+                            'credential_state': {'phase': 'ready'}}
+                return {'account_id': gid, 'platform': 'claude_code', 'auth_type': 'oauth', 'status': 'active'}
+            if path.endswith('/work-control'):
+                return {'work_enabled': True}
+            if path.endswith('/lease'):
+                if method == 'GET':
+                    return {'holders': list(lease_state[gid]), 'active': 0, 'importing': 0, 'waiting': 0}
+                op = body['operation']
+                lease_events.append((gid, op))
+                if op == 'prepare':
+                    lease_state[gid] = [{'owner': body['owner'], 'generation': f'gen-{gid}-{len(lease_events)}'}]
+                elif op == 'release':
+                    lease_state[gid] = []
+                return {'holders': list(lease_state[gid]), 'active': 0, 'importing': 0, 'waiting': 0}
+            raise AssertionError(f'意外网关请求 {method} {path}')
+
+        self.sync.gateway._request.side_effect = gateway_request
+        self.old.attrs['Config'] = {'Env': ['V3_ACCOUNT_IMAGE=old:account', 'V3_ACCOUNT_RELEASE=old-account']}
+        new_control = Mock(id='new-control', labels={**self.old.labels, 'vibebench.release': 'new'}, status='running')
+        new_control.attrs = {'Image': 'new-image', 'Config': {'Env': ['V3_ACCOUNT_IMAGE=new:account', 'V3_ACCOUNT_RELEASE=new-account']},
+                             'State': {'Running': True, 'Pid': 200}}
+        self.remote.containers.get.side_effect = lambda key: new_control if key == self.name else self.old
+        self.remote.images.get.return_value = Mock(id='sha256:' + 'b' * 64)
+        self.service.preparation_capabilities = Mock(return_value={'files': True, 'restart': False})
+        self.node.sender_socket = Mock(return_value=self.fixture.root / 'sender.sock')
+        self.node.migration_environment = Mock(return_value={'protocol': 1, 'phase': 'restored'})
+
+        order: list[str] = []
+        fail_a = [True]
+
+        def agy_env(container, payload, operation):
+            if operation == 'agy-restore-source':
+                return {'protocol': 1, 'phase': 'restored'}
+            if operation == 'agy-prepare':
+                order.append('agy:43')
+                actual = {**env_c, 'generation': 5, 'state': 'ready',
+                          'container_id': 'c43', 'network_container_id': 'n43', 'sender_container_id': 's43'}
+                return {'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
+                        'environment': actual, 'sender_address': '172.18.0.43',
+                        'binding': {'account_id': 43, 'environment_id': eid_c, 'generation': 5,
+                                    'release_id': 'new-account', 'secret': 'k' * 40}}
+            return {'protocol': 1}
+
+        def deliver_cc(node_id, container, request, *, operation_id):
+            gid = request.gateway_config['account_id']
+            order.append(f'cc:{gid}')
+            if gid == 410 and fail_a[0]:
+                raise CliVersionPrepareError('timeout', '2.1.354')
+            base_env = env_a if gid == 410 else env_b
+            actual = {**base_env, 'generation': base_env['generation'] + 1, 'state': 'ready',
+                      'container_id': f'c{gid}', 'network_container_id': f'n{gid}', 'sender_container_id': f's{gid}'}
+            return {'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
+                    'environment': actual, 'sender_address': f'172.18.0.{10 if gid == 410 else 20}',
+                    'binding': {'account_id': gid, 'environment_id': base_env['environment_id'],
+                                'generation': actual['generation'], 'release_id': 'new-account', 'secret': 's' * 40}}
+
+        self.node.agy_environment = Mock(side_effect=agy_env)
+        self.service.deliver_preparation = Mock(side_effect=deliver_cc)
+
+        # 构造已切换到新控制容器并进入 restoring 的持久作业。
+        directory = self.node.private / 'maintenance'
+        private_directory(directory)
+        journal = directory / 'current.json'
+        job = {
+            'job_id': 'a' * 32, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'config_sha256': hashlib.sha256(self.service.store.get(self.row['id'])['config_json'].encode()).hexdigest(),
+            'revision': 1, 'target_release': 'new', 'old_release': 'old',
+            'old_account_release': 'old-account', 'old_account_reference': 'old:account',
+            'target_account_release': 'new-account', 'old_container': self.old.id, 'old_image': 'old-image',
+            'old_running': True, 'phase': 'restoring', 'journal': str(journal), 'data_policy': 'in_place',
+            'fences': {
+                '41': {'operation_id': 'a' * 32, 'node_key': self.row['node_key'], 'account_id': 41,
+                       'environment_id': env_a['environment_id'], 'assignment_revision': 2, 'generation': 2},
+                '42': {'operation_id': 'a' * 32, 'node_key': self.row['node_key'], 'account_id': 42,
+                       'environment_id': env_b['environment_id'], 'assignment_revision': 2, 'generation': 3},
+            },
+            'agy_fences': {
+                '43': {'operation_id': 'a' * 32, 'node_key': self.row['node_key'], 'account_id': 43,
+                       'environment_id': eid_c, 'assignment_revision': 2, 'generation': 4},
+            },
+            'accounts': [{'account': acc_a, 'environment': env_a}, {'account': acc_b, 'environment': env_b}],
+            'agy_accounts': [{'account_id': 43, 'assignment_revision': 2, 'assignment_phase': 'ready', 'environment': env_c}],
+            'leases': {}, 'agy_leases': {},
+        }
+        atomic_json(journal, job)
+
+        # Pass 1：通过 _install_node 执行恢复，Claude A 超时失败，但 AGY C 与 Claude B 均立即恢复并释放租约！
+        self.service.synchronization = self.sync
+        lock = self.service.operation_locks.setdefault(self.row['id'], __import__('threading').Lock())
+        lock.acquire()
+        self.service._install_node(self.installer, self.row['id'], 1, lock, None)
+
+        # AGY C 必须排在首位恢复，且 Claude B 同样完成恢复。
+        self.assertEqual(order[0], 'agy:43')
+        self.assertIn('cc:420', order)
+        self.assertIn('cc:410', order)
+        saved_job = json.loads(journal.read_text())
+        self.assertEqual(saved_job['phase'], 'restoring')
+        self.assertEqual(saved_job['agy_restored'], ['43'])
+        self.assertEqual(saved_job['restored_accounts'], ['42'])
+        self.assertEqual(saved_job.get('leases', {}), {})
+        self.assertEqual(saved_job.get('agy_leases', {}), {})
+        self.assertIn('claude:41', saved_job['account_failures'])
+        self.assertEqual(saved_job['account_failures']['claude:41']['cli_version'], '2.1.354')
+
+        # 公开节点投影清晰展示 restoring_partial 与失败账号清单。
+        projected = next(item for item in self.service.store.list() if item['id'] == self.row['id'])
+        self.assertEqual(projected['preparation']['phase'], 'restoring_partial')
+        self.assertEqual(projected['preparation']['restored_accounts_count'], 2)
+        self.assertEqual(projected['preparation']['total_accounts_count'], 3)
+        self.assertEqual(len(projected['preparation']['failed_accounts']), 1)
+        self.assertEqual(projected['preparation']['failed_accounts'][0]['cli_version'], '2.1.354')
+
+        # 准入核验（P1-1）：全局门禁空闲时 B 和 C 立即允许接单、A 保持拦截；且 cluster_transport.acquire 放行 Claude B！
+        gate_dir = self.fixture.root / 'update-gate'
+        private_directory(gate_dir)
+        atomic_json(gate_dir / 'admission.json', {
+            'schema_version': 1, 'deployment': 'synthetic', 'operation_id': None,
+            'epoch': str(uuid.uuid4()), 'phase': 'idle', 'target_release': None,
+            'revision': str(uuid.uuid4()), 'created_at': '2026-12-22T00:00:00Z',
+        })
+        (gate_dir / 'admission.json').chmod(0o600)
+        node_row = self.service.store.get(self.row['id'])
+        with patch.dict('os.environ', {'V3_UPDATE_GATE_DIR': str(gate_dir), 'V3_DEPLOYMENT_ID': 'synthetic',
+                                       'V3_RELEASE': 'new', 'V3_ACCOUNT_RELEASE': 'new-account'}):
+            self.assertTrue(self.service.node_account_admitted(node_row, kind='agy', account_id=43,
+                environment_id=eid_c, target_release='new'))
+            self.assertTrue(self.service.node_account_admitted(node_row, kind='claude', account_id=42,
+                environment_id=env_b['environment_id'], target_release='new'))
+            self.assertFalse(self.service.node_account_admitted(node_row, kind='claude', account_id=41,
+                environment_id=env_a['environment_id'], target_release='new'))
+            with patch('cluster_transport.tui_install_record', return_value={'control_release': 'new', 'account_release': 'new-account'}), \
+                    patch('cluster_transport.tui_install_node', return_value={'release': 'old', 'environments': {}}):
+                acquired = self.service.transports.acquire(self.row['node_key'], env_b['environment_id'], 2,
+                    'Bearer ' + 's' * 40, path='internal/tui-v2/send')
+                self.service.transports.end(acquired)
+
+        # Pass 2：修复 Claude A 后重试，验证仅对 A 申请租约并投递，零打扰 B 与 AGY C！
+        lease_events.clear()
+        order.clear()
+        fail_a[0] = False
+        lock.acquire()
+        self.service._install_node(self.installer, self.row['id'], 1, lock, None)
+        self.assertEqual(order, ['cc:410'])
+        self.assertEqual({gid for gid, _ in lease_events}, {410})
+        self.assertEqual(json.loads(journal.read_text())['phase'], 'completed')
+        final_node = next(item for item in self.service.store.list() if item['id'] == self.row['id'])
+        self.assertEqual(final_node['preparation']['state'], 'prepared')
+        self.assertNotIn('failed_accounts', final_node['preparation'])
+
+    def test_residual_lease_reconciled_on_retry_without_rebuilding_recovered_account(self) -> None:
+        """P0-1：账号成功落盘但租约释放失败/进程重启后，重试仅补归还残留租约，不重申租约也不重建容器。@return 无。"""
+        acc_b, env_b, _ = self._seed_remote_cc(42, gateway_id=420, generation=3, release='old-account')
+        proof = {'owner': 'node-sync:' + 'b' * 32 + ':42', 'generation': 'gen-residual-1'}
+        holders = [dict(proof)]
+        lease_ops: list[str] = []
+
+        def gateway_request(method, path, body=None, **kwargs):
+            if method == 'GET' and path.endswith('/lease'):
+                return {'holders': list(holders), 'active': 0, 'importing': 0, 'waiting': 0}
+            if method == 'POST' and path.endswith('/lease'):
+                lease_ops.append(body['operation'])
+                if body['operation'] == 'release':
+                    holders.clear()
+                return {'holders': list(holders), 'active': 0, 'importing': 0, 'waiting': 0}
+            raise AssertionError(f'不应触发其它网关请求 {method} {path}')
+
+        self.sync.gateway._request.side_effect = gateway_request
+        self.service.deliver_preparation = Mock(side_effect=AssertionError('已恢复账号不得重复重建'))
+        directory = self.node.private / 'maintenance'
+        private_directory(directory)
+        journal = directory / 'current.json'
+        job = {
+            'job_id': 'b' * 32, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'config_sha256': hashlib.sha256(self.service.store.get(self.row['id'])['config_json'].encode()).hexdigest(),
+            'revision': 1, 'target_release': 'new', 'old_release': 'old',
+            'old_account_release': 'old-account', 'target_account_release': 'new-account',
+            'old_container': self.old.id, 'old_image': 'old-image', 'old_running': True,
+            'phase': 'restoring', 'journal': str(journal), 'data_policy': 'in_place',
+            'fences': {}, 'agy_fences': {}, 'agy_accounts': [],
+            'accounts': [{'account': acc_b, 'environment': env_b}],
+            'restored_accounts': ['42'],
+            'leases': {'42': dict(proof)},
+            'account_failures': {'claude:42': {'account_id': 42, 'kind': 'claude', 'name': 'acc-42',
+                'environment_id': env_b['environment_id'], 'stage': 'restoring', 'code': 'lease_release_failed',
+                'reason': '租约释放未确认'}},
+        }
+        atomic_json(journal, job)
+        self.service.store.save_preparation(self.row['id'], 1, {'state': 'failed', 'phase': 'restoring_partial',
+            'current_release': 'new', 'target_release': 'new'})
+
+        # 租约尚未补归还前不得提前放行该账号。
+        self.assertFalse(self.service.node_account_admitted(
+            self.service.store.get(self.row['id']), kind='claude', account_id=42,
+            environment_id=env_b['environment_id'], target_release='new'))
+
+        result = self.sync.install(self.installer, self.row['id'], 1)
+        self.assertEqual(result['state'], 'prepared')
+        self.assertEqual(lease_ops, ['release'])
+        self.assertEqual(holders, [])
+        self.service.deliver_preparation.assert_not_called()
+        self.assertEqual(json.loads(journal.read_text())['phase'], 'completed')
+
+    def test_agy_waiting_capacity_not_marked_restored_and_retries_independently(self) -> None:
+        """P1-4：AGY 恢复返回 waiting_capacity 时不得记入 agy_restored，容量恢复后单独重试该账号。@return 无。"""
+        from cluster_synchronization import NodeAccountRestorePartialError
+
+        eid = self._seed_remote_agy(44, state='ready', generation=4)
+        self._agy_gateway_mock(44, status='active')
+        with self.fixture.database() as conn:
+            env = dict(conn.execute('SELECT * FROM account_environments WHERE environment_id=?', (eid,)).fetchone())
+        env.update(account_id=None, gateway_account_id=44, platform='antigravity')
+        new_control = Mock(id='new-control', attrs={'Config': {'Env': ['V3_ACCOUNT_IMAGE=new:account', 'V3_ACCOUNT_RELEASE=new-account']}})
+        self.remote.containers.get.side_effect = lambda key: new_control if key == self.name else self.old
+        self.node.sender_socket = Mock(return_value=self.fixture.root / 'agy44.sock')
+
+        directory = self.node.private / 'maintenance'
+        private_directory(directory)
+        journal = directory / 'current.json'
+        job = {
+            'job_id': 'c' * 32, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'old_account_release': 'old-account', 'journal': str(journal),
+            'phase': 'restoring', 'fences': {}, 'agy_fences': {}, 'accounts': [],
+            'agy_accounts': [{'account_id': 44, 'assignment_revision': 2, 'assignment_phase': 'ready', 'environment': env}],
+        }
+        atomic_json(journal, job)
+
+        # 首轮返回 waiting_capacity（binding=None）：必须留在待恢复集合，不记入 agy_restored！
+        self.node.agy_environment = Mock(return_value={
+            'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
+            'preparation_reason': 'waiting_capacity', 'binding': None,
+            'environment': {**env, 'state': 'stopped', 'container_id': None, 'network_container_id': None, 'sender_container_id': None},
+        })
+        with self.assertRaises(NodeAccountRestorePartialError) as ctx:
+            self.sync._restore_accounts(self.node, self.name, job, preserve=True)
+        self.assertEqual(ctx.exception.failed_accounts[0]['code'], 'waiting_capacity')
+        saved = json.loads(journal.read_text())
+        self.assertNotIn('44', saved.get('agy_restored', []))
+
+        # 二轮容量恢复返回有效绑定：成功登记 agy_restored 与中继。
+        self.node.agy_environment = Mock(return_value={
+            'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
+            'sender_address': '172.18.0.44',
+            'environment': {**env, 'generation': 5, 'state': 'ready',
+                            'container_id': 'c44', 'network_container_id': 'n44', 'sender_container_id': 's44'},
+            'binding': {'account_id': 44, 'environment_id': eid, 'generation': 5,
+                        'release_id': 'new-account', 'secret': 'r' * 40},
+        })
+        self.sync._restore_accounts(self.node, self.name, saved, preserve=True)
+        self.assertIn('44', json.loads(journal.read_text())['agy_restored'])
+
+    def test_platform_rollback_resets_forward_restored_sets_and_isolates_restore_source(self) -> None:
+        """P1-5：正向部分恢复后进入原地平台回滚，不沿用正向成功集跳过账号，且首个账号撤销失败不阻止回滚其余账号。@return 无。"""
+        from cluster_synchronization import NodeAccountRestorePartialError
+        from system_update_gate import UPDATE_GATE
+
+        acc_a, env_a, _ = self._seed_remote_cc(51, gateway_id=510, generation=2, release='old-account')
+        eid_agy = self._seed_remote_agy(52, state='ready', generation=4)
+        with self.fixture.database() as conn:
+            env_agy = dict(conn.execute('SELECT * FROM account_environments WHERE environment_id=?', (eid_agy,)).fetchone())
+        env_agy.update(account_id=None, gateway_account_id=52, platform='antigravity')
+
+        def gw(method, path, body=None, **kwargs):
+            if path == '/admin/runtime/system-update/status':
+                return {'phase': 'blocked', 'operation_id': 'op-rb', 'epoch': 'ep-rb', 'active': 0}
+            if path.endswith('/work-control'):
+                return {'work_enabled': True}
+            if path.endswith('/52/config'):
+                return {'account_id': 52, 'platform': 'antigravity', 'auth_type': 'oauth', 'status': 'active',
+                        'work_enabled': True, 'concurrency': 2, 'proxy_url': 'http://127.0.0.1:8080',
+                        'credential_state': {'phase': 'ready'}}
+            return {'account_id': 510, 'platform': 'claude_code', 'auth_type': 'oauth', 'status': 'active'}
+
+        self.sync.gateway._request.side_effect = gw
+        self.old.attrs['Config'] = {'Env': ['V3_ACCOUNT_IMAGE=old:account', 'V3_ACCOUNT_RELEASE=old-account']}
+        self.node.observe = Mock()
+        self.node.sender_socket = Mock(return_value=self.fixture.root / 'agy52.sock')
+        self.node.migration_environment = Mock(side_effect=ValueError('模拟首个账号回滚撤销失败'))
+        agy_restored_calls: list[str] = []
+
+        def agy_env(container, payload, operation):
+            agy_restored_calls.append(operation)
+            if operation == 'agy-prepare':
+                return {'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
+                        'sender_address': '172.18.0.52',
+                        'environment': {**env_agy, 'generation': 5, 'state': 'ready',
+                                        'container_id': 'old-c52', 'network_container_id': 'old-n52', 'sender_container_id': 'old-s52'},
+                        'binding': {'account_id': 52, 'environment_id': eid_agy, 'generation': 5,
+                                    'release_id': 'old-account', 'secret': 'm' * 40}}
+            return {'protocol': 1, 'phase': 'restored'}
+
+        self.node.agy_environment = Mock(side_effect=agy_env)
+        directory = self.node.private / 'maintenance'
+        private_directory(directory)
+        journal = directory / 'current.json'
+        # 模拟正向恢复已把 51、52 都记入正向成功集后触发平台回滚。
+        job = {
+            'job_id': 'd' * 32, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'config_sha256': hashlib.sha256(self.service.store.get(self.row['id'])['config_json'].encode()).hexdigest(),
+            'platform_operation': 'op-rb', 'platform_epoch': 'ep-rb',
+            'target_release': 'new', 'old_release': 'old', 'old_image': 'old-image',
+            'old_account_release': 'old-account', 'old_container': self.old.id, 'old_running': True,
+            'phase': 'restoring', 'journal': str(journal), 'data_policy': 'in_place',
+            'restored_accounts': ['51'], 'agy_restored': ['52'],
+            'fences': {'51': {'operation_id': 'd' * 32, 'node_key': self.row['node_key'], 'account_id': 51,
+                              'environment_id': env_a['environment_id'], 'assignment_revision': 2, 'generation': 2}},
+            'agy_fences': {'52': {'operation_id': 'd' * 32, 'node_key': self.row['node_key'], 'account_id': 52,
+                                  'environment_id': eid_agy, 'assignment_revision': 2, 'generation': 4}},
+            'accounts': [{'account': acc_a, 'environment': env_a}],
+            'agy_accounts': [{'account_id': 52, 'assignment_revision': 2, 'assignment_phase': 'ready', 'environment': env_agy}],
+        }
+        atomic_json(journal, job)
+        with patch.object(UPDATE_GATE, 'state', return_value={'phase': 'blocked', 'operation_id': 'op-rb', 'epoch': 'ep-rb'}):
+            with self.assertRaises(NodeAccountRestorePartialError):
+                self.sync.restore_platform_snapshot(self.row['id'])
+        # 尽管 52 在正向成功集里且 51 回滚失败，52 依然在回滚方向完成 agy-restore-source 与 agy-prepare，且作业绝不虚报 platform_restored！
+        self.assertEqual(agy_restored_calls, ['agy-restore-source', 'agy-prepare'])
+        saved = json.loads(journal.read_text())
+        self.assertEqual(saved['phase'], 'platform_restoring')
+        self.assertEqual(saved['rollback_agy_restored'], ['52'])
+        self.assertIn('claude:51', saved['account_failures'])
+
+        # P1-5 回归：二次进入 restore_platform_snapshot 会再次全停所有容器，必须无条件重置 rollback_* 并把 51 与 52 全部恢复。
+        agy_restored_calls.clear()
+        self.node.migration_environment = Mock(return_value={'protocol': 1, 'phase': 'restored'})
+        self.service.deliver_preparation = Mock(return_value={
+            'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
+            'sender_address': '172.18.0.51',
+            'environment': {**env_a, 'generation': 3, 'state': 'ready',
+                            'container_id': 'old-c51', 'network_container_id': 'old-n51', 'sender_container_id': 'old-s51'},
+            'binding': {'account_id': 510, 'environment_id': env_a['environment_id'], 'generation': 3,
+                        'release_id': 'old-account', 'secret': 'k' * 40},
+        })
+        self.node.sender_socket = Mock(return_value=self.fixture.root / 'rb.sock')
+        with patch.object(UPDATE_GATE, 'state', return_value={'phase': 'blocked', 'operation_id': 'op-rb', 'epoch': 'ep-rb'}):
+            restored = self.sync.restore_platform_snapshot(self.row['id'])
+        self.assertEqual(restored['state'], 'prepared')
+        self.assertEqual(agy_restored_calls, ['agy-prepare'])
+        final_saved = json.loads(journal.read_text())
+        self.assertEqual(final_saved['phase'], 'platform_restored')
+        self.assertIn('51', final_saved['rollback_restored_accounts'])
+        self.assertIn('52', final_saved['rollback_agy_restored'])
+
+    def test_heartbeat_failure_blocks_completed_and_retry_releases_residual_lease(self) -> None:
+        """P0-3：租约心跳失联时退出上下文不得静默成功，必须拒绝写 completed 并于下轮重试补归还。@return 无。"""
+        from cluster_synchronization import NodeAccountRestorePartialError, NodeSynchronizationWait
+        import time
+
+        acc, env, _ = self._seed_remote_cc(61, gateway_id=610, generation=2, release='old-account')
+        proof = {'owner': 'node-sync:' + 'e' * 32 + ':61', 'generation': 'gen-hb-1'}
+        holders: list[dict] = []
+        heartbeat_seen = __import__('threading').Event()
+        release_fail = [True]
+
+        def gw(method, path, body=None, **kwargs):
+            if method == 'GET' and path.endswith('/lease'):
+                return {'holders': list(holders), 'active': 0, 'importing': 0, 'waiting': 0}
+            if method == 'POST' and path.endswith('/lease'):
+                op = body['operation']
+                if op == 'prepare':
+                    holders[:] = [dict(proof)]
+                    return {'holders': list(holders), 'active': 0, 'importing': 0, 'waiting': 0}
+                if op == 'claim':
+                    return {'holders': list(holders), 'active': 0, 'importing': 0, 'waiting': 0}
+                if op == 'heartbeat':
+                    heartbeat_seen.set()
+                    return {'holders': []}  # 触发心跳失联 failed.set()
+                if op == 'release':
+                    if release_fail[0]:
+                        raise RuntimeError('gateway release unavailable')
+                    holders.clear()
+                    return {'holders': []}
+            raise AssertionError(f'unexpected gateway call {method} {path}')
+
+        self.sync.gateway._request.side_effect = gw
+        directory = self.node.private / 'maintenance'
+        private_directory(directory)
+        journal = directory / 'current.json'
+        job = {
+            'job_id': 'e' * 32, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'phase': 'restoring', 'journal': str(journal),
+            'accounts': [{'account': acc, 'environment': env}], 'agy_accounts': [],
+            'restored_accounts': ['61'], 'leases': {}, 'agy_leases': {},
+        }
+        atomic_json(journal, job)
+
+        # 1. 心跳线程真实失败时离开 _lease 必须显式抛出 NodeSynchronizationWait，且保留持久化 proof。
+        orig_wait = __import__('threading').Event.wait
+
+        def fast_wait(ev, timeout=None):
+            return orig_wait(ev, 0.01 if timeout == 5 else timeout)
+
+        with patch.object(__import__('threading').Event, 'wait', fast_wait):
+            with self.assertRaises(NodeSynchronizationWait):
+                with self.sync._lease(acc, job):
+                    self.assertTrue(heartbeat_seen.wait(2), '心跳线程必须真实触发失联')
+                    time.sleep(0.05)
+        self.assertIn('61', job['leases'])
+
+        # 2. completed 前核对在 release 仍不可达时必须抛出 NodeAccountRestorePartialError 并保持 restoring。
+        with self.assertRaises(NodeAccountRestorePartialError) as ctx:
+            self.sync._verify_leases_released_before_complete(job)
+        self.assertEqual(ctx.exception.failed_accounts[0]['code'], 'lease_release_failed')
+        self.assertEqual(json.loads(journal.read_text())['phase'], 'restoring')
+        self.assertIn('61', json.loads(journal.read_text())['leases'])
+
+        # 3. 网关恢复后再次核对通过 _release_residual_lease 补归还并清空残留租约。
+        release_fail[0] = False
+        self.sync._verify_leases_released_before_complete(job)
+        self.assertEqual(holders, [])
+        self.assertEqual(job.get('leases', {}), {})
+        self.assertEqual(job.get('account_failures', {}), {})
+
+    def test_cli_preload_failure_preserves_original_release_and_admission(self) -> None:
+        """P1-3：停机前 CLI 预下载失败保留原已验证运行发行且不阻断原服务业务准入。@return 无。"""
+        from cluster_synchronization import NodeCliPreparationError
+
+        acc, env, _ = self._seed_remote_cc(62, gateway_id=620, generation=2, release='cur-account')
+        self.service.store.save_preparation(self.row['id'], 1, {
+            'state': 'prepared', 'release': 'cur', 'account_release': 'cur-account',
+            'account_image_id': 'sha256:' + '3' * 64, 'account_reference': 'acc:cur',
+        })
+        self.service.synchronization = Mock()
+        self.service.synchronization.install.side_effect = NodeCliPreparationError('2.1.354', 'timeout', 'CLI 2.1.354 预下载超时')
+        self.service.synchronization.recover_original = Mock()
+        # 模拟 prepare_node 进入 checking 并由 _install_node 遇到预下载失败。
+        self.service.store.save_preparation(self.row['id'], 1, {
+            'state': 'preparing', 'phase': 'prefetching_cli', 'target_release': 'cur',
+            'current_release': 'cur', 'release': 'cur', 'account_release': 'cur-account',
+            'original_preparation': {'state': 'prepared', 'release': 'cur', 'account_release': 'cur-account'},
+        })
+        lock = self.service.operation_locks.setdefault(self.row['id'], __import__('threading').Lock())
+        lock.acquire()
+        self.service._install_node(self.installer, self.row['id'], 1, lock, None)
+
+        node_row = self.service.store.get(self.row['id'])
+        saved = json.loads(node_row['preparation_json'])
+        self.assertEqual(saved['state'], 'failed')
+        self.assertEqual(saved['phase'], 'prefetching_cli')
+        self.assertEqual(saved['release'], 'cur')
+        self.assertEqual(saved['cli_version'], '2.1.354')
+
+        gate_dir = self.fixture.root / 'gate-p13'
+        private_directory(gate_dir)
+        atomic_json(gate_dir / 'admission.json', {
+            'schema_version': 1, 'deployment': 'synthetic', 'operation_id': None,
+            'epoch': str(uuid.uuid4()), 'phase': 'idle', 'target_release': None,
+            'revision': str(uuid.uuid4()), 'created_at': '2026-12-22T00:00:00Z',
+        })
+        (gate_dir / 'admission.json').chmod(0o600)
+        with patch.dict('os.environ', {'V3_UPDATE_GATE_DIR': str(gate_dir), 'V3_DEPLOYMENT_ID': 'synthetic'}):
+            self.assertTrue(self.service.node_account_admitted(
+                node_row, kind='claude', account_id=62, environment_id=env['environment_id'],
+                target_release='cur', account_release='cur-account',
+            ))
+            self.assertTrue(self.service.node_account_admitted(
+                node_row, kind='agy', account_id=63, environment_id=None, target_release='cur',
+            ))
+
+        # 真实跨版本 old → new 预下载失败（不 mock install()）：零停机、不写 current.json、保留 release='old'，且既有隧道照常放行。
+        from cli_preload import CliVersionPrepareError
+        from cluster_transport import NodeTransport
+        self.service.store.save_preparation(self.row['id'], 1, {
+            'state': 'prepared', 'release': 'old', 'account_release': 'old-account',
+        })
+        self.service.synchronization = self.sync
+        self.sync.gateway._request.reset_mock()
+        self.old.stop.reset_mock()
+        self.service.transports.register(NodeTransport(
+            self.row['id'], self.row['node_key'], 62, env['environment_id'], 2, 2,
+            self.fixture.root / 'old62.sock', 'z' * 40, gateway_account_id=620, release_id='old-account',
+        ))
+        fake_acc_img = SimpleNamespace(attrs={'Id': 'sha256:' + 'a' * 64, 'Config': {'Labels': {'vibebench.cli-install-version': '2'}}})
+        fake_ctrl_img = SimpleNamespace(id='sha256:' + 'b' * 64, attrs={'Id': 'sha256:' + 'b' * 64})
+        self.installer.prefetch_images = Mock(return_value=('new-account', fake_ctrl_img, fake_acc_img))
+        with patch('cluster_synchronization.preload_cli_on_docker',
+                   side_effect=CliVersionPrepareError('timeout', '2.1.354')):
+            lock.acquire()
+            self.service._install_node(self.installer, self.row['id'], 1, lock, None)
+        self.old.stop.assert_not_called()
+        self.sync.gateway._request.assert_not_called()
+        self.assertFalse((self.node.private / 'maintenance/current.json').exists())
+        saved_cross = json.loads(self.service.store.get(self.row['id'])['preparation_json'])
+        self.assertEqual(saved_cross['phase'], 'prefetching_cli')
+        self.assertEqual(saved_cross['release'], 'old')
+        # 既有旧版传输隧道在预下载失败后仍可正常转发业务流量（零停服）。
+        acquired = self.service.transports.acquire(self.row['node_key'], env['environment_id'], 2,
+            'Bearer ' + 'z' * 40, path='internal/status')
+        self.service.transports.end(acquired)
+
+    def test_rollback_control_lease_release_failure_keeps_rolling_back_and_retries_cleanly(self) -> None:
+        """P0-1：控制切换失败回滚叠加租约释放失败时禁止写 rolled_back，下轮重试补归还后才收口。@return 无。"""
+        from cluster_synchronization import NodeAccountRestorePartialError, NodeSynchronizationWait
+
+        acc, env, _ = self._seed_remote_cc(81, gateway_id=810, generation=2, release='old-account')
+        self.old.attrs['Config'] = {'Env': ['V3_ACCOUNT_IMAGE=old:account', 'V3_ACCOUNT_RELEASE=old-account']}
+        self.old.status = 'running'
+        self.remote.images.get.return_value = SimpleNamespace(
+            id='sha256:' + '1' * 64,
+            attrs={'Id': 'sha256:' + '1' * 64, 'Config': {'Labels': {'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'old-account'}}},
+        )
+        holders: list[dict] = []
+        release_fail = [True]
+
+        def gw(method, path, body=None, **kwargs):
+            if path.endswith('/config'):
+                return {'account_id': 810, 'platform': 'claude_code', 'auth_type': 'oauth', 'status': 'active'}
+            if path.endswith('/work-control'):
+                return {'work_enabled': True}
+            if method == 'GET' and path.endswith('/lease'):
+                return {'holders': list(holders), 'active': 0, 'importing': 0, 'waiting': 0}
+            if method == 'POST' and path.endswith('/lease'):
+                op = body['operation']
+                if op == 'prepare':
+                    holders[:] = [{'owner': body['owner'], 'generation': 'g-rb-1'}]
+                    return {'holders': list(holders), 'active': 0, 'importing': 0, 'waiting': 0}
+                if op == 'claim':
+                    return {'holders': list(holders), 'active': 0, 'importing': 0, 'waiting': 0}
+                if op == 'heartbeat':
+                    return {'holders': list(holders)}
+                if op == 'release':
+                    if release_fail[0]:
+                        raise RuntimeError('gateway release timeout during rollback')
+                    holders.clear()
+                    return {'holders': []}
+            raise AssertionError(f'unexpected gateway call {method} {path}')
+
+        self.sync.gateway._request.side_effect = gw
+        self.sync.version = lambda account: '2.1.293'
+        self.node.fence_environment = Mock(side_effect=lambda container, payload: {'phase': 'fenced', **payload})
+        self.node.migration_environment = Mock(return_value={'protocol': 1, 'phase': 'restored'})
+        self.node.sender_socket = Mock(return_value=self.fixture.root / 'rb81.sock')
+        self.service.deliver_preparation = Mock(return_value={
+            'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
+            'sender_address': '172.18.0.81',
+            'environment': {**env, 'generation': 3, 'state': 'ready',
+                            'container_id': 'c81', 'network_container_id': 'n81', 'sender_container_id': 's81'},
+            'binding': {'account_id': 810, 'environment_id': env['environment_id'], 'generation': 3,
+                        'release_id': 'old-account', 'secret': 'q' * 40},
+        })
+        self.installer.prepare = Mock(side_effect=RuntimeError('candidate control failed to start'))
+
+        # Pass 1：控制切换失败进入 _rollback_control，但网关 release 不可达 → 禁止写入 rolled_back，保留 leases 证明。
+        with patch.object(self.sync, '_preload_node_cli', return_value=[]), \
+                patch.object(self.sync, '_cli_identity', return_value={'device_id': 'd', 'account_uuid': 'u', 'source': 's'}), \
+                patch.object(self.sync, '_prepare_tui_kernel'):
+            with self.assertRaises(NodeAccountRestorePartialError):
+                self.sync.install(self.installer, self.row['id'], 1)
+        journal = self.node.private / 'maintenance/current.json'
+        saved = json.loads(journal.read_text())
+        self.assertEqual(saved['phase'], 'rolling_back_control')
+        self.assertIn('81', saved['leases'])
+        self.assertEqual(len(holders), 1)
+
+        # Pass 2：网关恢复后下轮 install() 自动重入 rolling_back_control，幂等补归还残留租约后收口为 rolled_back。
+        release_fail[0] = False
+        self.service.deliver_preparation.reset_mock()
+        with self.assertRaises(NodeSynchronizationWait):
+            self.sync.install(self.installer, self.row['id'], 1)
+        self.assertEqual(holders, [])
+        self.service.deliver_preparation.assert_not_called()
+        final_saved = json.loads(journal.read_text())
+        self.assertEqual(final_saved['phase'], 'rolled_back')
+        self.assertEqual(final_saved.get('leases', {}), {})
+
+    def test_restoring_retry_via_prepare_node_keeps_new_release_and_admits_healthy_account(self) -> None:
+        """P1-4：通过真实 prepare_node() 重试部分恢复且失败账号租约持续等待时，已恢复健康账号全程持续放行。@return 无。"""
+        acc_ok, env_ok, _ = self._seed_remote_cc(82, gateway_id=820, generation=4, release='new-account')
+        acc_wait, env_wait, _ = self._seed_remote_cc(83, gateway_id=830, generation=3, release='old-account')
+        node_row = self.service.store.get(self.row['id'])
+        digest = hashlib.sha256(node_row['config_json'].encode()).hexdigest()
+        directory = self.node.private / 'maintenance'
+        private_directory(directory)
+        journal = directory / 'current.json'
+        job = {
+            'job_id': 'a' * 32, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'config_sha256': digest, 'revision': 1,
+            'target_release': 'new', 'old_release': 'old',
+            'old_account_release': 'old-account', 'target_account_release': 'new-account',
+            'old_container': self.old.id, 'old_image': 'old-image', 'old_running': True,
+            'phase': 'restoring', 'journal': str(journal), 'data_policy': 'in_place',
+            'fences': {}, 'agy_fences': {}, 'agy_accounts': [],
+            'accounts': [{'account': acc_ok, 'environment': env_ok}, {'account': acc_wait, 'environment': env_wait}],
+            'restored_accounts': ['82'], 'leases': {}, 'agy_leases': {},
+            'account_failures': {'claude:83': {'account_id': 83, 'kind': 'claude', 'code': 'cli_timeout', 'reason': '超时'}},
+        }
+        atomic_json(journal, job)
+        self.service.store.save_preparation(self.row['id'], 1, {
+            'state': 'failed', 'phase': 'restoring_partial', 'current_release': 'new', 'target_release': 'new',
+            'original_preparation': {'state': 'prepared', 'release': 'old', 'account_release': 'old-account'},
+        })
+        gate_dir = self.fixture.root / 'gate-p14-retry'
+        private_directory(gate_dir)
+        atomic_json(gate_dir / 'admission.json', {
+            'schema_version': 1, 'deployment': 'synthetic', 'operation_id': None,
+            'epoch': str(uuid.uuid4()), 'phase': 'idle', 'target_release': None,
+            'revision': str(uuid.uuid4()), 'created_at': '2026-12-22T00:00:00Z',
+        })
+        (gate_dir / 'admission.json').chmod(0o600)
+
+        # 模拟失败账号 83 在重试租约阶段仍被其它工作占用（持续返回 active=1 触发等待）。
+        self.sync.gateway._request.side_effect = lambda method, path, body=None, **kw: (
+            {'holders': [{'owner': 'other-worker', 'generation': 'g9'}], 'active': 1, 'importing': 0, 'waiting': 0}
+        )
+        self.service.synchronization = self.sync
+        with patch.dict('os.environ', {'V3_UPDATE_GATE_DIR': str(gate_dir), 'V3_DEPLOYMENT_ID': 'synthetic',
+                                       'V3_RELEASE': 'new', 'V3_ACCOUNT_RELEASE': 'new-account'}), \
+                patch('cluster_synchronization.tui_install_record', return_value=None):
+            self.service.prepare_node(self.row['id'], 1, automatic=True, installer_override=self.installer)
+            worker = self.service.install_workers.get(self.row['id'])
+            if worker is not None:
+                worker.join(10)
+            after_row = self.service.store.get(self.row['id'])
+            after_prep = json.loads(after_row['preparation_json'])
+            self.assertEqual(after_prep['phase'], 'waiting')
+            self.assertEqual(after_prep['current_release'], 'new')
+            self.assertNotIn('release', after_prep)
+            self.assertTrue(self.service.node_account_admitted(
+                after_row, kind='claude', account_id=82, environment_id=env_ok['environment_id'], target_release='new',
+            ))
+            self.assertFalse(self.service.node_account_admitted(
+                after_row, kind='claude', account_id=83, environment_id=env_wait['environment_id'], target_release='new',
+            ))
+
+    def test_tui_node_predecessors_admits_restored_account_during_partial_restore(self) -> None:
+        """P1-4：节点处于部分恢复 restoring 时，已恢复且释放租约的账号可获得跨发行前驱证明，失败账号保持拦截。@return 无。"""
+        acc_ok, env_ok, _ = self._seed_remote_cc(71, gateway_id=710, generation=4, release='new-account')
+        acc_fail, env_fail, _ = self._seed_remote_cc(72, gateway_id=720, generation=3, release='old-account')
+        node_row = self.service.store.get(self.row['id'])
+        digest = hashlib.sha256(node_row['config_json'].encode()).hexdigest()
+        directory = self.node.private / 'maintenance'
+        private_directory(directory)
+        journal = directory / 'current.json'
+        job_id = 'f' * 32
+        job = {
+            'job_id': job_id, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'config_sha256': digest, 'revision': 1,
+            'target_release': 'new', 'old_release': 'old',
+            'old_account_release': 'old-account', 'target_account_release': 'new-account',
+            'phase': 'restoring', 'journal': str(journal),
+            'tui_install': {'operation_id': 'op-tui', 'epoch': 'ep-tui'},
+            'tui_install_environments': {
+                env_ok['environment_id']: {'account_id': 71, 'gateway_account_id': 710, 'generation': 3},
+                env_fail['environment_id']: {'account_id': 72, 'gateway_account_id': 720, 'generation': 3},
+            },
+            'tui_install_targets': {
+                '71': {'account_id': 710, 'environment_id': env_ok['environment_id'], 'generation': 4, 'release_id': 'new-account'},
+            },
+            'fences': {
+                '71': {'operation_id': job_id, 'node_key': self.row['node_key'], 'account_id': 71,
+                       'environment_id': env_ok['environment_id'], 'assignment_revision': 2, 'generation': 3},
+                '72': {'operation_id': job_id, 'node_key': self.row['node_key'], 'account_id': 72,
+                       'environment_id': env_fail['environment_id'], 'assignment_revision': 2, 'generation': 3},
+            },
+            'accounts': [{'account': acc_ok, 'environment': env_ok}, {'account': acc_fail, 'environment': env_fail}],
+            'restored_accounts': ['71'],
+            'leases': {},
+            'account_failures': {'claude:72': {'account_id': 72, 'kind': 'claude', 'code': 'cli_timeout', 'reason': '超时'}},
+        }
+        atomic_json(journal, job)
+        self.service.store.save_preparation(self.row['id'], 1, {
+            'state': 'failed', 'phase': 'restoring_partial', 'current_release': 'new', 'target_release': 'new',
+        })
+        gate_dir = self.fixture.root / 'gate-p14'
+        private_directory(gate_dir)
+        atomic_json(gate_dir / 'admission.json', {
+            'schema_version': 1, 'deployment': 'synthetic', 'operation_id': None,
+            'epoch': str(uuid.uuid4()), 'phase': 'idle', 'target_release': None,
+            'revision': str(uuid.uuid4()), 'created_at': '2026-12-22T00:00:00Z',
+        })
+        (gate_dir / 'admission.json').chmod(0o600)
+        runtime_stub = SimpleNamespace(
+            deployment='synthetic', release_id='new', account_release_id='new-account', data=self.fixture.root,
+        )
+        with patch.dict('os.environ', {'V3_UPDATE_GATE_DIR': str(gate_dir), 'V3_DEPLOYMENT_ID': 'synthetic',
+                                       'V3_RELEASE': 'new', 'V3_ACCOUNT_RELEASE': 'new-account'}):
+            preds_ok = self.service.tui_transport_predecessors(
+                acc_ok, runtime_stub,
+                {'account_id': 710, 'environment_id': env_ok['environment_id'], 'generation': 4, 'release_id': 'new-account'},
+            )
+            preds_fail = self.service.tui_transport_predecessors(
+                acc_fail, runtime_stub,
+                {'account_id': 720, 'environment_id': env_fail['environment_id'], 'generation': 4, 'release_id': 'new-account'},
+            )
+        self.assertEqual(len(preds_ok), 1)
+        self.assertEqual(preds_ok[0]['generation'], 3)
+        self.assertEqual(preds_ok[0]['release_id'], 'old-account')
+        self.assertTrue(preds_ok[0].get('system_install'))
+        self.assertEqual(preds_fail, [])
+
+
 

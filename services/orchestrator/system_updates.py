@@ -25,7 +25,9 @@ from typing import Literal
 
 from account_isolation import ROLE_COLUMNS, ROLE_LABELS, role_container
 from account_update_identity import configured_release, image_origin
+from cli_preload import CliVersionPrepareError, valid_cli_version
 from cpu_resources import read_resources, set_resources
+from tui_direct_version import DIRECT_CLI_VERSIONS
 from credential_ownership import is_static_gateway_reconcile, ownership_blocks_maintenance, remote_matches_static_gateway_reconcile
 from native_kernel_upgrade import migrate_records, pending_upgrade, validate_records
 from native_sender import builtin_config
@@ -826,6 +828,32 @@ def rollout_account(runtime, body: EnvironmentUpdate, record: dict) -> str:
                             agy_transport(runtime, gateway_id, system_maintenance=True, capacity_reserved=True)
                             row = lookup_environment(runtime, row['environment_id'])
                         else:
+                            if not keep_stopped:
+                                # 停机替换本机运行中 Claude 账号之前，先确保目标镜像所需 CLI 已预下载并校验通过；
+                                # 预下载失败直接抛出，绝不先停掉健康账号。
+                                target_labels = (runtime.client.images.get(target_image).attrs.get('Config') or {}).get('Labels') or {}
+                                if target_labels.get('vibebench.cli-install-version') == '2':
+                                    root = runtime._root(row)
+                                    needed_cli: dict[str, str | None] = {}
+                                    candidates: dict[str, str | None] = {'2.1.293': None}
+                                    if target_labels.get('vibebench.tui-direct-protocol') == '1':
+                                        candidates.update(DIRECT_CLI_VERSIONS)
+                                    acc_ver = valid_cli_version((account or {}).get('claude_code_version'))
+                                    if acc_ver and acc_ver not in candidates:
+                                        candidates[acc_ver] = DIRECT_CLI_VERSIONS.get(acc_ver)
+                                    for ver, pinned in candidates.items():
+                                        ver_dir = root / 'cli' / ver
+                                        ready = (ver_dir / '.ready').is_file()
+                                        if ready and (ver_dir / '.v3-cli-install.json').exists():
+                                            ready = bool((ver_dir / '.v3-cli-install.json').stat().st_mode & 0o004)
+                                        if not ready:
+                                            needed_cli[ver] = pinned
+                                    if needed_cli:
+                                        runtime.ensure_cli_preloaded(
+                                            needed_cli,
+                                            target_image=target_image,
+                                            label_owner=body.operation_id,
+                                        )
                             runtime._stop_environment(row, remove=True)
                             runtime._update(row, state='stopped')
                             if gateway_id is not None:
@@ -835,6 +863,11 @@ def rollout_account(runtime, body: EnvironmentUpdate, record: dict) -> str:
                                     'completed_at': int(time.time())})
                                 return 'stopped'
                             row, _ = runtime.ensure(account, prepare_sender=gateway_id is not None, capacity_reserved=True)
+                    except CliVersionPrepareError:
+                        # 停机前预下载失败未改容器状态，保留原运行状态；停机后失败仍落 reconcile。
+                        if row['state'] != 'ready':
+                            runtime._update(row, state='reconcile')
+                        raise
                     except Exception:
                         runtime._update(row, state='reconcile')
                         raise
@@ -1142,6 +1175,14 @@ def system_updates_router(runtime_provider) -> APIRouter:
                 return {'environment_id': body.environment_id, 'state': 'waiting', 'wait_reason': 'tui_receipt'}
             except AccountRolloutWaiting:
                 state = 'waiting'
+            except CliVersionPrepareError as error:
+                return {
+                    'environment_id': body.environment_id,
+                    'state': 'needs_check',
+                    'error_code': 'cli_' + error.code,
+                    'cli_version': error.version,
+                    'error': error.public_message(),
+                }
             except (OSError, ValueError, RuntimeError, DockerException):
                 state = 'needs_check'
             return {'environment_id': body.environment_id, 'state': state}

@@ -462,7 +462,7 @@ export interface SystemUpdateOperation {
   fast_transition?: boolean | null
   admission_blocked_at?: string | null
   admission_reopened_at?: string | null
-  cluster_nodes?: { phase: string; nodes: Array<{ node_id: number; name?: string; phase: string; running: boolean; strategy?: string; preparation?: { phase?: string; reason?: string; state?: string } }> } | null
+  cluster_nodes?: { phase: string; nodes: Array<{ node_id: number; name?: string; phase: string; running: boolean; strategy?: string; preparation?: { phase?: string; reason?: string; state?: string; cli_version?: string; restored_accounts_count?: number; total_accounts_count?: number; failed_accounts?: Array<{ account_id: number; kind: string; name: string; cli_version?: string; reason: string; code?: string; stage?: string }> } }> } | null
   database_snapshot?: { state: string; completed_at: string; bytes: number } | null
   database_migrations?: Record<string, { state: string; target_version: number }> | null
   control_health?: Partial<Record<'candidate' | 'restore', Record<'gateway' | 'orchestrator', SystemUpdateControlProbe>>> | null

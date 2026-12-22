@@ -37,6 +37,7 @@ services/orchestrator/ 的 Python 服务、数据库、账号运行环境和工�
 | [独立接单与账号整体停用](./v3-independent-work-control.md) | 独立接单开关与账号整体停用状态机 |
 | [人工节点集群与停机迁移（核心）](./v3-cluster-migration-core.md) | 人工节点集群、所属执行与停机迁移主契约 |
 | [远程节点管理与 SSH 认证兼容](./v3-cluster-nodes-and-ssh.md) | 停机迁移示例测试、节点改名移除与 SSH 密码/密钥兼容 |
+| [节点升级 CLI 预下载与账号恢复隔离](./v3-node-cli-preload-and-isolation.md) | 停机前共享 CLI 预下载、进程组锁清理、有序超时阶梯与单账号恢复放行 |
 | [集群迁移兼容与暂停维护](./v3-cluster-pause-compat.md) | 集群迁移暂停维护兼容与平台升级衔接 |
 | [迁移后额度交接、上传续接与网络自愈](./v3-cluster-post-migration-and-net.md) | 迁移后额度游标、上传续接、历史抓包、PMTU 与 SSH 隧道自愈 |
 | [AGY 运行环境与 Gemini 业务接入（核心）](./v3-agy-runtime-core.md) | AGY 账号运行环境与 Gemini 业务接入核心合同 |

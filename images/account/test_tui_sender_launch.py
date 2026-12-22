@@ -220,6 +220,98 @@ printf '{}' > "$prefix/package-lock.json"
                     with launch._open_program():
                         self.fail('损坏程序不能沿历史摘要恢复')
 
+    def test_cli_version_timeout_kills_npm_process_tree_and_releases_lock(self):
+        """真实执行 timeout + cli-version.sh：超时后终止捕获 SIGTERM 的孙进程、立刻释放锁并清理暂存目录。@return 无。"""
+        import fcntl
+        import time
+
+        script = self._installer()
+        fake_bin = self.root / 'fake-bin'
+        fake_bin.mkdir()
+        pid_file = self.root / 'grandchild.pid'
+        log_file = self.root / 'cli-install.log'
+        # 将日志路径替换为临时路径，避免非 root 单测写入 /var/log。
+        script.write_text(script.read_text()
+            .replace('/var/log/v3-cli-install.log', str(log_file))
+            .replace('mkdir -p /cli /run/v3', f'mkdir -p {self.root / "cli"} {self.root / "run"}'))
+        # 构造伪 npm：派生屏蔽 SIGTERM 的孙进程并故意挂起，验证 setsid 进程组清理与 9>&- 零锁继承。
+        fake_npm = fake_bin / 'npm'
+        fake_npm.write_text(
+            '#!/usr/bin/env bash\n'
+            'bash -c \'trap "" TERM; sleep 60\' &\n'
+            f'echo "$!" > "{pid_file}"\n'
+            'sleep 60\n'
+        )
+        fake_npm.chmod(0o755)
+        env = {**os.environ, 'PATH': f'{fake_bin}:{os.environ.get("PATH", os.defpath)}',
+               'V3_CLI_LOCK_TIMEOUT': '2'}
+        result = run(['timeout', '--kill-after=5', '2', 'bash', str(script), '2.1.354'],
+                     capture_output=True, text=True, env=env, timeout=15)
+        self.assertEqual(result.returncode, 124, result.stderr)
+        # 确认孙进程已真实退出（先等待最多 1 秒防止内核收尸延迟）。
+        self.assertTrue(pid_file.exists(), '伪 npm 未启动孙进程')
+        grandchild_pid = int(pid_file.read_text().strip())
+        dead = False
+        for _ in range(20):
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                dead = True
+                break
+            time.sleep(0.05)
+        self.assertTrue(dead, f'孙进程 {grandchild_pid} 超时后仍残留')
+        # 锁必须可被立即非阻塞获取，无残留 fd 9 占锁。
+        lock_path = self.root / 'run/cli-install.lock'
+        with lock_path.open('rb+') as stream:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        # 无 .install-* 暂存目录残留。
+        self.assertEqual([], list((self.root / 'cli').glob('.install-*')))
+
+    def test_cli_version_distinct_exit_codes_for_lock_npm_and_mismatch(self):
+        """核验 cli-version.sh 针对锁占用超时(5)、npm 失败(6)与版本不匹配(3)返回受控退出码。@return 无。"""
+        import fcntl
+
+        script = self._installer()
+        fake_bin = self.root / 'fake-bin-codes'
+        fake_bin.mkdir()
+        log_file = self.root / 'cli-install-codes.log'
+        script.write_text(script.read_text()
+            .replace('/var/log/v3-cli-install.log', str(log_file))
+            .replace('mkdir -p /cli /run/v3', f'mkdir -p {self.root / "cli"} {self.root / "run"}'))
+        env = {**os.environ, 'PATH': f'{fake_bin}:{os.environ.get("PATH", os.defpath)}',
+               'V3_CLI_LOCK_TIMEOUT': '1'}
+        # 1. 锁占用超时返回 5。
+        lock_path = self.root / 'run/cli-install.lock'
+        lock_path.touch()
+        with lock_path.open('rb+') as holder:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = run(['bash', str(script), '2.1.354'], capture_output=True, text=True, env=env, timeout=10)
+            fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+        self.assertEqual(locked.returncode, 5)
+        # 2. npm 返回非零返回 6 并清理暂存。
+        fake_npm = fake_bin / 'npm'
+        fake_npm.write_text('#!/usr/bin/env bash\nexit 17\n')
+        fake_npm.chmod(0o755)
+        npm_fail = run(['bash', str(script), '2.1.354'], capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(npm_fail.returncode, 6)
+        self.assertEqual([], list((self.root / 'cli').glob('.install-*')))
+        # 3. claude --version 与目标版本不匹配返回 3 并清理暂存。
+        fake_npm.write_text(
+            '#!/usr/bin/env bash\n'
+            'prefix=""\n'
+            'while [[ $# -gt 0 ]]; do\n'
+            '  if [[ "$1" == "--prefix" ]]; then prefix="$2"; shift 2; else shift; fi\n'
+            'done\n'
+            'mkdir -p "$prefix/node_modules/.bin"\n'
+            'printf "#!/usr/bin/env bash\\necho 9.9.9\\n" > "$prefix/node_modules/.bin/claude"\n'
+            'chmod 755 "$prefix/node_modules/.bin/claude"\n'
+        )
+        fake_npm.chmod(0o755)
+        mismatch = run(['bash', str(script), '2.1.354'], capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(mismatch.returncode, 3)
+        self.assertEqual([], list((self.root / 'cli').glob('.install-*')))
+
 
 
 class ManagedOAuthTests(TestCase):

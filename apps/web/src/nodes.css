@@ -27,6 +27,9 @@
   .node-card p { margin: 0; }
   .node-note { color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); overflow-wrap: anywhere; }
   .node-alert { color: var(--ui-color-danger-text); font-size: var(--ui-font-size-sm); overflow-wrap: anywhere; }
+  .node-failed-accounts { display: flex; flex-direction: column; gap: var(--ui-space-unit); margin: 0; padding: calc(var(--ui-space-unit) * 2) calc(var(--ui-space-unit) * 2.5); list-style: none; border-radius: var(--ui-radius-control); background: var(--ui-color-danger-bg, var(--ui-color-surface-subtle)); font-size: var(--ui-font-size-sm); }
+  .node-failed-accounts li { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--ui-space-unit) calc(var(--ui-space-unit) * 2); color: var(--ui-color-danger-text); overflow-wrap: anywhere; }
+  .node-failed-accounts code { font-family: var(--ui-font-family-mono); font-size: var(--ui-font-size-xs); }
   .node-identity { color: var(--ui-color-text-2); font-size: var(--ui-font-size-meta); font-weight: 600; }
   .node-identity summary { display: flex; align-items: center; gap: calc(var(--ui-space-unit) * 3.5); width: fit-content; list-style: none; cursor: pointer; }
   .node-identity summary::-webkit-details-marker { display: none; }

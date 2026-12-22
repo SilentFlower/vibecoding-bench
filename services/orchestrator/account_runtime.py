@@ -50,6 +50,16 @@ from runtime_diagnostics import NetworkContextError, network_failure
 from runtime_files import atomic_json, atomic_text, directory_fd as _directory_fd
 from runtime_names import account_container_prefix
 from storage_maintenance import deduplicate_immutable_tree
+from cli_preload import (
+    CLI_INSTALL_KILL_AFTER_SECONDS,
+    CLI_INSTALL_TIMEOUT_SECONDS,
+    CLI_PRELOAD_DIRNAME,
+    CliVersionPrepareError,
+    classify_cli_exit_code,
+    preload_cli_on_docker,
+    seed_cli_from_preload,
+    valid_cli_version,
+)
 from system_update_gate import UPDATE_GATE, background_activity, update_open
 from system_update_contract import safe_read, strict_json
 from tui_direct_version import DIRECT_CLI_VERSIONS
@@ -1386,15 +1396,52 @@ class AccountRuntime:
             self._update(row, state="reconcile")
             raise
 
+    def ensure_cli_preloaded(self, versions: dict[str, str | None], *, target_image: str | None = None,
+                             label_owner: str = 'local-rollout') -> list[str]:
+        """在停机或替换账号容器之前，将缺失 CLI 版本预下载并校验至节点共享 ``cli-preload`` 目录。
+
+        :param versions: ``{version: expected_sha256_or_None}`` 目标版本映射。
+        :param target_image: 可选已验签目标账号镜像 ID，缺省使用当前运行时镜像。
+        :param label_owner: 短命预下载容器的归属标签。
+        :return: 本次实际新下载并校验完成的版本列表。
+        """
+        if not versions:
+            return []
+        return preload_cli_on_docker(
+            self.client,
+            target_image or self.image,
+            str(self.host_data),
+            versions,
+            label_owner=label_owner,
+            environment=os.environ,
+        )
+
     def _ensure_version(self, container, version: str) -> None:
-        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9._-]+)?", version):
-            raise ValueError("CLI 版本格式不合法")
+        if valid_cli_version(version) is None:
+            raise CliVersionPrepareError('invalid_version', '')
         row = (self._row_for_container(container)
             if container.labels.get("vibebench.isolation-version") == str(ISOLATION_VERSION) else None)
-        network = self._network_container(row) if row is not None else container
-        result = network.exec_run(["timeout", "--kill-after=5", "180", "/usr/local/bin/v3-cli-version", version])
-        if result.exit_code != 0:
-            raise ValueError("固定环境 CLI 版本准备失败")
+        seeded = False
+        if row is not None and row.get('isolation_version') == ISOLATION_VERSION:
+            root = self._root(row)
+            seeded = seed_cli_from_preload(
+                self.data / CLI_PRELOAD_DIRNAME,
+                root / 'cli',
+                version,
+                lock_path=self._network_runtime(row) / 'cli-install.lock',
+                expected_program_sha256=DIRECT_CLI_VERSIONS.get(version),
+            )
+        if not seeded:
+            network = self._network_container(row) if row is not None else container
+            result = network.exec_run([
+                "timeout",
+                f"--kill-after={CLI_INSTALL_KILL_AFTER_SECONDS}",
+                str(CLI_INSTALL_TIMEOUT_SECONDS),
+                "/usr/local/bin/v3-cli-version",
+                version,
+            ])
+            if result.exit_code != 0:
+                raise classify_cli_exit_code(result.exit_code, version)
         if (self._cli_artifact_protocol == 2 and row is not None
                 and row.get('isolation_version') == ISOLATION_VERSION):
             # 只有暂存安装协议才能保证已共享程序不会被后续安装原地改写。

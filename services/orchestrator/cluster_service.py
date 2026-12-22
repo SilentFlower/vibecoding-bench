@@ -33,7 +33,12 @@ from proxy_references import url_fingerprint
 from task_proxy import ProxySelectionConflict
 from cluster_deployment import NodeDeployment, NodeImagePreparationError, node_container_name
 from system_update_rollout import local_install_sources, read_rollout
-from cluster_synchronization import NodeSynchronization, NodeSynchronizationWait
+from cluster_synchronization import (
+    NodeAccountRestorePartialError,
+    NodeCliPreparationError,
+    NodeSynchronization,
+    NodeSynchronizationWait,
+)
 from cluster_preparation_files import PreparationFiles, PreparationFileScope
 from cluster_removal import NodeRemoval, NodeRemovalError
 from cluster_migration_profiles import MigrationProfiles
@@ -159,7 +164,7 @@ class ClusterService:
         self.removal_workers: dict[int, threading.Thread] = {}
         self.closing = False
         self.synchronization = None
-        self.transports = NodeTransports(store, connection=self.connection)
+        self.transports = NodeTransports(store, connection=self.connection, account_admitted=self.node_account_admitted)
         # 线程索引只属于原进程；目标和维护日志保留，后台接入运行时后继续核对。
         for row in self.store.list():
             if not row.get('removal') and (row.get('preparation') or {}).get('state') == 'preparing':
@@ -1202,6 +1207,20 @@ class ClusterService:
         if phase == 'completed' and _matches_upgrade_account_release(journal, node, configured_release(runtime)):
             install = previous[2] == generation
             result = [(previous[0], previous[1], install)]
+        elif (phase == 'restoring' and not journal.get('platform_operation')
+                and journal.get('target_account_release') == configured_release(runtime)
+                and self.node_account_admitted(
+                    node,
+                    kind='claude',
+                    account_id=account['id'],
+                    environment_id=environment,
+                    target_release=runtime.release_id,
+                    account_release=configured_release(runtime),
+                    check_tui_install=bool(journal.get('tui_install')),
+                )):
+            # 节点部分恢复期间，对已通过单账号准入核验的账号开放同作业前驱证明，使新轮与旧工具回填可无缝衔接。
+            install = previous[2] == generation
+            result = [(previous[0], previous[1], install)]
         elif first is not None and phase == 'rolled_back' and previous[1] == binding['release_id']:
             # 恢复原发行只确定回查起点，发行之间的前驱仍来自已完成换版。
             result = []
@@ -1297,6 +1316,88 @@ class ClusterService:
             raise ValueError('已有账号登录准备需要原正账号ID、原绑定及明确SID')
         return self._prepare_remote(account,runtime,gateway,quota_identity,cli_only=True,login_sid=sid)
 
+    def node_account_admitted(self, node_row: dict, *, kind: str, account_id: int, environment_id: str | None,
+                              target_release: str | None, account_release: str | None = None,
+                              check_tui_install: bool = False) -> bool:
+        """核验远程节点上单个账号是否具备当前目标发行的接单资格（支持部分恢复独立放行）。
+
+        全节点已处于 ``prepared`` 且发行一致时直接放行；否则仅当全局门禁空闲且该节点
+        独立同步维护日志证实目标账号已成功恢复、无残留租约且无失败记录时放行该单账号。
+
+        :param node_row: 中央 ``cluster_nodes`` 内部记录。
+        :param kind: ``claude`` 或 ``agy``。
+        :param account_id: 编排账号 ID（Claude）或网关账号 ID（AGY）。
+        :param environment_id: 可选环境 ID，用于核对作业归属与安装目标。
+        :param target_release: 预期节点控制组件发行标识。
+        :param account_release: 可选预期账号镜像发行标识。
+        :param check_tui_install: 是否同时核对 ``tui_install_targets`` 目标绑定。
+        :return: 该账号允许接单返回 True，否则返回 False。
+        """
+        if not target_release:
+            return False
+        preparation = json.loads(node_row['preparation_json']) if node_row.get('preparation_json') else {}
+        if preparation.get('state') == 'prepared' and preparation.get('release') == target_release:
+            return True
+        if UPDATE_GATE.state().get('phase') != 'idle':
+            return False
+        # 停机前预检与预下载阶段（含预下载失败）未触碰任何运行容器：
+        # 若原已验证运行组件匹配目标发行且不存在未收口维护日志，允许原服务持续接单实现零停服。
+        if preparation.get('phase') in ('checking', 'prefetching', 'prefetching_cli'):
+            original = preparation.get('original_preparation') or {}
+            if (original.get('state') == 'prepared'
+                    and original.get('release') == target_release
+                    and (account_release is None or original.get('account_release') in (None, account_release))
+                    and not self._has_unfinished_maintenance(node_row['node_key'])):
+                return True
+        if (preparation.get('phase') not in ('restoring', 'restoring_partial')
+                and preparation.get('current_release') != target_release):
+            return False
+        journal = self.private_root / node_row['node_key'] / 'maintenance/current.json'
+        try:
+            if journal.is_symlink() or not journal.is_file():
+                return False
+            job = json.loads(journal.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return False
+        if (not isinstance(job, dict) or job.get('node_key') != node_row['node_key']
+                or job.get('target_release') != target_release or job.get('phase') != 'restoring'
+                or job.get('platform_operation')):
+            return False
+        account_key = str(account_id)
+        failures = job.get('account_failures') or {}
+        if kind == 'agy':
+            if (account_key not in (job.get('agy_restored') or ())
+                    or account_key in (job.get('agy_leases') or {})
+                    or f'agy:{account_key}' in failures):
+                return False
+            matched = any(
+                item.get('account_id') == account_id
+                and (environment_id is None or (item.get('environment') or {}).get('environment_id') == environment_id)
+                for item in (job.get('agy_accounts') or ())
+            )
+            return matched
+        if kind != 'claude':
+            return False
+        if (account_key not in (job.get('restored_accounts') or ())
+                or account_key in (job.get('leases') or {})
+                or f'claude:{account_key}' in failures):
+            return False
+        matched_item = next(
+            (item for item in (job.get('accounts') or ())
+             if (item.get('account') or {}).get('id') == account_id
+             and (environment_id is None or (item.get('environment') or {}).get('environment_id') == environment_id)),
+            None,
+        )
+        if matched_item is None:
+            return False
+        env_id = environment_id or (matched_item.get('environment') or {}).get('environment_id')
+        if check_tui_install and env_id and env_id in (job.get('tui_install_environments') or {}):
+            target = (job.get('tui_install_targets') or {}).get(account_key)
+            if (not isinstance(target, dict) or target.get('environment_id') != env_id
+                    or (account_release is not None and target.get('release_id') != account_release)):
+                return False
+        return True
+
     def _prepare_remote(self, account: dict, runtime, gateway, quota_identity: str, *, cli_only: bool,
                         login_sid: str | None = None, prepare_tui: bool = False) -> dict:
         name = account.get('name')
@@ -1312,8 +1413,13 @@ class ClusterService:
             if assignment['kind'] != 'ssh' or not assignment['enabled'] or assignment['phase'] != 'ready':
                 raise RuntimeBusy('远程节点尚未接单或正在维护')
             node_row = self.store.get(assignment['node_id'])
-            preparation = json.loads(node_row['preparation_json']) if node_row['preparation_json'] else {}
-            if preparation.get('state') != 'prepared' or preparation.get('release') != runtime.release_id:
+            if not self.node_account_admitted(
+                    node_row,
+                    kind='claude',
+                    account_id=account['id'],
+                    environment_id=row['environment_id'],
+                    target_release=runtime.release_id,
+            ):
                 if self.synchronization is not None:
                     self.prepare_node(node_row['id'], node_row['revision'], automatic=True)
                 raise RuntimeBusy('所属节点正在后台准备运行组件，请稍后重试')
@@ -1577,9 +1683,17 @@ class ClusterService:
                                 raise ValueError('节点配置已变化，请刷新后重试')
                         lock.release()
                         return next(item for item in self.store.list() if item['id'] == node_id)
+                    unfinished = self._has_unfinished_maintenance(row['node_key'])
+                    in_restoring = unfinished or previous.get('phase') in ('restoring', 'restoring_partial')
                     pending = {'state': 'preparing', 'phase': 'checking', 'target_release': installer.release,
-                        'current_release': previous.get('release') or previous.get('current_release'),
+                        'current_release': ((previous.get('current_release') or previous.get('release')) if in_restoring
+                            else (previous.get('release') or previous.get('current_release'))),
                         'original_preparation': original}
+                    # 仅在首次停机前预检复制原运行发行；重入部分恢复作业时绝不回写旧 release 覆盖新运行发行。
+                    if not in_restoring and original.get('state') == 'prepared':
+                        for key in ('release', 'account_release', 'account_image_id', 'account_reference'):
+                            if original.get(key) is not None:
+                                pending[key] = original[key]
                     with connection:
                         result = connection.execute('UPDATE cluster_nodes SET preparation_json=? WHERE id=? AND revision=? AND deleted_at IS NULL',
                             (json.dumps(pending, ensure_ascii=False), node_id, revision))
@@ -1676,8 +1790,8 @@ class ClusterService:
                 except Exception as recovery_error:
                     logger.warning('节点 %s 安装失败后恢复原组件未完成 revision=%s error_type=%s frames=%s',
                         node_id, revision, type(recovery_error).__name__, _error_frames(recovery_error))
-            previous = self.store.get(node_id)
-            previous = json.loads(previous['preparation_json']) if previous['preparation_json'] else {}
+            previous_row = self.store.get(node_id)
+            previous = json.loads(previous_row['preparation_json']) if previous_row['preparation_json'] else {}
             target_release = previous.get('target_release') or os.environ.get('V3_RELEASE')
             failures, delay = self._record_install_failure(node_id, revision, target_release)
             reason = (str(error) if isinstance(error, NodeImagePreparationError)
@@ -1686,9 +1800,37 @@ class ClusterService:
             logger.warning('节点 %s 安装版本 %s 失败 error_type=%s cause_type=%s failures=%s retry_in=%ss reason=%s frames=%s cause_frames=%s',
                 node_id, revision, type(error).__name__, type(error.__cause__).__name__ if error.__cause__ else None,
                 failures, delay, reason, _error_frames(error), cause_frames or None)
-            self.store.save_preparation(node_id, revision, {**previous, 'state': 'failed', 'phase': 'needs_check',
-                'target_release': target_release, 'retry_at': time.time() + delay,
-                'reason': reason})
+            next_state = {
+                **previous,
+                'state': 'failed',
+                'phase': 'needs_check',
+                'target_release': target_release,
+                'retry_at': time.time() + delay,
+                'reason': reason,
+            }
+            next_state.pop('failed_accounts', None)
+            next_state.pop('restored_accounts_count', None)
+            next_state.pop('total_accounts_count', None)
+            next_state.pop('cli_version', None)
+            if isinstance(error, NodeCliPreparationError):
+                next_state['phase'] = 'prefetching_cli'
+                if error.cli_version:
+                    next_state['cli_version'] = error.cli_version
+                next_state['reason_code'] = error.reason_code
+                # 预下载失败尚未触碰任何运行容器：保留原已验证运行组件身份供前端展示与原服务接单核验。
+                original = previous.get('original_preparation') or {}
+                if (original.get('state') == 'prepared'
+                        and not self._has_unfinished_maintenance(previous_row['node_key'])):
+                    for key in ('release', 'account_release', 'account_image_id', 'account_reference'):
+                        if original.get(key) is not None:
+                            next_state[key] = original[key]
+            elif isinstance(error, NodeAccountRestorePartialError):
+                next_state['phase'] = 'restoring_partial'
+                next_state['current_release'] = target_release
+                next_state['failed_accounts'] = error.failed_accounts[:64]
+                next_state['restored_accounts_count'] = error.restored_count
+                next_state['total_accounts_count'] = error.total_count
+            self.store.save_preparation(node_id, revision, next_state)
         finally:
             UPDATE_GATE.release_reserved(activity)
             with self.lock:

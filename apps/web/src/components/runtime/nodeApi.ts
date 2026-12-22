@@ -26,6 +26,18 @@ export interface NodeProxySelectionSnapshot {
   selection_revision: string;
   current: NodeProxySummary;
 }
+/** 节点恢复阶段单个卡住或失败账号的脱敏摘要。 */
+export interface NodeFailedAccount {
+  account_id: number;
+  kind: 'claude' | 'agy' | string;
+  name: string;
+  environment_id?: string;
+  stage?: string;
+  code?: string;
+  cli_version?: string;
+  reason: string;
+  updated_at?: number;
+}
 /** 中央提供的节点公开投影，SSH 认证材料仅存在于写入请求。 */
 export interface ExecutionNode {
   id: number; node_key: string; name: string; kind: 'local' | 'ssh'; revision: number; enabled: boolean;
@@ -33,7 +45,13 @@ export interface ExecutionNode {
   data_root: string | null; host_key_sha256: string | null; observation: NodeObservation | null;
   auth_method?: 'private_key' | 'password' | null;
   proxy?: NodeProxySummary | null;
-  preparation: { state: 'preparing' | 'prepared' | 'failed' | 'needs_check'; release?: string; protocol?: number; updated_at: number; reason?: string; phase?: string; current_release?: string | null; target_release?: string; retry_at?: number } | null;
+  preparation: {
+    state: 'preparing' | 'prepared' | 'failed' | 'needs_check';
+    release?: string; protocol?: number; updated_at: number; reason?: string; phase?: string;
+    current_release?: string | null; target_release?: string; retry_at?: number;
+    cli_version?: string; failed_accounts?: NodeFailedAccount[];
+    restored_accounts_count?: number; total_accounts_count?: number;
+  } | null;
   removal?: NodeRemoval | null;
 }
 /** 原节点移除的公开进度，使用同一操作编号续接。 */

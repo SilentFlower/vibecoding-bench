@@ -22,6 +22,7 @@ from cluster_draft_login_operations import DRAFT_LOGIN_OPERATIONS, DRAFT_LOGIN_S
 from cluster_owner_operations import OWNER_OPERATIONS
 from cluster_environment_operations import ENVIRONMENT_OPERATIONS, TRANSFER_CLEANUP, response_limit
 from agy_node_contract import AGY_NODE_LONG, AGY_NODE_OPERATIONS, AGY_NODE_SHORT
+from cli_preload import CliVersionPrepareError, NODE_SSH_PREPARE_TIMEOUT_SECONDS
 from cluster_update_gate import forwarding_scope
 from runtime_files import atomic_text, directory_fd
 
@@ -673,6 +674,9 @@ print(json.dumps(result))
         # 迁移本来由中央后台线程持有；SSH保活检测失联，不按环境规模限制总运行时间。
         if operation in ('export', 'verify-import', 'prepare-import', 'prepare-files'):
             timeout = None
+        elif operation == 'prepare':
+            # SSH 外层期限须严格大于节点 UDS 客户端（360s），确保远端先返回结构化错误而非被管道切断。
+            timeout = NODE_SSH_PREPARE_TIMEOUT_SECONDS
         if operation in AGY_NODE_LONG:
             timeout = None
         elif operation in AGY_NODE_SHORT:
@@ -686,6 +690,10 @@ print(json.dumps(result))
             failure = public_failure(result.get('failure')) if isinstance(result, dict) else None
             if failure is not None:
                 raise MigrationFailure(failure['code'], failure['stage'])
+            if operation in ('prepare', 'prepare-files') and isinstance(result, dict) and result.get('ok') is False:
+                cli_error = CliVersionPrepareError.from_wire(result.get('cli_failure'))
+                if cli_error is not None:
+                    raise cli_error
             if (operation in ('environment-maintenance', 'prepare', 'prepare-files', 'agy-prepare', 'agy-control')
                     and isinstance(result, dict) and result.get('ok') is False
                     and result.get('error_type') in ('RuntimeBusy', 'RuntimeCapacityUnavailable')):

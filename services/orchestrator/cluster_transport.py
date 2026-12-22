@@ -104,10 +104,13 @@ class NodeTransports:
     :param connection: 可选的 SSH 节点连接查找回调。
     """
 
-    def __init__(self, store: ClusterStore, *, connection: Callable[[int], Any] | None = None) -> None:
-        """初始化传输登记。:param store: 中央存储。:param connection: 节点连接查找回调。:return: None。"""
+    def __init__(self, store: ClusterStore, *, connection: Callable[[int], Any] | None = None,
+                 account_admitted: Callable[..., bool] | None = None) -> None:
+        """初始化传输登记。:param store: 中央存储。:param connection: 节点连接查找回调。
+        :param account_admitted: 可选单账号准入核验回调（支持节点部分恢复时已恢复账号提前接单）。:return: None。"""
         self.store, self.lock = store, threading.RLock()
         self.connection = connection
+        self.account_admitted = account_admitted
         self.entries: dict[tuple[str, str, int], NodeTransport] = {}
         self.active: dict[int, int] = {}
         self.account_active: dict[tuple[bool, int], int] = {}
@@ -209,8 +212,22 @@ class NodeTransports:
                 account = os.environ.get('V3_ACCOUNT_RELEASE') or control
                 node = self.store.get(entry.node_id)
                 prepared = json.loads(node.get('preparation_json') or '{}')
-                # 复用账号镜像时，节点也会实际停止旧角色并核对后启动。
-                if entry.release_id != account or prepared.get('state') != 'prepared' or prepared.get('release') != control:
+                # 复用账号镜像时，节点也会实际停止旧角色并核对后启动；部分恢复中已确认恢复且释放租约的账号允许提前接单。
+                node_ready = prepared.get('state') == 'prepared' and prepared.get('release') == control
+                account_ready = (
+                    not node_ready
+                    and self.account_admitted is not None
+                    and self.account_admitted(
+                        node,
+                        kind='claude',
+                        account_id=entry.account_id,
+                        environment_id=entry.environment_id,
+                        target_release=control,
+                        account_release=account,
+                        check_tui_install=True,
+                    )
+                )
+                if entry.release_id != account or not (node_ready or account_ready):
                     record = tui_install_record()
                     if record and tui_install_node(record, node):
                         raise ValueError('原节点正在安装系统更新')

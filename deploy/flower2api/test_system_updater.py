@@ -802,6 +802,57 @@ class SystemUpdaterTests(unittest.TestCase):
         self.assertEqual(state['operation']['error'], '候选控制服务健康验收超时')
         self.assertFalse(self.backend.blocked)
 
+    def test_compatible_full_stop_aborts_before_block_when_node_cli_prefetch_fails(self) -> None:
+        """P1-3：兼容全停升级在 block() 之前预取节点材料，若节点 CLI 预下载失败则零停服直接中止。@return 无。"""
+        def fail_cli_prefetch(operation, selected, save, cancelled, *, emit=None):
+            operation['cluster_nodes'] = {
+                'phase': 'partial',
+                'nodes': [{
+                    'node_id': 2, 'name': '德国节点', 'phase': 'failed', 'running': False,
+                    'preparation': {
+                        'state': 'failed', 'phase': 'prefetching_cli', 'cli_version': '2.1.354',
+                        'reason': '固定环境 CLI 版本 2.1.354 准备失败（安装超时）',
+                    },
+                }],
+            }
+            save()
+
+        self.backend.prefetch_nodes = fail_cli_prefetch
+        self.engine.submit('install', self.request())
+        state = self.join()
+        self.assertEqual(state['operation']['phase'], 'failed')
+        self.assertIn('德国节点', state['operation']['error'])
+        self.assertIn('2.1.354', state['operation']['error'])
+        # 严格验证从未进入 block() 停服门禁！
+        self.assertNotIn('block', self.backend.calls)
+        self.assertFalse(self.backend.blocked)
+
+    def test_local_rollout_surfaces_structured_cli_failure_reason(self) -> None:
+        """本机账号滚动更新遇到 CLI 预下载失败时，将具体 CLI 版本与原因透传至 account_rollout。@return 无。"""
+        self.backend.fast_transition = self.backend.supports_local_rollout = lambda *_: True
+        self.backend.cancel_inference = lambda *_: False
+        self.backend.capture = lambda *_, **__: {'controls': {}, 'environments': [], 'metadata': {}}
+        self.backend.stage_local_rollout = lambda *_: {
+            'env-a': {'environment_id': 'env-a', 'name': 'Claude-A', 'generation': 2, 'state': 'queued'},
+            'env-b': {'environment_id': 'env-b', 'name': 'Claude-B', 'generation': 3, 'state': 'queued'},
+        }
+        self.backend.rollout_environment = lambda _, item: (
+            {'environment_id': 'env-a', 'state': 'needs_check', 'error_code': 'cli_timeout',
+             'cli_version': '2.1.354', 'error': '固定环境 CLI 版本 2.1.354 准备失败（安装超时）'}
+            if item['environment_id'] == 'env-a'
+            else {'environment_id': 'env-b', 'state': 'updated'}
+        )
+        self.engine.submit('install', self.request())
+        self.join()
+        if self.engine.rollout_worker:
+            self.engine.rollout_worker.join(10)
+        accounts = {row['environment_id']: row for row in self.engine.status()['account_rollout']['accounts']}
+        self.assertEqual(accounts['env-a']['state'], 'needs_check')
+        self.assertIn('2.1.354', accounts['env-a']['error'])
+        self.assertIn('安装超时', accounts['env-a']['error'])
+        self.assertEqual(accounts['env-b']['state'], 'updated')
+
+
     def test_equal_content_repository_migration_selects_new_account_source(self) -> None:
         """同内容跨仓库也展示重建，并选择新签名来源。@return None。"""
         self.fixture.build['release'] = 'ci-125-1'
@@ -1514,6 +1565,120 @@ class SystemUpdaterTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             worker.join(2)
+
+    def test_install_system_updater_bundles_cli_preload_and_imports_isolated(self) -> None:
+        """P0-2：SOURCE_FILES 必须完整包含 cli_preload 与 tui_direct_version，独立安装目录可纯净隔离导入。@return 无。"""
+        import install_system_updater
+        import subprocess
+        import sys
+        from tempfile import TemporaryDirectory
+        from source_layout import source_path
+
+        self.assertIn('orchestrator/cli_preload.py', install_system_updater.SOURCE_FILES)
+        self.assertIn('orchestrator/tui_direct_version.py', install_system_updater.SOURCE_FILES)
+        with TemporaryDirectory() as isolated:
+            source_root = Path(isolated) / 'source'
+            for relative in install_system_updater.SOURCE_FILES:
+                target = source_root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(source_path(install_system_updater.REPO, relative).read_text(encoding='utf-8'),
+                    encoding='utf-8')
+            deploy_dir = str(source_root / 'deploy/v3')
+            orch_dir = str(source_root / 'orchestrator')
+            probe = (
+                f'import sys; sys.path[:0] = [{deploy_dir!r}, {orch_dir!r}]; '
+                'import cli_preload, tui_direct_version, system_update_host, system_updater; '
+                'assert callable(cli_preload.build_direct_versions_probe_script)'
+            )
+            proc = subprocess.run([sys.executable, '-I', '-c', probe], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_full_stop_aborts_before_block_when_any_managed_node_not_prepared(self) -> None:
+        """P1-2：兼容全停升级透传 include_disabled=True，任一受管节点非 prepared（含镜像失败/不可达）均在 block() 前中止零停服。@return 无。"""
+        for node_case in (
+            {'node_id': 2, 'name': 'us-node', 'phase': 'failed',
+             'preparation': {'state': 'failed', 'phase': 'failed', 'reason': '节点目标镜像准备未完成'}},
+            {'node_id': 3, 'name': 'jp-node', 'phase': 'waiting',
+             'preparation': {'state': 'preparing', 'phase': 'waiting', 'reason': 'SSH 连接超时'}},
+        ):
+            self.backend.calls.clear()
+            captured_kwargs: dict = {}
+
+            def fake_prefetch(operation, selected, save, cancelled, *, emit=None, include_disabled=False):
+                captured_kwargs['include_disabled'] = include_disabled
+                operation['cluster_nodes'] = {
+                    'nodes': [
+                        {'node_id': 1, 'name': 'empty-node', 'phase': 'waiting',
+                         'preparation': {'state': 'preparing', 'phase': 'waiting', 'reason': '节点尚未安装原组件'}},
+                        node_case,
+                    ]
+                }
+                save()
+
+            with patch.object(self.backend, 'prefetch_nodes', side_effect=fake_prefetch, create=True):
+                self.engine.submit('install', self.request())
+                state = self.join()
+            self.assertTrue(captured_kwargs.get('include_disabled'))
+            self.assertNotIn('block', self.backend.calls, f'节点状态 {node_case["phase"]} 不得进入停机 block()')
+            self.assertEqual(state['operation']['phase'], 'failed')
+            self.assertIn('已中止停机切换', state['operation']['error'])
+
+    def test_host_prefetch_nodes_detects_missing_paused_managed_node_on_full_stop(self) -> None:
+        """P1-2：兼容全停若使用历史候选镜像漏报已暂停受管节点，宿主按只读中央库补齐失败项阻断停机。@return 无。"""
+        import sqlite3
+        import system_update_host
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            data = root / 'data'
+            bench = data / 'bench'
+            bench.mkdir(parents=True)
+            state_root = root / 'state'
+            (state_root / 'operations/op-legacy').mkdir(parents=True)
+            db = sqlite3.connect(bench / 'db.sqlite')
+            db.execute('CREATE TABLE cluster_nodes(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, enabled INTEGER, deleted_at REAL, preparation_json TEXT)')
+            db.execute("INSERT INTO cluster_nodes VALUES(1, 'en-node', 'ssh', 1, NULL, '{\"release\":\"v1\"}')")
+            db.execute("INSERT INTO cluster_nodes VALUES(2, 'paused-node', 'ssh', 0, NULL, '{\"release\":\"v1\"}')")
+            db.commit()
+            db.close()
+
+            host = system_update_host.HostDeployment.__new__(system_update_host.HostDeployment)
+            host.data = data
+            host.root = state_root
+            host.policy = {'deployment': 'dep'}
+            fake_image = {'Id': 'sha256:' + 'a' * 64, 'Config': {'Labels': {'vibebench.node-image-prefetch': '1'}}}
+            host.verify_images = lambda sel: {'control': fake_image}
+            operation = {'operation_id': 'op-legacy', 'epoch': 'ep-1', 'target_release': 'v2'}
+            selected = {'selection': {'control': {'release': 'v2', 'reference': 'c:v2'}, 'account': {'release': 'v2', 'reference': 'a:v2'}}}
+            # 模拟历史候选镜像忽略 include_disabled，只返回启用的 node 1。
+            legacy_receipt = json.dumps({
+                'operation_id': 'op-legacy', 'epoch': 'ep-1', 'target_release': 'v2',
+                'nodes': [{'node_id': 1, 'name': 'en-node', 'phase': 'prepared', 'running': False, 'preparation': {'state': 'prepared'}}],
+            }).encode()
+
+            class FakeProc:
+                returncode = 0
+                stderr = None
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def communicate(self, input=None, timeout=None):
+                    return legacy_receipt, b''
+
+            with patch.object(system_update_host.subprocess, 'Popen', return_value=FakeProc()):
+                host.prefetch_nodes(operation, selected, lambda: None, lambda: False, include_disabled=True)
+
+            nodes_by_id = {item['node_id']: item for item in operation['cluster_nodes']['nodes']}
+            self.assertEqual(set(nodes_by_id), {1, 2})
+            self.assertEqual(nodes_by_id[1]['phase'], 'prepared')
+            self.assertEqual(nodes_by_id[2]['phase'], 'failed')
+            self.assertEqual(operation['cluster_nodes']['phase'], 'partial')
+            self.assertIn('未覆盖', nodes_by_id[2]['preparation']['reason'])
 
 
 if __name__ == '__main__':

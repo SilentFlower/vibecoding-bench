@@ -54,6 +54,7 @@ SOURCE_FILES += ('orchestrator/cli_telemetry_policy.py',)
 SOURCE_FILES += ('orchestrator/agy_auth.py', 'orchestrator/agy_kernel_release.py')
 SOURCE_FILES += ('deploy/v3/system_update_stopped_host.py', 'deploy/v3/stopped_node_observation.py')
 SOURCE_FILES += ('deploy/v3/system_update_download.py',)
+SOURCE_FILES += ('orchestrator/cli_preload.py', 'orchestrator/tui_direct_version.py')
 
 
 def prepare_installation(env: Path, release_dir: Path, root: Path, public_key: str, *, apply: bool = False,

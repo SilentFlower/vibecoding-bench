@@ -519,6 +519,8 @@ class SystemUpdater:
                     if result.get('environment_id') != item['environment_id'] or state not in ('updated', 'stopped', 'waiting', 'needs_check'):
                         raise ValueError('账号更新回执无效')
                     error = {'waiting': '账号仍有活动或维护占用', 'needs_check': '账号归属或重建结果待核对'}.get(state)
+                    if state == 'needs_check' and isinstance(result.get('error'), str) and result['error'].strip():
+                        error = result['error'].strip()[:160]
                     if state == 'waiting' and 'tui_receipt' in (result.get('wait_reason'), item.get('wait_reason')):
                         wait_reason, error = 'tui_receipt', '等待原 V2 工具轮或账号活动收口，随后自动续办'
                 except Exception:
@@ -969,14 +971,23 @@ class SystemUpdater:
 
                 try:
                     prefetch_nodes(operation, selected, lambda: self._record(operation),
-                        lambda: self._cancelled(operation), emit=emit_sync_node)
+                        lambda: self._cancelled(operation), emit=emit_sync_node, include_disabled=True)
                 except TypeError as error:
-                    if 'emit' not in str(error):
+                    if 'emit' not in str(error) and 'include_disabled' not in str(error):
                         raise
                     prefetch_nodes(operation, selected, lambda: self._record(operation), lambda: self._cancelled(operation))
                 if self._cancelled(operation):
                     self._finish(operation, 'cancelled')
                     return
+                # 兼容全停升级必须在 block() 之前确认全部受管节点材料（镜像与 CLI）均已就绪，任一失败或不可达直接中止零停服。
+                for peer in (operation.get('cluster_nodes') or {}).get('nodes') or ():
+                    prep = peer.get('preparation') or {}
+                    if prep.get('reason') == '节点尚未安装原组件':
+                        continue
+                    if peer.get('phase') != 'prepared':
+                        node_label = peer.get('name') or f"节点 {peer.get('node_id')}"
+                        reason_text = prep.get('reason') or f"目标材料准备未完成（{peer.get('phase')}）"
+                        raise ValueError(f'节点 {node_label} {reason_text}，已中止停机切换')
             descriptor = self._acquire_update_storage()
             capture_args = (operation['original'], True) if central_only else (operation['original'],)
             capture_options = {'control_only': True} if rolling else {}
