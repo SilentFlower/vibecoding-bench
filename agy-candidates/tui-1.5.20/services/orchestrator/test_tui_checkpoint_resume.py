@@ -1,4 +1,5 @@
 """在断网的合成原生库上回放 AstrBot 追问、停放工具和受管安装。"""
+import base64
 from contextlib import closing
 from copy import deepcopy
 import hashlib
@@ -769,6 +770,104 @@ class CheckpointTests(TestCase):
         self.assertEqual(abandoned_events[0][0], 'rejected')
         self.assertTrue(abandoned_events[0][1].get('before_send'))
         self.assertEqual(abandoned_events[0][1].get('code'), 'agy_tui_history_cancelled')
+
+    def test_hot_continuation_whitespace_only_reply_fails_with_tool_history_ready_and_allows_empty_suggestion(self):
+        """Messages 与 Gemini 热续轮仅返回空白正文时均在写 ready 检查点前按 unverified_empty_output 失败并签发 tool_history_ready；合法建议轮放行 STOP。@return 无。"""
+        owner = self.owner
+        head = [{'role': 'user', 'parts': [{'text': '读取'}]}]
+        pending = [*head, {'role': 'model', 'parts': [{'functionCall': CALL}]}, REPLY]
+        orig_resume = FixtureActor.resume_tools
+
+        def whitespace_resume(actor, results, until, cancelled, *, on_delivered, **options):
+            answer = orig_resume(actor, results, until, cancelled, on_delivered=on_delivered, **options)
+            answer['text'] = '   \n\t  '
+            return answer
+
+        for messages_mode, session_key in ((True, self.session), (False, 'c' * 64)):
+            parent = self._submission(head, tools=True, messages=messages_mode)
+            parent['client_session'] = session_key
+            source = parent['request_id']
+            child = self._submission(pending, tools=True, messages=messages_mode)
+            child['client_session'] = session_key
+            child_id = child['request_id']
+            child.update(previous_tool_attempt=source, previous_tool_revision=self.revision,
+                         credential_snapshot=deepcopy(parent['credential_snapshot']))
+            control = dict(request_id=str(uuid4()), previous_request_id=source, api_token_id=3,
+                           body=deepcopy(child['body']))
+            emit = owner.emit
+
+            def on_event(kind, req=None, **data):
+                emit(kind, req, **data)
+                if req == source and data.get('event', {}).get('native_tool_pending'):
+                    owner.finish_tools(control, Event())
+                    owner.submit(child)
+
+            with (patch.object(FixtureActor, 'resume_tools', whitespace_resume),
+                  patch.object(owner, 'emit', on_event),
+                  patch.object(tui_supervisor, 'MCP_HOT_WAIT_SECONDS', 150)):
+                owner.submit(parent)
+                with owner.condition:
+                    self.assertTrue(owner.condition.wait_for(lambda: child_id in owner.finished, timeout=5))
+
+            events = []
+            while not self.events.empty():
+                events.append(self.events.get_nowait())
+            child_events = [(kind, data) for kind, req, data in events if req == child_id]
+            native_types = [data['event']['type'] for kind, data in child_events if kind == 'native_event']
+            self.assertIn('tool_results_delivered', native_types)
+            self.assertNotIn('completed', native_types)
+            err_events = [data['event'] for kind, data in child_events
+                          if kind == 'native_event' and data['event'].get('type') == 'error']
+            self.assertEqual(len(err_events), 1)
+            self.assertEqual(err_events[0].get('code'), 'agy_tui_unverified_answer')
+            self.assertEqual(err_events[0].get('tui_diagnostic', {}).get('error_code'), 'unverified_empty_output')
+            finalized = [data for kind, data in child_events if kind == 'job_finalized']
+            self.assertEqual(len(finalized), 1)
+            self.assertEqual(finalized[0].get('status'), 'error')
+            self.assertTrue(finalized[0].get('tool_history_ready'))
+            self.assertFalse(self.actors[-1].alive())
+            scope_id = hashlib.sha256(json.dumps([
+                owner.config['account_id'], owner.config['environment_id'],
+                owner.config['environment_generation'], 3, session_key,
+            ]).encode()).hexdigest()
+            saved = json.loads((owner.sessions / scope_id / 'session.json').read_text(encoding='utf-8'))
+            self.assertEqual(saved.get('phase'), 'empty')
+            self.assertTrue(saved.get('tool_recovery_key'))
+
+        # 合法空建议轮（auxiliary='suggestion'）输出纯空白正文仍应补全 finishReason=STOP 并正常收口。
+        orig_ask = FixtureActor.ask
+
+        def whitespace_suggestion_ask(actor, prompt, until, cancelled, *, before_write, **options):
+            answer = orig_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+            answer['text'] = '  \n'
+            return answer
+
+        suggestion = self._submission(
+            [QUESTION, {'role': 'model', 'parts': [{'text': '上一轮回复'}]},
+             {'role': 'user', 'parts': [{'text': tui_supervisor.LEGACY_SUGGESTION}]}],
+            messages=True, tools=False,
+        )
+        suggestion.pop('client_session', None)
+        suggestion_id = suggestion['request_id']
+        with patch.object(FixtureActor, 'ask', whitespace_suggestion_ask):
+            owner.submit(suggestion)
+            with owner.condition:
+                self.assertTrue(owner.condition.wait_for(lambda: suggestion_id in owner.finished, timeout=5))
+        s_events = []
+        while not self.events.empty():
+            s_events.append(self.events.get_nowait())
+        s_child = [(kind, data) for kind, req, data in s_events if req == suggestion_id]
+        s_final = [data for kind, data in s_child if kind == 'job_finalized']
+        self.assertEqual(len(s_final), 1)
+        self.assertEqual(s_final[0].get('status'), 'completed')
+        s_frames = [
+            json.loads(base64.b64decode(data['event']['data']['data_base64']))
+            for kind, data in s_child
+            if kind == 'native_event' and data['event'].get('type') == 'gemini_response'
+        ]
+        self.assertTrue(any(
+            frame.get('candidates', [{}])[0].get('finishReason') == 'STOP' for frame in s_frames
+        ))
 
     def test_compaction_auxiliary_reuses_shadow_fork_without_tools(self):
         """剥离工具的压缩轮借用原目录，收口后恢复原库和两份转录。@return 无。"""
@@ -2343,19 +2442,84 @@ class SteerAndFallbackTests(TestCase):
         self.assertEqual(str(ctx.exception), 'agy_tui_native_tool_mismatch')
         self.assertEqual(ctx.exception.diagnostic_code, 'native_tool_steer_unconsumed')
 
-        # 3. 伪造/不匹配/非 DONE 状态的额外 USER_INPUT 仍严格抛 agy_tui_turn_ownership_changed。
-        for bad_row in (
+        # 3. 合法 steer USER_INPUT 处于 PENDING/RUNNING 进行中态时保持未确认等待下一拍落盘 DONE（消除时间差误杀），
+        #    但若未切 DONE 就出现终态模型步仍严格拦为 native_tool_steer_unconsumed；
+        #    伪造正文/非法来源/错误终态/预期外额外 USER_INPUT 仍严格抛 agy_tui_turn_ownership_changed 并带细分诊断子码。
+        for inflight_status in ('PENDING', 'RUNNING'):
+            write_rows([
+                *base,
+                {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': inflight_status,
+                 'content': '<USER_REQUEST>\nchunk-1\n</USER_REQUEST>\n'},
+            ])
+            _, inflight_answer, inflight_proj, _, inflight_progress = interactive._answer(
+                home, session, -1, '读大文件', model, after_planner=1, steered_prompts=('chunk-1',),
+            )
+            self.assertIsNone(inflight_answer)
+            self.assertFalse(inflight_proj)
+            self.assertFalse(inflight_progress.steers_confirmed)
+
+            write_rows([
+                *base,
+                {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': inflight_status,
+                 'content': '<USER_REQUEST>\nchunk-1\n</USER_REQUEST>\n'},
+                {'step_index': 4, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE', 'model': model,
+                 'content': '未落盘 DONE 即抢跑回复'},
+            ])
+            with self.assertRaises(InputError) as ctx:
+                interactive._answer(home, session, -1, '读大文件', model, after_planner=1, steered_prompts=('chunk-1',))
+            self.assertEqual(str(ctx.exception), 'agy_tui_native_tool_mismatch')
+            self.assertEqual(ctx.exception.diagnostic_code, 'native_tool_steer_unconsumed')
+
+        # 追加式日志（同行先 RUNNING 后 DONE）应正常确认 steer 并交付答案。
+        write_rows([
+            *base,
+            {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'RUNNING',
+             'content': '<USER_REQUEST>\nchunk-1\n</USER_REQUEST>\n'},
             {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
-             'content': '<USER_REQUEST>\nwrong-body\n</USER_REQUEST>\n'},
-            {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'PENDING',
              'content': '<USER_REQUEST>\nchunk-1\n</USER_REQUEST>\n'},
-            {'step_index': 3, 'type': 'USER_INPUT', 'source': 'SYSTEM', 'status': 'DONE',
-             'content': '<USER_REQUEST>\nchunk-1\n</USER_REQUEST>\n'},
+            {'step_index': 4, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE', 'model': model,
+             'content': '切换 DONE 后成功'},
+        ])
+        _, transitioned, _, _, transitioned_progress = interactive._answer(
+            home, session, -1, '读大文件', model, after_planner=1, steered_prompts=('chunk-1',),
+        )
+        self.assertEqual(transitioned['text'], '切换 DONE 后成功')
+        self.assertTrue(transitioned_progress.steers_confirmed)
+
+        for bad_row, expected_steers, expected_code in (
+            (
+                {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+                 'content': '<USER_REQUEST>\nwrong-body\n</USER_REQUEST>\n'},
+                ('chunk-1',),
+                'ownership_steer_content',
+            ),
+            (
+                {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'ERROR',
+                 'content': '<USER_REQUEST>\nchunk-1\n</USER_REQUEST>\n'},
+                ('chunk-1',),
+                'ownership_steer_status',
+            ),
+            (
+                {'step_index': 3, 'type': 'USER_INPUT', 'source': 'SYSTEM', 'status': 'DONE',
+                 'content': '<USER_REQUEST>\nchunk-1\n</USER_REQUEST>\n'},
+                ('chunk-1',),
+                'ownership_steer_source',
+            ),
+            (
+                {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+                 'content': '<USER_REQUEST>\nchunk-1\n</USER_REQUEST>\n'},
+                (),
+                'ownership_unexpected_user_input',
+            ),
         ):
             write_rows([*base, bad_row])
             with self.assertRaises(InputError) as ctx:
-                interactive._answer(home, session, -1, '读大文件', model, after_planner=1, steered_prompts=('chunk-1',))
+                interactive._answer(home, session, -1, '读大文件', model, after_planner=1, steered_prompts=expected_steers)
             self.assertEqual(str(ctx.exception), 'agy_tui_turn_ownership_changed')
+            self.assertEqual(ctx.exception.diagnostic_code, expected_code)
+            diag = interactive.AttemptDiagnostics()
+            diag.failure(ctx.exception)
+            self.assertEqual(diag.facts['error_code'], expected_code)
 
         # 4. _wait() 在 steers_confirmed=False 期间禁止 _live_planner 提前流式输出；确认后立即恢复正文与 tool_start 投影（P1-2）。
         write_rows(base)

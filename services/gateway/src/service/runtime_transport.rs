@@ -1171,6 +1171,12 @@ impl PreparedTransport {
                     .get(AGY_TOOL_INPUT_REJECTION)
                     .and_then(|header| header.to_str().ok())
                 {
+                    tracing::info!(
+                        account_id = self.account_id,
+                        previous_request_id = previous,
+                        rejection_code = code,
+                        "AGY工具回填被远端输入校验拒绝"
+                    );
                     return Err(agy_input_rejection(code));
                 }
             }

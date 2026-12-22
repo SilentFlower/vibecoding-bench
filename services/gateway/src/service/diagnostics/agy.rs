@@ -326,7 +326,12 @@ impl AgyAttemptTrace {
                 | "unverified_planner_model"
                 | "unverified_internal_tool"
                 | "unverified_empty_output"
-                | "unverified_planner_shape"),
+                | "unverified_planner_shape"
+                | "ownership_unexpected_user_input"
+                | "ownership_steer_source"
+                | "ownership_steer_content"
+                | "ownership_steer_status"
+                | "ownership_after_cancel"),
             ) => (Some(code), None),
             _ => (None, None),
         };
@@ -2404,6 +2409,11 @@ mod tests {
             "native_tool_steer_timeout",
             "native_tool_steer_failed",
             "native_tool_steer_unconsumed",
+            "ownership_unexpected_user_input",
+            "ownership_steer_source",
+            "ownership_steer_content",
+            "ownership_steer_status",
+            "ownership_after_cancel",
         ] {
             let (mut err_obs, _, _) = fixture_protocol(Some("anthropic_messages")).await;
             let err_event = json!({

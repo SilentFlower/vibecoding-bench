@@ -1812,6 +1812,33 @@ impl AccountService {
         result
     }
 
+    /// 在已持有账号凭据锁的前提下清理 `usage_data.platform_quota` 中的历史资格/条款停用提示。
+    /// @param id 目标账号 ID。
+    /// @return 清理完成。
+    async fn clear_agy_eligibility_locked(&self, id: i64) -> Result<(), AppError> {
+        let current = self.store.get_by_id(id).await?;
+        let has_notice = current.is_antigravity()
+            && current.usage_data["platform_quota"]
+                .as_object()
+                .is_some_and(|snapshot| {
+                    snapshot.contains_key("eligibility_error")
+                        || snapshot.contains_key("validation_url")
+                        || snapshot.contains_key("eligibility_checked_at_ms")
+                });
+        if !has_notice {
+            return Ok(());
+        }
+        let mut usage = current.usage_data.clone();
+        if let Some(snapshot) = usage
+            .get_mut("platform_quota")
+            .and_then(Value::as_object_mut)
+        {
+            clear_agy_eligibility_failure(snapshot);
+            self.store.update_usage(id, &usage.to_string()).await?;
+        }
+        Ok(())
+    }
+
     /// 人工重新启用 AGY 账号时清理 `usage_data.platform_quota` 中的历史资格/条款停用提示。
     /// @param id 目标账号 ID。
     /// @return 清理完成。
@@ -1829,19 +1856,7 @@ impl AccountService {
             return Ok(());
         }
         let (key, owner) = self.acquire_oauth_credential_lock(id).await?;
-        let result = async {
-            let current = self.store.get_by_id(id).await?;
-            let mut usage = current.usage_data.clone();
-            if let Some(snapshot) = usage
-                .get_mut("platform_quota")
-                .and_then(Value::as_object_mut)
-            {
-                clear_agy_eligibility_failure(snapshot);
-                self.store.update_usage(id, &usage.to_string()).await?;
-            }
-            Ok(())
-        }
-        .await;
+        let result = self.clear_agy_eligibility_locked(id).await;
         self.cache.release_lock(&key, &owner).await;
         result
     }
@@ -2305,7 +2320,19 @@ impl AccountService {
         }
         if fields.contains_key("status") {
             let status_changed = current.status != candidate.status;
-            self.store.update_status(id, candidate.status).await?;
+            if candidate.status == AccountStatus::Active {
+                // 编辑界面切换为 active 时与独立启用按钮保持一致：清空 disable_reason、限流时间与历史资格停用提示。
+                self.store.enable_account(id).await?;
+                if let Err(error) = self.clear_agy_eligibility_locked(id).await {
+                    tracing::warn!(
+                        account_id = id,
+                        %error,
+                        "AGY 账号编辑启用后清理历史资格或条款停用提示失败"
+                    );
+                }
+            } else {
+                self.store.update_status(id, candidate.status).await?;
+            }
             *preparation_changed |= status_changed;
         }
         self.store.get_by_id(id).await
@@ -2834,6 +2861,82 @@ mod eligibility_tests {
         assert!(
             after_enable.usage_data["platform_quota"]
                 .get("eligibility_error")
+                .is_none()
+        );
+    }
+
+    /// 核对通过编辑接口将 AGY 账号状态切回 `active` 时，一并清空残留的 `disable_reason`、限流时间与历史资格停用提示。@return 无。
+    #[tokio::test]
+    async fn update_agy_fields_activating_account_clears_disable_reason_and_eligibility() {
+        use crate::model::account::AccountStatus;
+
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate(&pool, "sqlite").await.unwrap();
+        let store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+        let settings = Arc::new(SettingsStore::new(pool));
+        let svc = AccountService::new(store.clone(), Arc::new(MemoryStore::new()), settings);
+
+        let mut account: Account = from_value(json!({
+            "id": 0,
+            "name": "agy-edit-enable",
+            "email": "agy-edit-enable@example.com",
+            "platform": "antigravity",
+            "auth_type": "oauth",
+            "status": "active",
+            "access_token": "synthetic-at",
+            "refresh_token": "synthetic-rt",
+            "device_id": "synthetic-device",
+            "canonical_env": {},
+            "canonical_prompt_env": {},
+            "canonical_process": {},
+            "billing_mode": "strip",
+            "concurrency": 2,
+            "priority": 100,
+            "created_at": "2026-11-21T00:00:00Z",
+            "updated_at": "2026-11-21T00:00:00Z"
+        }))
+        .unwrap();
+        account.usage_data = json!({
+            "platform": "antigravity",
+            "platform_quota": {
+                "status": "ok",
+                "eligibility_error": AGY_ELIGIBILITY_ERROR_MESSAGE,
+                "validation_url": "https://accounts.google.com/v3/signin/continue?plt=EDIT",
+                "eligibility_checked_at_ms": 1_700_000_000_000_i64
+            }
+        });
+        store.create(&mut account).await.unwrap();
+        store
+            .disable_account(
+                account.id,
+                AccountStatus::Disabled,
+                "账号无 Antigravity 使用资格",
+                Some(Utc::now() + TimeDelta::hours(1)),
+            )
+            .await
+            .unwrap();
+
+        let updated = svc
+            .update_agy_fields(account.id, &json!({"status": "active"}))
+            .await
+            .unwrap();
+        assert_eq!(updated.status, AccountStatus::Active);
+        assert!(updated.disable_reason.is_empty());
+        assert!(updated.rate_limited_at.is_none());
+        assert!(updated.rate_limit_reset_at.is_none());
+        assert!(
+            updated.usage_data["platform_quota"]
+                .get("eligibility_error")
+                .is_none()
+        );
+        assert!(
+            updated.usage_data["platform_quota"]
+                .get("validation_url")
                 .is_none()
         );
     }

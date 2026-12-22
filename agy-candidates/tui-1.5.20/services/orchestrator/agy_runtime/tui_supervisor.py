@@ -2712,11 +2712,19 @@ class TuiSupervisor:
                 except Exception:
                     retire('cancelled' if cancelled.is_set() else 'error')
                     raise
+            text = ''.join(projected) + answer['text']
+            stops = current['generation_config'].get('stopSequences', [])
+            hits = [(start + len(word), index, start) for index, word in enumerate(stops) if (start := text.find(word)) >= 0]
+            if not cancelled.is_set() and not hits and not text.strip() and not answer.get('empty_suggestion'):
+                if current.get('allow_empty_suggestion'):
+                    answer['empty_suggestion'] = True
+                else:
+                    # 原厂若仅输出空白正文且无合法空建议终态，网关会判为响应提前结束 502；
+                    # 在写 ready 检查点前按 unverified_empty_output 失败收口并关闭进程，
+                    # 使热续与冷恢复工具轮统一签发 tool_history_ready 恢复证明，避免回执锁死在 failed(409)。
+                    raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_empty_output')
             if scoped and not cancelled.is_set():
                 contents = read_input(current)
-                text = ''.join(projected) + answer['text']
-                stops = current['generation_config'].get('stopSequences', [])
-                hits = [(start + len(word), index, start) for index, word in enumerate(stops) if (start := text.find(word)) >= 0]
                 last = {'role':'model', 'parts':[{'text':text[:min(hits)[2]] if hits else text}]}
                 # 热续轮已按相同摘要核对原前缀，首轮只需保留原长度来定位增量。
                 # 历史段先落盘。小检查点原子引用完整数据，磁盘 I/O 不占据其他会话的调度锁。
@@ -2848,9 +2856,9 @@ class TuiSupervisor:
             closed_tool_cancel = (actor and not actor.alive() and current is value and value['tool_definitions']
                                   and cancelled.is_set() and not timeout_cancelled
                                   and isinstance(error, InputError) and str(error) == 'request_cancelled')
-            recoverable_tool = (actor and not actor.alive() and not waiting_tools and current['messages_history']
+            recoverable_tool = (actor and not actor.alive() and not waiting_tools
                                 and (current.get('tool_results_delivered')
-                                     or current is value and value.get('cold_tool_receipt'))
+                                     or current['messages_history'] and current is value and value.get('cold_tool_receipt'))
                                 and not isinstance(error, interactive.ModelInputError))
             # 1.5.20 写下本轮取消错误后，冷启动仍可能重投原轮。输入可能已写入时保留 active 待核对。
             if not may_have_submitted:

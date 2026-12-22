@@ -71,6 +71,10 @@ use websearch::{SearchRequest, SearchTurn};
 
 pub(crate) const BODY_LIMIT: usize = 16 * 1024 * 1024;
 const FRAME_LIMIT: usize = 64 * 1024 * 1024;
+/// 停放工具轮历史记忆池默认上限（256 MiB），支持通过 `AGY_HISTORY_BUDGET_MIB` 在 16–1024 MiB 范围内覆盖。
+const DEFAULT_HISTORY_BUDGET_MIB: usize = 256;
+const MIN_HISTORY_BUDGET_MIB: usize = 16;
+const MAX_HISTORY_BUDGET_MIB: usize = 1024;
 const AGY_TUI_FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(120);
 /// 工具结果确认送达后等待首个真实输出（有效正文/思考/`tool_start`）的上限，防止长流预算下静默挂死。
 const AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(240);
@@ -432,6 +436,8 @@ struct ToolTurn {
     session_scope: Option<String>,
     base_session_scope: Option<String>,
     _history_bytes: Option<OwnedSemaphorePermit>,
+    /// 停放历史记忆池耗尽时走软记账停放的标记，持久化停放后撤回/收口须立即移除内存。
+    unbudgeted_history: bool,
 }
 
 /// 只采纳原发送器对同一代次和同一作业的关闭证明。
@@ -676,10 +682,18 @@ impl ContinuationClaim {
         {
             registry.replays.insert(self.receipt.key.clone(), previous);
         }
-        if let Some(key) = self.key.take()
-            && let Some(turn) = registry.turns.get_mut(&key)
-        {
-            turn.claimed = false;
+        if let Some(key) = self.key.take() {
+            let drop_unbudgeted_parked = registry.turns.get_mut(&key).is_some_and(|turn| {
+                turn.claimed = false;
+                // 仅对因 history_budget 耗尽而走软记账停放的原轮，在确认持久化停放后降级移除大块历史，
+                // 同时保留轻量 ParkedSideQuery 维持未消费前的侧路解绑资格。
+                turn.unbudgeted_history && turn.parked_batch.is_some()
+            });
+            if drop_unbudgeted_parked {
+                registry.demote_unbudgeted_parked_turn(&key);
+            } else if let Some(entry) = registry.parked_side_queries.get_mut(&key) {
+                entry.claimed = false;
+            }
         }
     }
 
@@ -701,7 +715,9 @@ impl ContinuationClaim {
 
     fn release_original_turn(&mut self) {
         if let Some(key) = self.key.take() {
-            self.service.registry().turns.remove(&key);
+            let mut registry = self.service.registry();
+            registry.turns.remove(&key);
+            registry.parked_side_queries.remove(&key);
         }
         self.previous_replay = None;
     }
@@ -794,6 +810,8 @@ impl ContinuationClaim {
 
     async fn finish_success(&mut self) {
         self.settled = true;
+        // 本轮续接已成功交付，立即释放原工具轮及可能占用的 history_budget 许可，避免普通正文收口后滞留至 3600s 到期。
+        self.release_original_turn();
         if !matches!(
             self.service
                 .receipts
@@ -916,12 +934,22 @@ impl ContinuationClaim {
                     relay_ready,
                     "AGY热续轮切换为停放并走历史接续"
                 );
-                // 先冻结这次历史接续的预算，再由原作业确认停放。普通回填无需预留历史容量。
-                turn._history_bytes = Some(self.service.reserve_history(
+                // 续轮客户端已经到达并即将消费原工具轮，优先软记账不阻塞 tuiPark，
+                // 避免全局停放预算被其他长驻停放会话占满时将正在接续的请求硬拒 503 并让原热进程空等 150s。
+                match self.service.reserve_history(
                     &turn.contents,
                     turn.runtime_contents.as_ref(),
                     turn.pending_tool_bytes,
-                )?);
+                ) {
+                    Ok(permit) => {
+                        turn._history_bytes = Some(permit);
+                        turn.unbudgeted_history = false;
+                    }
+                    Err(_) => {
+                        turn._history_bytes = None;
+                        turn.unbudgeted_history = true;
+                    }
+                }
                 turn.mode = AgyToolContinuationMode::History;
             }
             self.mode = turn.mode;
@@ -1247,9 +1275,21 @@ fn ensure_generation_time(deadline: Instant) -> Result<(), AppError> {
     Ok(())
 }
 
+/// 无预算许可的已停放工具轮释放大块历史正文后保留的轻量侧路解绑元数据（不含历史或传输载荷）。
+struct ParkedSideQuery {
+    token_id: i64,
+    session_scope: Option<String>,
+    base_session_scope: Option<String>,
+    deadline: Instant,
+    parked_batch: String,
+    claimed: bool,
+    cutover: Option<InferenceCutover>,
+}
+
 #[derive(Default)]
 struct ToolRegistry {
     turns: HashMap<String, ToolTurn>,
+    parked_side_queries: HashMap<String, ParkedSideQuery>,
     replays: HashMap<String, Arc<ToolReplay>>,
 }
 
@@ -1263,6 +1303,35 @@ impl ToolRegistry {
             self.replays.remove(key);
         }
     }
+
+    /// 移除无预算许可的已停放原工具轮以释放大块历史载荷，仅保留轻量元数据供侧路查询解绑核对。
+    /// @param source 原工具轮的请求 ID 键。
+    /// @return 无。
+    fn demote_unbudgeted_parked_turn(&mut self, source: &str) {
+        let Some(turn) = self.turns.remove(source) else {
+            return;
+        };
+        if let Some(parked_batch) = turn.parked_batch
+            && turn.deadline > Instant::now()
+            && !turn
+                .cutover
+                .as_ref()
+                .is_some_and(InferenceCutover::is_cancelled)
+        {
+            self.parked_side_queries.insert(
+                source.to_owned(),
+                ParkedSideQuery {
+                    token_id: turn.token_id,
+                    session_scope: turn.session_scope,
+                    base_session_scope: turn.base_session_scope,
+                    deadline: turn.deadline,
+                    parked_batch,
+                    claimed: false,
+                    cutover: turn.cutover,
+                },
+            );
+        }
+    }
 }
 
 /// 每个应用独立持有工具归属和已受理的响应。
@@ -1274,6 +1343,21 @@ pub struct GeminiService {
     recovery_budget: Arc<Semaphore>,
     receipts: ReceiptStore,
     usage_store: Arc<UsageStore>,
+}
+
+/// 解析 AGY 历史停放内存预算（字节）；非法值或越界值回退至默认 256 MiB，避免异常配置引发 OOM。
+/// @return `history_budget` 信号量初始许可字节数。
+fn history_budget_bytes() -> usize {
+    parse_history_budget_mib(std::env::var("AGY_HISTORY_BUDGET_MIB").ok().as_deref()) * 1024 * 1024
+}
+
+/// 校验并归一化 `AGY_HISTORY_BUDGET_MIB` 数值配置。
+/// @param raw 环境变量原始字符串（可选）。
+/// @return 合法范围内的 MiB 预算；缺失、无法解析或越界时返回 `DEFAULT_HISTORY_BUDGET_MIB`。
+fn parse_history_budget_mib(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&mib| (MIN_HISTORY_BUDGET_MIB..=MAX_HISTORY_BUDGET_MIB).contains(&mib))
+        .unwrap_or(DEFAULT_HISTORY_BUDGET_MIB)
 }
 
 impl GeminiService {
@@ -1292,7 +1376,7 @@ impl GeminiService {
             registry: Mutex::default(),
             replay_budget: Arc::new(Semaphore::new(FRAME_LIMIT)),
             receipt_budget: Arc::new(Semaphore::new(FRAME_LIMIT)),
-            history_budget: Arc::new(Semaphore::new(FRAME_LIMIT)),
+            history_budget: Arc::new(Semaphore::new(history_budget_bytes())),
             recovery_budget: Arc::new(Semaphore::new(FRAME_LIMIT)),
             receipts: ReceiptStore(pool),
             usage_store,
@@ -1351,6 +1435,19 @@ impl GeminiService {
             && turn.deadline > now
     }
 
+    fn waiting_parked_side_query_matches(
+        entry: &ParkedSideQuery,
+        token_id: i64,
+        scope: &str,
+        now: Instant,
+    ) -> bool {
+        entry.token_id == token_id
+            && (entry.session_scope.as_deref() == Some(scope)
+                || entry.base_session_scope.as_deref() == Some(scope))
+            && !entry.claimed
+            && entry.deadline > now
+    }
+
     async fn has_waiting_tool_turn(&self, token_id: i64, scope: &str) -> bool {
         let parked = {
             let now = Instant::now();
@@ -1366,6 +1463,11 @@ impl GeminiService {
                     }
                 }
             }
+            for (source, entry) in &registry.parked_side_queries {
+                if Self::waiting_parked_side_query_matches(entry, token_id, scope, now) {
+                    parked.push((source.clone(), entry.parked_batch.clone()));
+                }
+            }
             parked
         };
         for (source, batch) in parked {
@@ -1375,12 +1477,18 @@ impl GeminiService {
                 .parked_waiting(&batch, &source)
                 .await
                 .unwrap_or(false)
-                && self.registry().turns.get(&source).is_some_and(|turn| {
-                    Self::waiting_tool_turn_matches(turn, token_id, scope, Instant::now())
-                        && turn.parked_batch.as_deref() == Some(batch.as_str())
-                })
             {
-                return true;
+                let now = Instant::now();
+                let registry = self.registry();
+                if registry.turns.get(&source).is_some_and(|turn| {
+                    Self::waiting_tool_turn_matches(turn, token_id, scope, now)
+                        && turn.parked_batch.as_deref() == Some(batch.as_str())
+                }) || registry.parked_side_queries.get(&source).is_some_and(|entry| {
+                    Self::waiting_parked_side_query_matches(entry, token_id, scope, now)
+                        && entry.parked_batch == batch
+                }) {
+                    return true;
+                }
             }
         }
         false
@@ -1421,6 +1529,12 @@ impl GeminiService {
         let mut registry = self.registry();
         registry.turns.retain(|_, turn| {
             !turn
+                .cutover
+                .as_ref()
+                .is_some_and(InferenceCutover::is_cancelled)
+        });
+        registry.parked_side_queries.retain(|_, entry| {
+            !entry
                 .cutover
                 .as_ref()
                 .is_some_and(InferenceCutover::is_cancelled)
@@ -4226,6 +4340,14 @@ impl GeminiService {
                 // 同一原回执的冷续轮也沿认领收口。准备失败可归还认领，独立历史分支保留原轮。
                 turn.claimed = true;
                 Some(receipt.source.clone())
+            } else if fresh_batch.is_none()
+                && let Some(entry) = registry.parked_side_queries.get_mut(&receipt.source)
+                && entry.parked_batch == receipt.key
+                && entry.session_scope.as_deref() == explicit_session
+            {
+                // 无预算停放轮降级为轻量侧路元数据时同样参与认领与撤回对称收口。
+                entry.claimed = true;
+                Some(receipt.source.clone())
             } else {
                 None
             };
@@ -4877,9 +4999,21 @@ async fn execute(
                         continue;
                     }
                     Err(AppError::AgyTuiSession {
-                        reason: AGY_TUI_HISTORY_MISMATCH | AGY_TUI_SESSION_MODEL_CHANGED,
+                        reason: reason @ (AGY_TUI_HISTORY_MISMATCH | AGY_TUI_SESSION_MODEL_CHANGED),
                         ..
                     }) if claim.receipt.scope.starts_with("tui:") && paired_tool_history(&body) => {
+                        tracing::info!(
+                            account_id = current.id,
+                            request_id = %http_request_id,
+                            protocol = if matches!(protocol, ResponseProtocol::Messages) {
+                                "messages"
+                            } else {
+                                "gemini"
+                            },
+                            model = %resolved_model,
+                            reason,
+                            "AGY热续轮命中历史或模型冲突，降级独立历史分叉"
+                        );
                         // 保留同一批次的重读及发送权。原控制调用已拒绝回填，独立执行只用客户端历史。
                         claim.independent_history = true;
                         claim.runtime_contents = None;
@@ -5700,6 +5834,7 @@ async fn execute(
         first_output_deadline,
         delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: false,
+        terminal_observed: false,
     };
     let response_model = model.requested.clone();
     let base_session_scope = session.agy_base_scope(token.id);
@@ -6291,6 +6426,7 @@ async fn messages_tool_start_precedes_the_confirmed_batch() {
         first_output_deadline: Some(deadline),
         delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: false,
+        terminal_observed: false,
     };
     let early = json!({(messages::TOOL_START):{"id":"first","name":"lookup"}});
     let complete = json!({"candidates":[{"content":{"parts":[
@@ -7069,7 +7205,9 @@ async fn verify_tui_park(scenario: &str) {
     // 只让活跃读者提前订阅，其余场景等工具轮完成后再从缓存读取。
     let reader = (scenario == "reader").then(|| replay.read());
     if scenario == "no_budget" {
-        service.history_budget.forget_permits(FRAME_LIMIT);
+        service
+            .history_budget
+            .forget_permits(service.history_budget.available_permits());
     }
     let mut output = GeminiOutput {
         primary: detached.then_some(primary),
@@ -7078,6 +7216,7 @@ async fn verify_tui_park(scenario: &str) {
         first_output_deadline: None,
         delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: false,
+        terminal_observed: false,
     };
     drive(
         upstream,
@@ -7300,6 +7439,7 @@ async fn verify_tui_park(scenario: &str) {
             first_output_deadline: None,
             delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
             first_output_ready: false,
+            terminal_observed: false,
         };
         drive(
             upstream,
@@ -7678,6 +7818,7 @@ struct GeminiOutput {
     first_output_deadline: Option<Instant>,
     delivered_first_output_timeout: Duration,
     first_output_ready: bool,
+    terminal_observed: bool,
 }
 
 impl GeminiOutput {
@@ -7738,6 +7879,12 @@ impl GeminiOutput {
         }
     }
 
+    /// 判断本轮输出是否已交付至少一条可公开首帧或原生终态帧（`finishReason`/`blockReason`）。
+    /// @return 为真表示主连接与重放流均可正常收口，不会在 `gemini_response` 触发提前结束 502。
+    fn has_deliverable_or_terminal(&self) -> bool {
+        self.first_output_ready || self.terminal_observed
+    }
+
     async fn send(&mut self, frame: Value, deadline: Instant) -> Result<bool, AppError> {
         let Some(primary) = &self.primary else {
             return Ok(false);
@@ -7748,6 +7895,7 @@ impl GeminiOutput {
         let first_ready = !self.first_output_ready && response_ready(&frame, self.protocol);
         // 有效帧进入可重读的响应后，原续轮失败也不能从头再发。
         self.first_output_ready |= first_ready;
+        self.terminal_observed |= response_terminal(&frame);
         let deadline = deadline.min(self.first_output_deadline.unwrap_or(deadline));
         if let Some(replay) = &self.replay {
             replay.push(&frame);
@@ -7840,6 +7988,7 @@ async fn replay_reader_keeps_the_original_output_alive_after_disconnect() {
         first_output_deadline: None,
         delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: false,
+        terminal_observed: false,
     };
     assert!(!output.detached_without_readers());
     let mut reader = Box::pin(replay.read());
@@ -8189,6 +8338,7 @@ async fn delivered_first_output_deadline_caps_long_stream_and_allows_live_output
         first_output_deadline: None,
         delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: false,
+        terminal_observed: false,
     };
     let initial_deadline = started + AGY_TUI_FIRST_OUTPUT_TIMEOUT;
     output.set_first_output_deadline(Some(initial_deadline));
@@ -8496,6 +8646,7 @@ async fn tui_delivered_first_output_timeout_cancels_settles_retry_and_unlocks_re
             parked_batch: None,
             base_session_scope: None,
             _history_bytes: None,
+            unbudgeted_history: false,
         },
     );
 
@@ -8533,6 +8684,7 @@ async fn tui_delivered_first_output_timeout_cancels_settles_retry_and_unlocks_re
         // 缩短送达后首输出窗口至 80ms 以快速验证 1800s 长流下按送达截止提前收口。
         delivered_first_output_timeout: Duration::from_millis(80),
         first_output_ready: false,
+        terminal_observed: false,
     };
     let upstream = reqwest::Client::new()
         .get(format!("{endpoint}/stream"))
@@ -8936,6 +9088,7 @@ async fn tui_delivered_real_output_clears_deadline_and_continues_long_stream() {
             parked_batch: None,
             base_session_scope: None,
             _history_bytes: None,
+            unbudgeted_history: false,
         },
     );
 
@@ -8970,6 +9123,7 @@ async fn tui_delivered_real_output_clears_deadline_and_continues_long_stream() {
         first_output_deadline: Some(started + AGY_TUI_FIRST_OUTPUT_TIMEOUT),
         delivered_first_output_timeout: Duration::from_millis(80),
         first_output_ready: false,
+        terminal_observed: false,
     };
     let upstream = reqwest::Client::new()
         .get(format!("{endpoint}/stream"))
@@ -9327,6 +9481,7 @@ async fn tui_hot_continuation_native_tool_mismatch_orphans_and_recovers_via_hist
                 parked_batch: None,
                 base_session_scope: None,
                 _history_bytes: None,
+                unbudgeted_history: false,
             },
         );
 
@@ -9361,6 +9516,7 @@ async fn tui_hot_continuation_native_tool_mismatch_orphans_and_recovers_via_hist
             first_output_deadline: Some(started + AGY_TUI_FIRST_OUTPUT_TIMEOUT),
             delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
             first_output_ready: false,
+            terminal_observed: false,
         };
         let upstream = reqwest::Client::new()
             .get(format!(
@@ -9929,6 +10085,7 @@ async fn tui_hot_continuation_system_update_cutover_orphans_pre_delivery_and_pro
                 parked_batch: None,
                 base_session_scope: None,
                 _history_bytes: None,
+                unbudgeted_history: false,
             },
         );
 
@@ -9963,6 +10120,7 @@ async fn tui_hot_continuation_system_update_cutover_orphans_pre_delivery_and_pro
             first_output_deadline: Some(started + AGY_TUI_FIRST_OUTPUT_TIMEOUT),
             delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
             first_output_ready: false,
+            terminal_observed: false,
         };
         let upstream = reqwest::Client::new()
             .get(format!("{endpoint}/stream/{attempt_id}"))
@@ -10569,6 +10727,7 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
             first_output_deadline: None,
             delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
             first_output_ready: false,
+            terminal_observed: false,
         };
         let upstream = client
             .get(format!(
@@ -10719,6 +10878,7 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
         first_output_deadline: None,
         delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: false,
+        terminal_observed: false,
     };
     let upstream = client
         .get(format!(
@@ -11170,6 +11330,7 @@ async fn tui_gemini_historical_tool_followup_recovers_via_history_fork() {
             first_output_deadline: None,
             delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
             first_output_ready: false,
+            terminal_observed: false,
         };
         let upstream = client
             .get(format!("{endpoint}/fixture/{attempt}/{code}/{progress}"))
@@ -11524,6 +11685,7 @@ async fn agy_away_summary_shadow_session_forwards_header_and_records_shadow_fork
         first_output_deadline: Some(deadline),
         delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: false,
+        terminal_observed: false,
     };
     let scheduling = account_svc.begin_agy_scheduling(None, "gemini-4-neon-xhigh", true);
     let admission = acquire_admission(&account_svc, &account, deadline)
@@ -12070,6 +12232,7 @@ async fn tui_expired_hot_relay_rejection_and_conflict_fork_with_fresh_snapshot()
             first_output_deadline: None,
             delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
             first_output_ready: false,
+            terminal_observed: false,
         };
         let admission = acquire_admission(&account_svc, &account, deadline)
             .await
@@ -12389,6 +12552,7 @@ async fn tui_parked_retry_failure_and_unregistered_hot_exit_settle_orphaned() {
             first_output_deadline: None,
             delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
             first_output_ready: false,
+            terminal_observed: false,
         };
         let admission = acquire_admission(&account_svc, &account, deadline).await.unwrap();
         let scheduling = account_svc.begin_agy_scheduling(None, model, false);
@@ -13027,6 +13191,7 @@ async fn first_output_timeout_retries_wait_for_receipt_settlement() {
             first_output_deadline: None,
             delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
             first_output_ready: false,
+            terminal_observed: false,
         };
         let first_deadline = Instant::now();
         output.set_first_output_deadline(Some(first_deadline));
@@ -13217,6 +13382,7 @@ async fn restarted_waiting_receipt_closes_source_and_orphaned_recovers_without_r
         first_output_deadline: Some(Instant::now()),
         delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: false,
+        terminal_observed: false,
     };
     first.replay.set_first_output_deadline(Some(Instant::now()));
     first.replay.mark_closing();
@@ -14329,6 +14495,7 @@ async fn client_extension_followup_survives_restart_and_reassignment() {
         first_output_deadline: None,
         delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: true,
+        terminal_observed: false,
     };
     let hold = restarted.receipts.0.acquire().await.unwrap();
     let mut finish = Box::pin(output.complete(Some(&mut recovered)));
@@ -14528,6 +14695,7 @@ async fn tui_followup_all_to_extensions_recovery_preserves_frozen_options() {
         first_output_deadline: None,
         delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: true,
+        terminal_observed: false,
     };
     let hold = restarted.receipts.0.acquire().await.unwrap();
     let mut finish = Box::pin(output.complete(Some(&mut fallback)));
@@ -15541,6 +15709,7 @@ async fn tui_hot_claim_restores_the_native_args_for_client_filled_defaults() {
                 parked_batch: None,
                 base_session_scope: None,
                 _history_bytes: None,
+                unbudgeted_history: false,
             },
         );
         let Some(Continuation::Generate(_, _, claim)) = service
@@ -15670,6 +15839,7 @@ async fn side_query_tool_turn_fixture() -> (Arc<GeminiService>, ApiToken, ToolTu
         session_scope: None,
         base_session_scope: None,
         _history_bytes: None,
+        unbudgeted_history: false,
     };
     (service, token, turn, backfill)
 }
@@ -16376,6 +16546,7 @@ async fn missing_supervisor_turn_recovers_through_the_persisted_receipt() {
             parked_batch: None,
             base_session_scope: None,
             _history_bytes: None,
+            unbudgeted_history: false,
         },
     );
     let resolve = || {
@@ -18293,6 +18464,7 @@ async fn gemini_adopt_parked_source_and_text_fork_allowed_on_occupied() {
             first_output_deadline: None,
             delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
             first_output_ready: false,
+            terminal_observed: false,
         };
         drive(
             upstream,
@@ -18574,6 +18746,7 @@ async fn gemini_adopt_parked_source_and_text_fork_allowed_on_occupied() {
             first_output_deadline: None,
             delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
             first_output_ready: false,
+            terminal_observed: false,
         };
         drive(
             upstream,
@@ -18820,6 +18993,7 @@ async fn gemini_drive_auto_park_sets_parked_scope_without_client_extensions() {
         first_output_deadline: None,
         delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: false,
+        terminal_observed: false,
     };
     drive(
         upstream,
@@ -19963,11 +20137,21 @@ async fn drive(
                     }
                     return Err(AppError::BadGateway("AGY TUI 作业收口失败".into()));
                 }
-                if let Some(observer) = observation.as_mut() {
-                    observer.completed(false, &calls);
-                }
                 if let Some(frame) = stops.finish(matches!(protocol, ResponseProtocol::Messages)) {
                     output.send_observed(frame, deadline, observation.as_mut()).await?;
+                }
+                if output.primary.is_some() && !output.has_deliverable_or_terminal() {
+                    // 上游虽返回 completed，但全流未交付任何可公开内容或原生终态（如纯空白/仅用量帧）；
+                    // 拒绝调用 output.complete 写入 ToolReplay 与 success 回执，避免后续重试陷入 502 重放风暴。
+                    completed = false;
+                    if let Some(observer) = observation.as_mut() {
+                        observer.control_failed(None, false);
+                        observer.finalized(status);
+                    }
+                    return Err(AppError::BadGateway("AGY响应提前结束".into()));
+                }
+                if let Some(observer) = observation.as_mut() {
+                    observer.completed(false, &calls);
                 }
                 usage_recorder.finish(true);
                 output.complete(claim.as_deref_mut()).await;
@@ -20001,7 +20185,6 @@ async fn drive(
                 {
                     observer.tool_finalized(native["status"].as_str().unwrap_or("error"));
                 } else if cutting_over
-                    && matches!(protocol, ResponseProtocol::Messages)
                     && !tui_results_delivered
                     && let Some(previous) = previous_tui_tool.filter(|_| !history_fork)
                     && tui_tool_delivery_matches(
@@ -20419,19 +20602,21 @@ async fn drive(
                 }
             }
             Some("tool_results_delivered") => {
-                if matches!(protocol, ResponseProtocol::Messages)
-                    && !tui_results_delivered
+                if !tui_results_delivered
                     && let Some(previous) = previous_tui_tool
                     && tui_tool_delivery_matches(&event, previous, location.as_ref(), snapshot.credential_generation)
                     && let Some(replay) = output.replay.as_ref()
                     && replay.mark_tool_results_delivered(&attempt_id)
                 {
-                    // 用已确认的送达开流，保留实际首输出语义并将首真实输出窗口收紧为有界 240 秒。
                     tui_results_delivered = true;
                     if let Some(observer) = observation.as_mut() {
                         observer.agy_tui_progress("tool_results_delivered");
                     }
-                    if streaming && !output.first_output_ready {
+                    if matches!(protocol, ResponseProtocol::Messages)
+                        && streaming
+                        && !output.first_output_ready
+                    {
+                        // 用已确认的送达开流，保留实际首输出语义并将首真实输出窗口收紧为有界 240 秒。
                         output.send(json!({(messages::PROGRESS_PING):true}), deadline).await?;
                         // 送达开流后仍须在有界窗口内收到首个有效正文或 tool_start，
                         // 防止 30 分钟长流预算下静默挂死；收到真实首输出后由 send 清空该截止恢复完整长流。
@@ -20854,6 +21039,7 @@ async fn drive(
                             physical_closed: false,
                             parked_batch: None,
                             _history_bytes: history_bytes,
+                            unbudgeted_history: false,
                         },
                     );
                     let weak = Arc::downgrade(&service);
@@ -20861,7 +21047,9 @@ async fn drive(
                     tokio::spawn(async move {
                         sleep_until(tool_deadline).await;
                         if let Some(service) = weak.upgrade() {
-                            service.registry().turns.remove(&id);
+                            let mut registry = service.registry();
+                            registry.turns.remove(&id);
+                            registry.parked_side_queries.remove(&id);
                         }
                     });
                     for frame in pending_tool_frames.drain(..) {
@@ -20896,11 +21084,18 @@ async fn drive(
                     }
                     continue;
                 }
-                completed = true;
-                if stops.matched() { continue; }
+                if stops.matched() {
+                    completed = true;
+                    continue;
+                }
                 if let Some(frame) = stops.finish(matches!(protocol, ResponseProtocol::Messages)) {
                     output.send_observed(frame, deadline, observation.as_mut()).await?;
                 }
+                if output.primary.is_some() && !output.has_deliverable_or_terminal() {
+                    // 非 TUI 通道同理：未交付任何可公开内容或终态标记时禁止污染重放缓存与成功回执。
+                    return Err(AppError::BadGateway("AGY响应提前结束".into()));
+                }
+                completed = true;
                 output.complete(claim.as_deref_mut()).await;
             }
             Some("rejected") => {
@@ -21176,15 +21371,21 @@ async fn drive(
                         "AGY监督器主动停放工具轮，切换为历史接续"
                     );
                     turn.mode = AgyToolContinuationMode::History;
-                    if turn._history_bytes.is_none()
-                        && let Ok(permit) = service.reserve_history(
+                    if turn._history_bytes.is_none() {
+                        match service.reserve_history(
                             &turn.contents,
                             turn.runtime_contents.as_ref(),
                             turn.pending_tool_bytes,
-                        )
-                    {
-                        turn._history_bytes = Some(permit);
-                        turn.retained = true;
+                        ) {
+                            Ok(permit) => {
+                                turn._history_bytes = Some(permit);
+                                turn.retained = true;
+                                turn.unbudgeted_history = false;
+                            }
+                            Err(_) => {
+                                turn.unbudgeted_history = true;
+                            }
+                        }
                     }
                 }
                 let park_tui =
@@ -21222,6 +21423,17 @@ async fn drive(
         };
         if !recorded {
             tracing::warn!(request_id, "AGY已收口工具轮的持久回执待核对");
+        }
+        if park_tui && recorded {
+            // 若预算耗尽的软记账停放轮无人认领，立即降级移除大块历史，仅留轻量元数据维持侧路解绑。
+            let mut registry = service.registry();
+            let demote = registry
+                .turns
+                .get(request_id)
+                .is_some_and(|turn| !turn.claimed && turn.unbudgeted_history);
+            if demote {
+                registry.demote_unbudgeted_parked_turn(request_id);
+            }
         }
         if (!park_tui || recorded)
             && let Some(closure) = confirmed_history
@@ -22120,5 +22332,1226 @@ async fn pdf_media_collection_capability_gate_and_finish_no_wait_on_renderer_una
         "不应等待未关闭的 history_closed: {:?}",
         started.elapsed()
     );
+    server.abort();
+}
+
+/// 核对 `AGY_HISTORY_BUDGET_MIB` 默认 256 MiB / 边界兜底，以及预算耗尽时已到场带图后缀续轮仍软记账下发 `tuiPark` 不卡死 503。
+/// @return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn agy_history_budget_default_and_arrival_park_soft_accounting() {
+    use axum::{Router, extract::Json as AxumJson, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    assert_eq!(parse_history_budget_mib(None), 256);
+    assert_eq!(parse_history_budget_mib(Some("128")), 128);
+    assert_eq!(parse_history_budget_mib(Some("1024")), 1024);
+    assert_eq!(parse_history_budget_mib(Some("8")), 256);
+    assert_eq!(parse_history_budget_mib(Some("4096")), 256);
+    assert_eq!(parse_history_budget_mib(Some("invalid")), 256);
+
+    let (service, token, mut turn, mut backfill) = side_query_tool_turn_fixture().await;
+    // 在 functionResponse 后追加图片后缀，触发 should_park_tui_turn -> (true, Some("suffix"))。
+    backfill["contents"][2]["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}));
+    let batch = ToolBatch::read(&backfill).unwrap().unwrap();
+    let session = "d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5";
+    let active_scope = tool_scope(true, Some(session));
+    let parked_scope = receipt_scope(TUI_PARKED_SCOPE, Some(session));
+    let key = BatchKey::new(token.id, "gemini-synthetic", batch.prefix(), &batch.calls);
+    let source = "source-arrival-park-no-budget".to_string();
+    let pending = Receipt::new(
+        &key,
+        turn.account.id,
+        active_scope.clone(),
+        Some(&source),
+        vec![None],
+    );
+    assert!(service.receipts.insert(&key, &pending).await.unwrap());
+
+    let (closed_tx, closed_rx) = watch::channel(false);
+    let park_hits = Arc::new(AtomicUsize::new(0));
+    let park_hits_srv = park_hits.clone();
+    let service_srv = service.clone();
+    let source_srv = source.clone();
+    let key_exact = key.exact.clone();
+    let active_scope_srv = active_scope.clone();
+    let parked_scope_srv = parked_scope.clone();
+    let app = Router::new().route(
+        "/internal/agy/tools",
+        post(move |AxumJson(payload): AxumJson<Value>| {
+            let park_hits = park_hits_srv.clone();
+            let service = service_srv.clone();
+            let source = source_srv.clone();
+            let key_exact = key_exact.clone();
+            let active_scope = active_scope_srv.clone();
+            let parked_scope = parked_scope_srv.clone();
+            let closed_tx = closed_tx.clone();
+            async move {
+                assert_eq!(payload["body"]["tuiPark"], json!(true));
+                park_hits.fetch_add(1, Ordering::SeqCst);
+                assert!(
+                    service
+                        .receipts
+                        .source_parked(&key_exact, &source, &active_scope, &parked_scope)
+                        .await
+                        .unwrap()
+                );
+                if let Some(turn) = service.registry().turns.get_mut(&source) {
+                    turn.physical_closed = true;
+                    turn.parked_batch = Some(key_exact);
+                }
+                let _ = closed_tx.send(true);
+                axum::Json(json!({"ok": true}))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    turn.transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        turn.account.id,
+        endpoint,
+        "fixture-env".into(),
+        1,
+        false,
+    ));
+    turn.mode = AgyToolContinuationMode::Claim;
+    turn.tui_snapshot = Some(AgyAccessSnapshot {
+        account_id: turn.account.id,
+        credential_generation: 84,
+        access_token: "synthetic-valid-token".into(),
+        expires_at: runtime_transport::now_ms() as i64 + 3_600_000,
+        email: turn.account.email.clone(),
+    });
+    turn.history_closed = Some(closed_rx);
+    turn.session_scope = Some(session.into());
+    service.registry().turns.insert(source.clone(), turn);
+
+    // 人为耗尽全部 history_budget，验证续轮客户端已到达时仍软记账下发 tuiPark 并成功切换历史接续。
+    service
+        .history_budget
+        .forget_permits(service.history_budget.available_permits());
+    assert_eq!(service.history_budget.available_permits(), 0);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let Some(Continuation::Generate(_, _, mut claim)) = service
+        .continuation(
+            &token,
+            "gemini-synthetic",
+            &backfill,
+            &[],
+            Some(session),
+            ResponseProtocol::Messages,
+            false,
+            "http-arrival-park",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("应命中原热工具轮");
+    };
+    claim
+        .finish(
+            token.id,
+            ResponseProtocol::Messages,
+            &backfill,
+            &[],
+            deadline,
+            false,
+            false,
+        )
+        .await
+        .expect("预算已满时已到场续轮不应因软记账阻断 tuiPark 报 503");
+    assert!(claim.used_history);
+    assert_eq!(claim.mode, AgyToolContinuationMode::History);
+    assert_eq!(park_hits.load(Ordering::SeqCst), 1);
+    assert!(claim.receipt.scope.starts_with(TUI_PARKED_SCOPE));
+    // 1. 续轮完成发送权交接并以普通正文成功收口后，finish_success 应持久化 success 且立即释放原工具轮。
+    assert!(service.registry().turns.contains_key(&source));
+    claim
+        .begin_submission("attempt-arrival-park-1", deadline)
+        .await
+        .unwrap();
+    claim.finish_success().await;
+    assert!(
+        !service.registry().turns.contains_key(&source),
+        "普通正文成功收口后应立即释放已消费原工具轮，不得滞留至 3600s 到期"
+    );
+    assert!(
+        !service.registry().parked_side_queries.contains_key(&source),
+        "已消费原工具轮不得残留侧路解绑元数据"
+    );
+    let settled = service.receipts.find(&key).await.unwrap().unwrap();
+    assert_eq!(settled.phase, "success");
+
+    // 2. 停放池耗尽且已持久化停放回执（parked_batch=Some）后，若续轮在提交前撤回（release_preparation），
+    //    大块原工具轮应立即降级释放，仅留轻量侧路解绑元数据保留基础会话的 SideQuery 资格，
+    //    同体重试可沿持久化 TUI_PARKED_SCOPE 无缝恢复并在最终消费后清零侧路资格。
+    let (service2, token2, mut turn2, mut backfill2) = side_query_tool_turn_fixture().await;
+    let account2 = turn2.account.clone();
+    let native2 = turn2.native_model.clone();
+    backfill2["contents"][2]["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}));
+    let batch2 = ToolBatch::read(&backfill2).unwrap().unwrap();
+    let mut headers2 = HeaderMap::new();
+    headers2.insert(
+        "x-claude-code-session-id",
+        "synthetic-arrival-park-base".parse().unwrap(),
+    );
+    let base_session2 = || RequestSession::agy_messages(token2.id, &headers2, &Value::Null);
+    let session2 = base_session2()
+        .agy_compacted("预算耗尽停放压缩摘要")
+        .key()
+        .unwrap()
+        .to_owned();
+    let active_scope2 = tool_scope(true, Some(&session2));
+    let parked_scope2 = receipt_scope(TUI_PARKED_SCOPE, Some(&session2));
+    let key2 = BatchKey::new(token2.id, "gemini-synthetic", batch2.prefix(), &batch2.calls);
+    let source2 = "source-arrival-park-withdraw".to_string();
+    let pending2 = Receipt::new(
+        &key2,
+        turn2.account.id,
+        active_scope2.clone(),
+        Some(&source2),
+        vec![None],
+    );
+    assert!(service2.receipts.insert(&key2, &pending2).await.unwrap());
+    let (closed_tx2, closed_rx2) = watch::channel(false);
+    let service2_srv = service2.clone();
+    let source2_srv = source2.clone();
+    let key2_exact = key2.exact.clone();
+    let active_scope2_srv = active_scope2.clone();
+    let parked_scope2_srv = parked_scope2.clone();
+    let app2 = Router::new().route(
+        "/internal/agy/tools",
+        post(move |AxumJson(payload): AxumJson<Value>| {
+            let service2 = service2_srv.clone();
+            let source2 = source2_srv.clone();
+            let key2_exact = key2_exact.clone();
+            let active_scope2 = active_scope2_srv.clone();
+            let parked_scope2 = parked_scope2_srv.clone();
+            let closed_tx2 = closed_tx2.clone();
+            async move {
+                assert_eq!(payload["body"]["tuiPark"], json!(true));
+                assert!(
+                    service2
+                        .receipts
+                        .source_parked(&key2_exact, &source2, &active_scope2, &parked_scope2)
+                        .await
+                        .unwrap()
+                );
+                if let Some(turn) = service2.registry().turns.get_mut(&source2) {
+                    turn.physical_closed = true;
+                    turn.parked_batch = Some(key2_exact);
+                }
+                let _ = closed_tx2.send(true);
+                axum::Json(json!({"ok": true}))
+            }
+        }),
+    );
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint2 = format!("http://{}", listener2.local_addr().unwrap());
+    let server2 = tokio::spawn(async move { axum::serve(listener2, app2).await.unwrap() });
+    turn2.transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        turn2.account.id,
+        endpoint2,
+        "fixture-env".into(),
+        1,
+        false,
+    ));
+    turn2.mode = AgyToolContinuationMode::Claim;
+    turn2.tui_snapshot = Some(AgyAccessSnapshot {
+        account_id: turn2.account.id,
+        credential_generation: 84,
+        access_token: "synthetic-valid-token".into(),
+        expires_at: runtime_transport::now_ms() as i64 + 3_600_000,
+        email: turn2.account.email.clone(),
+    });
+    turn2.history_closed = Some(closed_rx2);
+    turn2.session_scope = Some(session2.clone());
+    turn2.base_session_scope = base_session2().agy_base_scope(token2.id);
+    service2.registry().turns.insert(source2.clone(), turn2);
+    service2
+        .history_budget
+        .forget_permits(service2.history_budget.available_permits());
+
+    let deadline2 = Instant::now() + Duration::from_secs(15);
+    let Some(Continuation::Generate(_, _, mut claim2)) = service2
+        .continuation(
+            &token2,
+            "gemini-synthetic",
+            &backfill2,
+            &[],
+            Some(&session2),
+            ResponseProtocol::Messages,
+            false,
+            "http-arrival-park-withdraw",
+            deadline2,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("应命中原热工具轮");
+    };
+    claim2
+        .finish(
+            token2.id,
+            ResponseProtocol::Messages,
+            &backfill2,
+            &[],
+            deadline2,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    // 模拟提交前撤回：未调用 begin_submission 直接 drop 触发 release_preparation。
+    drop(claim2);
+    assert!(
+        !service2.registry().turns.contains_key(&source2),
+        "无预算许可的已持久化停放轮在提交前撤回后必须立即释放大块历史内存"
+    );
+    assert!(
+        service2.registry().parked_side_queries.contains_key(&source2),
+        "降级后应保留轻量侧路解绑元数据直至该停放批次被消费"
+    );
+    let side2 = json!({"contents": [{"role": "user", "parts": [{"text": "提炼侧路资料"}]}]});
+    let classify2 = || {
+        service2.unbind_messages_side_query(
+            token2.id,
+            &side2,
+            ResponseProtocol::Messages,
+            base_session2(),
+            MessagesAuxiliary::None,
+        )
+    };
+    assert!(
+        classify2().await.1 == MessagesAuxiliary::SideQuery,
+        "无预算停放轮撤回后，基础公开会话的侧路单轮仍应解绑为 SideQuery"
+    );
+    let Some(Continuation::History(hkey2, hbody2, hreceipt2)) = service2
+        .continuation(
+            &token2,
+            "gemini-synthetic",
+            &backfill2,
+            &[],
+            Some(&session2),
+            ResponseProtocol::Messages,
+            false,
+            "http-arrival-park-retry",
+            deadline2,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("释放无预算内存轮后，同体重试应沿持久化 TUI_PARKED_SCOPE 回执走历史恢复");
+    };
+    let Continuation::Generate(_, _, mut retry_claim2) = service2
+        .begin_history(
+            &hkey2,
+            hbody2,
+            hreceipt2,
+            &token2,
+            &account2,
+            "gemini-synthetic",
+            &native2,
+            ResponseProtocol::Messages,
+            Some(&session2),
+            "http-arrival-park-retry",
+            deadline2,
+            None,
+            &backfill2,
+            &[],
+        )
+        .unwrap()
+    else {
+        panic!("应取得重试的历史发送权");
+    };
+    assert!(
+        classify2().await.1 == MessagesAuxiliary::None,
+        "重试认领停放轮期间侧路查询不应再解绑"
+    );
+    retry_claim2
+        .begin_submission("attempt-arrival-park-retry", deadline2)
+        .await
+        .unwrap();
+    retry_claim2.finish_success().await;
+    assert!(!service2.registry().parked_side_queries.contains_key(&source2));
+    assert_eq!(
+        service2.receipts.find(&key2).await.unwrap().unwrap().phase,
+        "success"
+    );
+    assert!(
+        classify2().await.1 == MessagesAuxiliary::None,
+        "停放轮成功消费后侧路查询应恢复常规会话归属"
+    );
+    server2.abort();
+    server.abort();
+}
+
+/// 核对上游返回 `completed` 但全流无任何可公开首帧或 `finishReason` 时，绝不调用 `output.complete` 污染 `ToolReplay`/`success`，
+/// 历史接续轮应结算为 `orphaned` 允许下一次同体重试立即重跑；含 `finishReason: STOP` 的合法空建议仍正常成功。
+/// @return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn agy_tui_empty_non_terminal_completion_does_not_poison_replay_and_allows_retry() {
+    use axum::{Router, routing::get};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use tokio::net::TcpListener;
+
+    use crate::model::api_token::{ApiToken, ApiTokenStatus};
+    use crate::store::{
+        account_store::AccountStore, db, memory::MemoryStore, settings_store::SettingsStore,
+    };
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    sqlx::query(
+        "INSERT INTO accounts(id,name,email,platform,status,token,device_id,concurrency)
+         VALUES(29,'fixture-29','fixture29@example.test','antigravity','active','','',4)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let accounts = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+    let account = accounts.get_by_id(29).await.unwrap();
+    let account_svc = Arc::new(AccountService::new(
+        accounts,
+        Arc::new(MemoryStore::new()),
+        Arc::new(SettingsStore::new(pool.clone())),
+    ));
+    let service = Arc::new(GeminiService::new(pool.clone()));
+    let token = ApiToken {
+        id: 77,
+        name: "fixture".into(),
+        token: "fixture".into(),
+        allowed_accounts: "29".into(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-4-neon";
+    let session = "e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6";
+    let revision = "b".repeat(64);
+    let session_uuid = Uuid::new_v4().to_string();
+    let worker_uuid = Uuid::new_v4().to_string();
+    let attempt_empty = Uuid::new_v4().to_string();
+    let attempt_stop = Uuid::new_v4().to_string();
+
+    let encode_frame = |frame: Value| STANDARD.encode(serde_json::to_vec(&frame).unwrap());
+    let build_ndjson = |attempt: &str, frame: Value, revision: &str| {
+        let lines = [
+            json!({
+                "type": "native_event",
+                "request_id": attempt,
+                "account_id": 29,
+                "environment_id": "env-29",
+                "environment_generation": 10,
+                "backend": "agy_tui",
+                "protocol_version": 2,
+                "source_sha256": AGY_CANDIDATE_SHA256,
+                "adapter_revision": revision,
+                "credential_generation": 91,
+                "event": {
+                    "type": "gemini_response",
+                    "native_cascade_id": session_uuid,
+                    "worker_id": worker_uuid,
+                    "data": {"data_base64": encode_frame(frame)}
+                }
+            }),
+            json!({
+                "type": "native_event",
+                "request_id": attempt,
+                "account_id": 29,
+                "environment_id": "env-29",
+                "environment_generation": 10,
+                "backend": "agy_tui",
+                "protocol_version": 2,
+                "source_sha256": AGY_CANDIDATE_SHA256,
+                "adapter_revision": revision,
+                "credential_generation": 91,
+                "event": {"type": "completed"}
+            }),
+            json!({
+                "type": "job_finalized",
+                "request_id": attempt,
+                "account_id": 29,
+                "environment_id": "env-29",
+                "environment_generation": 10,
+                "backend": "agy_tui",
+                "protocol_version": 2,
+                "source_sha256": AGY_CANDIDATE_SHA256,
+                "adapter_revision": revision,
+                "credential_generation": 91,
+                "status": "completed"
+            }),
+        ];
+        lines
+            .into_iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>()
+    };
+
+    let empty_payload = build_ndjson(
+        &attempt_empty,
+        json!({
+            "candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "   \n"}]}}],
+            "usageMetadata": {"promptTokenCount": 816159}
+        }),
+        &revision,
+    );
+    let stop_payload = build_ndjson(
+        &attempt_stop,
+        json!({
+            "candidates": [{"index": 0, "content": {"role": "model", "parts": []}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 120}
+        }),
+        &revision,
+    );
+    let app = Router::new()
+        .route("/stream/empty", get(move || {
+            let body = empty_payload.clone();
+            async move { body }
+        }))
+        .route("/stream/stop", get(move || {
+            let body = stop_payload.clone();
+            async move { body }
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        account.id,
+        base.clone(),
+        "env-29".into(),
+        10,
+        false,
+    ));
+    let snapshot = AgyAccessSnapshot {
+        account_id: account.id,
+        credential_generation: 91,
+        access_token: "synthetic-token".into(),
+        expires_at: runtime_transport::now_ms() as i64 + 3_600_000,
+        email: account.email.clone(),
+    };
+    let backfill = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "分析日志"}]},
+            {"role": "model", "parts": [{"functionCall": {"id": "call-1", "name": "Read", "args": {"path": "a.log"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "call-1", "name": "Read", "response": {"result": "ok"}}}]}
+        ]
+    });
+    let batch = ToolBatch::read(&backfill).unwrap().unwrap();
+    let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+    let parked_scope = receipt_scope(TUI_PARKED_SCOPE, Some(session));
+    let mut receipt = Receipt::new(&key, account.id, parked_scope, Some("prev-source"), vec![None]);
+    receipt.phase = "ready".into();
+    receipt.source_closed = true;
+    assert!(service.receipts.insert(&key, &receipt).await.unwrap());
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let Some(Continuation::History(history_key, body_key, persisted)) = service
+        .continuation(
+            &token,
+            model,
+            &backfill,
+            &[],
+            Some(session),
+            ResponseProtocol::Messages,
+            false,
+            "req-empty-1",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("应走停放历史接续");
+    };
+    let Continuation::Generate(_, _, mut claim) = service
+        .begin_history(
+            &history_key,
+            body_key,
+            persisted,
+            &token,
+            &account,
+            model,
+            &AgyModelId::Number(36),
+            ResponseProtocol::Messages,
+            Some(session),
+            "req-empty-1",
+            deadline,
+            None,
+            &backfill,
+            &[],
+        )
+        .unwrap()
+    else {
+        panic!("应取得历史接续发送权");
+    };
+    claim.begin_submission(&attempt_empty, deadline).await.unwrap();
+
+    // 1. 仅空白/用量且无 finishReason 的 completed 必须报 502，不得落 success 或污染 ToolReplay。
+    let upstream = reqwest::get(format!("{base}/stream/empty")).await.unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut output = GeminiOutput {
+        primary: Some(tx),
+        replay: Some(claim.replay.clone()),
+        protocol: ResponseProtocol::Messages,
+        first_output_deadline: None,
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+        first_output_ready: false,
+        terminal_observed: false,
+    };
+    let admission = acquire_admission(&account_svc, &account, deadline).await.unwrap();
+    let result = drive(
+        upstream,
+        service.clone(),
+        "req-empty-1",
+        attempt_empty.clone(),
+        Utc::now(),
+        None,
+        None,
+        true,
+        false,
+        false,
+        None,
+        token.id,
+        account.clone(),
+        RoutedModel { requested: model.into(), resolved: model.into() },
+        backfill.clone(),
+        Vec::new(),
+        None,
+        deadline,
+        admission.clone(),
+        transport.clone(),
+        account_svc.clone(),
+        snapshot.clone(),
+        None,
+        AgyModelId::Number(36),
+        AgySystemPromptPolicy::default(),
+        false,
+        false,
+        account_svc.begin_agy_scheduling(None, model, true),
+        None,
+        ResponseProtocol::Messages,
+        Some(session.into()),
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+        None,
+        Some(&mut claim),
+        &mut output,
+        stops::VisibleStops::new(&backfill).unwrap(),
+    )
+    .await;
+    let err = result.expect_err("纯空白无 finishReason 的 completed 不得成功收口");
+    assert!(matches!(err, AppError::BadGateway(ref msg) if msg == "AGY响应提前结束"));
+    output.fail(err).await;
+    while rx.recv().await.is_some() {}
+
+    let settled = service.receipts.find(&key).await.unwrap().unwrap();
+    assert_eq!(settled.phase, "orphaned", "历史接续残缺 502 应结算为 orphaned 允许重跑");
+    assert!(!claim.replay.pending());
+
+    // 紧接着的同体重试不得命中中毒 ToolReplay，而应直接重新走 Continuation::History。
+    let next = service
+        .continuation(
+            &token,
+            model,
+            &backfill,
+            &[],
+            Some(session),
+            ResponseProtocol::Messages,
+            false,
+            "req-empty-retry",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(next, Some(Continuation::History(..))),
+        "残缺 502 后重试应重新走历史恢复而非重放 502"
+    );
+
+    // 2. 带有原生终态 finishReason: STOP 的空建议帧仍应正常收口成功。
+    let Some(Continuation::History(history_key2, body_key2, persisted2)) = next else {
+        unreachable!();
+    };
+    let Continuation::Generate(_, _, mut claim2) = service
+        .begin_history(
+            &history_key2,
+            body_key2,
+            persisted2,
+            &token,
+            &account,
+            model,
+            &AgyModelId::Number(36),
+            ResponseProtocol::Messages,
+            Some(session),
+            "req-empty-retry",
+            deadline,
+            None,
+            &backfill,
+            &[],
+        )
+        .unwrap()
+    else {
+        panic!("应取得第二次历史接续发送权");
+    };
+    claim2.begin_submission(&attempt_stop, deadline).await.unwrap();
+    let upstream_stop = reqwest::get(format!("{base}/stream/stop")).await.unwrap();
+    let (tx2, mut rx2) = mpsc::channel(4);
+    let mut output2 = GeminiOutput {
+        primary: Some(tx2),
+        replay: Some(claim2.replay.clone()),
+        protocol: ResponseProtocol::Messages,
+        first_output_deadline: None,
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+        first_output_ready: false,
+        terminal_observed: false,
+    };
+    drive(
+        upstream_stop,
+        service.clone(),
+        "req-empty-retry",
+        attempt_stop,
+        Utc::now(),
+        None,
+        None,
+        true,
+        false,
+        false,
+        None,
+        token.id,
+        account.clone(),
+        RoutedModel { requested: model.into(), resolved: model.into() },
+        backfill.clone(),
+        Vec::new(),
+        None,
+        deadline,
+        admission.clone(),
+        transport,
+        account_svc.clone(),
+        snapshot.clone(),
+        None,
+        AgyModelId::Number(36),
+        AgySystemPromptPolicy::default(),
+        false,
+        false,
+        account_svc.begin_agy_scheduling(None, model, true),
+        None,
+        ResponseProtocol::Messages,
+        Some(session.into()),
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+        None,
+        Some(&mut claim2),
+        &mut output2,
+        stops::VisibleStops::new(&backfill).unwrap(),
+    )
+    .await
+    .expect("带 finishReason=STOP 的合法终态流应正常收口");
+    while rx2.recv().await.is_some() {}
+    let succeeded = service.receipts.find(&history_key2).await.unwrap().unwrap();
+    assert_eq!(succeeded.phase, "success");
+
+    // 3. 热续轮（已确认 tool_results_delivered）遇新版监督器拦截空白正文并签发 tool_history_ready=true：
+    //    网关应将其结算为 orphaned 并立即允许下一次同体重试走 Continuation::History，不落入 409 failed。
+    let session_hot = "f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1";
+    let attempt_hot = Uuid::new_v4().to_string();
+    let prev_hot_attempt = "prev-hot-attempt-1";
+    let hot_payload = [
+        json!({
+            "type": "native_event",
+            "request_id": attempt_hot,
+            "account_id": 29,
+            "environment_id": "env-29",
+            "environment_generation": 10,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": revision,
+            "credential_generation": 91,
+            "event": {
+                "type": "tool_results_delivered",
+                "previous_request_id": prev_hot_attempt,
+                "native_cascade_id": session_uuid,
+                "worker_id": worker_uuid
+            }
+        }),
+        json!({
+            "type": "native_event",
+            "request_id": attempt_hot,
+            "account_id": 29,
+            "environment_id": "env-29",
+            "environment_generation": 10,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": revision,
+            "credential_generation": 91,
+            "event": {
+                "type": "error",
+                "code": "agy_tui_unverified_answer",
+                "tui_diagnostic": {"error_code": "unverified_empty_output"}
+            }
+        }),
+        json!({
+            "type": "job_finalized",
+            "request_id": attempt_hot,
+            "account_id": 29,
+            "environment_id": "env-29",
+            "environment_generation": 10,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": revision,
+            "credential_generation": 91,
+            "status": "error",
+            "tool_history_ready": true
+        }),
+    ]
+    .into_iter()
+    .map(|line| format!("{line}\n"))
+    .collect::<String>();
+    let app_hot = Router::new().route(
+        "/stream/hot-empty",
+        get(move || {
+            let body = hot_payload.clone();
+            async move { body }
+        }),
+    );
+    let listener_hot = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_hot = format!("http://{}", listener_hot.local_addr().unwrap());
+    let server_hot = tokio::spawn(async move { axum::serve(listener_hot, app_hot).await.unwrap() });
+    let transport_hot = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        account.id,
+        base_hot.clone(),
+        "env-29".into(),
+        10,
+        false,
+    ));
+    let backfill_hot = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "热续分析日志"}]},
+            {"role": "model", "parts": [{"functionCall": {"id": "call-hot-1", "name": "Read", "args": {"path": "b.log"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "call-hot-1", "name": "Read", "response": {"result": "ok"}}}]}
+        ]
+    });
+    let batch_hot = ToolBatch::read(&backfill_hot).unwrap().unwrap();
+    let key_hot = BatchKey::new(token.id, model, batch_hot.prefix(), &batch_hot.calls);
+    let active_hot_scope = tool_scope(true, Some(session_hot));
+    let source_hot = "source-hot-empty".to_string();
+    let receipt_hot = Receipt::new(&key_hot, account.id, active_hot_scope, Some(&source_hot), vec![None]);
+    let service_hot = Arc::new(GeminiService::new(pool.clone()));
+    assert!(service_hot.receipts.insert(&key_hot, &receipt_hot).await.unwrap());
+    service_hot.registry().turns.insert(
+        source_hot.clone(),
+        ToolTurn {
+            token_id: token.id,
+            derived_session_id: None,
+            account: account.clone(),
+            model: RoutedModel { requested: model.into(), resolved: model.into() },
+            runtime_contents: None,
+            contents: json!(batch_hot.prefix()),
+            calls: batch_hot.calls.clone(),
+            call_signatures: vec![None],
+            strict_signatures: true,
+            deadline,
+            admission: Some(admission.clone()),
+            transport: transport_hot.clone(),
+            previous_request_id: prev_hot_attempt.into(),
+            tui_revision: Some(revision.clone()),
+            tui_snapshot: Some(snapshot.clone()),
+            tui_credential_relay: false,
+            client_args: true,
+            tui_text_followup_system: None,
+            system_prompt_policy: AgySystemPromptPolicy::default(),
+            receipt_body: Some(backfill_hot.clone()),
+            retained: true,
+            claimed: false,
+            cutover: None,
+            search: None,
+            configured_mode: AgyToolContinuationMode::Claim,
+            mode: AgyToolContinuationMode::Claim,
+            native_model: AgyModelId::Number(36),
+            session_scope: Some(session_hot.into()),
+            base_session_scope: None,
+            history_closed: None,
+            pending_tool_bytes: 0,
+            physical_closed: false,
+            parked_batch: None,
+            _history_bytes: None,
+            unbudgeted_history: false,
+        },
+    );
+    let Some(Continuation::Generate(_, _, mut claim_hot)) = service_hot
+        .continuation(
+            &token,
+            model,
+            &backfill_hot,
+            &[],
+            Some(session_hot),
+            ResponseProtocol::Messages,
+            false,
+            "req-hot-empty-1",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("应命中热续轮认领");
+    };
+    claim_hot.begin_submission(&attempt_hot, deadline).await.unwrap();
+    let upstream_hot = reqwest::get(format!("{base_hot}/stream/hot-empty")).await.unwrap();
+    let (tx_hot, mut rx_hot) = mpsc::channel(4);
+    let mut output_hot = GeminiOutput {
+        primary: Some(tx_hot),
+        replay: Some(claim_hot.replay.clone()),
+        protocol: ResponseProtocol::Messages,
+        first_output_deadline: None,
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+        first_output_ready: false,
+        terminal_observed: false,
+    };
+    let err_hot = drive(
+        upstream_hot,
+        service_hot.clone(),
+        "req-hot-empty-1",
+        attempt_hot,
+        Utc::now(),
+        None,
+        None,
+        true,
+        false,
+        false,
+        None,
+        token.id,
+        account.clone(),
+        RoutedModel { requested: model.into(), resolved: model.into() },
+        backfill_hot.clone(),
+        Vec::new(),
+        None,
+        deadline,
+        admission.clone(),
+        transport_hot,
+        account_svc.clone(),
+        snapshot.clone(),
+        None,
+        AgyModelId::Number(36),
+        AgySystemPromptPolicy::default(),
+        false,
+        false,
+        account_svc.begin_agy_scheduling(None, model, true),
+        None,
+        ResponseProtocol::Messages,
+        Some(session_hot.into()),
+        None,
+        None,
+        None,
+        false,
+        false,
+        Some((prev_hot_attempt, revision.as_str())),
+        None,
+        Some(&mut claim_hot),
+        &mut output_hot,
+        stops::VisibleStops::new(&backfill_hot).unwrap(),
+    )
+    .await
+    .expect_err("热续轮纯空白回复应返回 502 错误");
+    assert!(matches!(err_hot, AppError::BadGateway(_)));
+    output_hot.fail(err_hot).await;
+    while rx_hot.recv().await.is_some() {}
+    let settled_hot = service_hot.receipts.find(&key_hot).await.unwrap().unwrap();
+    assert_eq!(settled_hot.phase, "orphaned", "带 tool_history_ready 的热续轮空回复应结算为 orphaned 允许重跑");
+    assert!(!service_hot.registry().turns.contains_key(&source_hot));
+    let retry_hot = service_hot
+        .continuation(
+            &token,
+            model,
+            &backfill_hot,
+            &[],
+            Some(session_hot),
+            ResponseProtocol::Messages,
+            false,
+            "req-hot-empty-retry",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(retry_hot, Some(Continuation::History(..))),
+        "热续轮带恢复证明收口后，同体重试应走历史恢复而非 409 failed"
+    );
+
+    // 4. Gemini 原生协议（ResponseProtocol::Gemini）热续轮收到 tool_results_delivered + unverified_empty_output +
+    //    tool_history_ready=true：不发送 Messages 专属进度 ping，且同样结算为 orphaned 允许同体历史恢复。
+    let session_gem = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+    let attempt_gem = Uuid::new_v4().to_string();
+    let prev_gem_attempt = "prev-gem-hot-attempt-1";
+    let gem_payload = [
+        json!({
+            "type": "native_event",
+            "request_id": attempt_gem,
+            "account_id": 29,
+            "environment_id": "env-29",
+            "environment_generation": 10,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": revision,
+            "credential_generation": 91,
+            "event": {
+                "type": "tool_results_delivered",
+                "previous_request_id": prev_gem_attempt,
+                "native_cascade_id": session_uuid,
+                "worker_id": worker_uuid
+            }
+        }),
+        json!({
+            "type": "native_event",
+            "request_id": attempt_gem,
+            "account_id": 29,
+            "environment_id": "env-29",
+            "environment_generation": 10,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": revision,
+            "credential_generation": 91,
+            "event": {
+                "type": "error",
+                "code": "agy_tui_unverified_answer",
+                "tui_diagnostic": {"error_code": "unverified_empty_output"}
+            }
+        }),
+        json!({
+            "type": "job_finalized",
+            "request_id": attempt_gem,
+            "account_id": 29,
+            "environment_id": "env-29",
+            "environment_generation": 10,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": revision,
+            "credential_generation": 91,
+            "status": "error",
+            "tool_history_ready": true
+        }),
+    ]
+    .into_iter()
+    .map(|line| format!("{line}\n"))
+    .collect::<String>();
+    let app_gem = Router::new().route(
+        "/stream/gem-hot-empty",
+        get(move || {
+            let body = gem_payload.clone();
+            async move { body }
+        }),
+    );
+    let listener_gem = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_gem = format!("http://{}", listener_gem.local_addr().unwrap());
+    let server_gem = tokio::spawn(async move { axum::serve(listener_gem, app_gem).await.unwrap() });
+    let transport_gem = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        account.id,
+        base_gem.clone(),
+        "env-29".into(),
+        10,
+        false,
+    ));
+    let backfill_gem = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "Gemini 原生热续"}]},
+            {"role": "model", "parts": [{"functionCall": {"id": "call-gem-1", "name": "Read", "args": {"path": "c.log"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "call-gem-1", "name": "Read", "response": {"result": "ok"}}}]}
+        ]
+    });
+    let batch_gem = ToolBatch::read(&backfill_gem).unwrap().unwrap();
+    let key_gem = BatchKey::new(token.id, model, batch_gem.prefix(), &batch_gem.calls);
+    let active_gem_scope = tool_scope(true, Some(session_gem));
+    let source_gem = "source-gem-hot-empty".to_string();
+    let receipt_gem = Receipt::new(&key_gem, account.id, active_gem_scope, Some(&source_gem), vec![None]);
+    let service_gem = Arc::new(GeminiService::new(pool.clone()));
+    assert!(service_gem.receipts.insert(&key_gem, &receipt_gem).await.unwrap());
+    service_gem.registry().turns.insert(
+        source_gem.clone(),
+        ToolTurn {
+            token_id: token.id,
+            derived_session_id: None,
+            account: account.clone(),
+            model: RoutedModel { requested: model.into(), resolved: model.into() },
+            runtime_contents: None,
+            contents: json!(batch_gem.prefix()),
+            calls: batch_gem.calls.clone(),
+            call_signatures: vec![None],
+            strict_signatures: false,
+            deadline,
+            admission: Some(admission.clone()),
+            transport: transport_gem.clone(),
+            previous_request_id: prev_gem_attempt.into(),
+            tui_revision: Some(revision.clone()),
+            tui_snapshot: Some(snapshot.clone()),
+            tui_credential_relay: false,
+            client_args: true,
+            tui_text_followup_system: None,
+            system_prompt_policy: AgySystemPromptPolicy::default(),
+            receipt_body: Some(backfill_gem.clone()),
+            retained: true,
+            claimed: false,
+            cutover: None,
+            search: None,
+            configured_mode: AgyToolContinuationMode::Claim,
+            mode: AgyToolContinuationMode::Claim,
+            native_model: AgyModelId::Number(36),
+            session_scope: Some(session_gem.into()),
+            base_session_scope: None,
+            history_closed: None,
+            pending_tool_bytes: 0,
+            physical_closed: false,
+            parked_batch: None,
+            _history_bytes: None,
+            unbudgeted_history: false,
+        },
+    );
+    let Some(Continuation::Generate(_, _, mut claim_gem)) = service_gem
+        .continuation(
+            &token,
+            model,
+            &backfill_gem,
+            &[],
+            Some(session_gem),
+            ResponseProtocol::Gemini,
+            false,
+            "req-gem-hot-empty-1",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("Gemini 热续应命中原热工具轮");
+    };
+    claim_gem.begin_submission(&attempt_gem, deadline).await.unwrap();
+    let upstream_gem = reqwest::get(format!("{base_gem}/stream/gem-hot-empty")).await.unwrap();
+    let (tx_gem, mut rx_gem) = mpsc::channel(4);
+    let mut output_gem = GeminiOutput {
+        primary: Some(tx_gem),
+        replay: Some(claim_gem.replay.clone()),
+        protocol: ResponseProtocol::Gemini,
+        first_output_deadline: None,
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+        first_output_ready: false,
+        terminal_observed: false,
+    };
+    let err_gem = drive(
+        upstream_gem,
+        service_gem.clone(),
+        "req-gem-hot-empty-1",
+        attempt_gem,
+        Utc::now(),
+        None,
+        None,
+        true,
+        false,
+        false,
+        None,
+        token.id,
+        account,
+        RoutedModel { requested: model.into(), resolved: model.into() },
+        backfill_gem.clone(),
+        Vec::new(),
+        None,
+        deadline,
+        admission,
+        transport_gem,
+        account_svc.clone(),
+        snapshot,
+        None,
+        AgyModelId::Number(36),
+        AgySystemPromptPolicy::default(),
+        false,
+        false,
+        account_svc.begin_agy_scheduling(None, model, true),
+        None,
+        ResponseProtocol::Gemini,
+        Some(session_gem.into()),
+        None,
+        None,
+        None,
+        false,
+        false,
+        Some((prev_gem_attempt, revision.as_str())),
+        None,
+        Some(&mut claim_gem),
+        &mut output_gem,
+        stops::VisibleStops::new(&backfill_gem).unwrap(),
+    )
+    .await
+    .expect_err("Gemini 热续纯空白回复应返回 502 错误");
+    assert!(matches!(err_gem, AppError::BadGateway(_)));
+    output_gem.fail(err_gem).await;
+    let mut gem_frames = Vec::new();
+    while let Some(item) = rx_gem.recv().await {
+        if let Ok(frame) = item {
+            gem_frames.push(frame);
+        }
+    }
+    assert!(
+        !gem_frames.iter().any(|frame| frame.get(messages::PROGRESS_PING).is_some()),
+        "Gemini 原生协议不得下发 Messages 专属进度 ping"
+    );
+    let settled_gem = service_gem.receipts.find(&key_gem).await.unwrap().unwrap();
+    assert_eq!(settled_gem.phase, "orphaned", "Gemini 热续带 tool_history_ready 应结算为 orphaned");
+    let retry_gem = service_gem
+        .continuation(
+            &token,
+            model,
+            &backfill_gem,
+            &[],
+            Some(session_gem),
+            ResponseProtocol::Gemini,
+            false,
+            "req-gem-hot-empty-retry",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(retry_gem, Some(Continuation::History(..))),
+        "Gemini 热续空白恢复后同体重试应走历史恢复而非 409 failed"
+    );
+    server_gem.abort();
+    server_hot.abort();
     server.abort();
 }

@@ -117,6 +117,8 @@ STEER_READY_SECONDS = 2.0
 STEER_READY_REDRAW_SECONDS = .8
 STEER_ACK_SECONDS = 5.0
 STEER_BACKEND_ACK_SECONDS = 8.0
+# 原厂写转录时合法 steer USER_INPUT 在落盘 DONE 前可能短暂暴露的进行中状态。
+STEER_INFLIGHT_STATUSES = frozenset({'PENDING', 'RUNNING', 'WAITING', 'QUEUED', 'IN_PROGRESS'})
 STEER_REDRAW_AFTER_SECONDS = 1.5
 STEER_PASTE_SECONDS = 15.0
 QUEUED_EDIT_CAPTION = 'Press up to edit queued messages'
@@ -876,7 +878,11 @@ class AttemptDiagnostics:
                     self.facts.update(found[1])
                     details(full)
                     return
-        if isinstance(error, InputError) and str(error) in ('agy_tui_native_tool_mismatch', 'agy_tui_unverified_answer'):
+        if isinstance(error, InputError) and str(error) in (
+            'agy_tui_native_tool_mismatch',
+            'agy_tui_unverified_answer',
+            'agy_tui_turn_ownership_changed',
+        ):
             self.facts['error_code'] = error.diagnostic_code or 'cli_protocol_error'
             details(primary)
             return
@@ -884,7 +890,6 @@ class AttemptDiagnostics:
             'agy_tui_process_ended': 'cli_process_exited',
             'agy_tui_native_error': 'cli_execution_error',
             'agy_tui_stream_mismatch': 'cli_protocol_error',
-            'agy_tui_turn_ownership_changed': 'cli_protocol_error',
         }.get(str(error)) if isinstance(error, InputError) else None
         if code:
             self.facts['error_code'] = code
@@ -1786,21 +1791,33 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         expected_steer = (f'<USER_REQUEST>\n{steered_prompts[steer_index]}\n</USER_REQUEST>\n'
                                           if after_planner is not None and steer_index < len(steered_prompts) else None)
                         if (expected_steer is not None and row.get('source') == 'USER_EXPLICIT'
-                                and (cancel_receipt or row.get('status') == 'DONE')
                                 and isinstance(content, str) and content.startswith(expected_steer)):
-                            expected_media = (steered_image_counts[steer_index]
-                                              if steer_index < len(steered_image_counts) else 0)
-                            if expected_media > 0:
-                                media = row.get('media', [])
-                                if (not isinstance(media, list) or len(media) != expected_media
-                                        or any(not isinstance(item, dict) or not str(item.get('mime_type', '')).startswith('image/')
-                                               for item in media)):
-                                    raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_user_media')
-                            steer_index += 1
-                            last_steer_step = step
-                            projectable = False
-                            continue
-                        raise InputError('agy_tui_turn_ownership_changed')
+                            status = row.get('status')
+                            if cancel_receipt or status == 'DONE':
+                                expected_media = (steered_image_counts[steer_index]
+                                                  if steer_index < len(steered_image_counts) else 0)
+                                if expected_media > 0:
+                                    media = row.get('media', [])
+                                    if (not isinstance(media, list) or len(media) != expected_media
+                                            or any(not isinstance(item, dict) or not str(item.get('mime_type', '')).startswith('image/')
+                                                   for item in media)):
+                                        raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_user_media')
+                                steer_index += 1
+                                last_steer_step = step
+                                projectable = False
+                                continue
+                            if status in STEER_INFLIGHT_STATUSES:
+                                # 原厂 1.6.1 写转录时合法 steer USER_INPUT 在切至 DONE 前可能短暂暴露进行中状态；
+                                # 保持未确认（不推进 steer_index、禁止投影）等下一拍落盘 DONE，消除时间差误杀；
+                                # 若未等来 DONE 即产出终态模型步，仍由下方校验拦为 native_tool_steer_unconsumed。
+                                projectable = False
+                                continue
+                            raise InputError('agy_tui_turn_ownership_changed', diagnostic_code='ownership_steer_status')
+                        if expected_steer is None:
+                            raise InputError('agy_tui_turn_ownership_changed', diagnostic_code='ownership_unexpected_user_input')
+                        if row.get('source') != 'USER_EXPLICIT':
+                            raise InputError('agy_tui_turn_ownership_changed', diagnostic_code='ownership_steer_source')
+                        raise InputError('agy_tui_turn_ownership_changed', diagnostic_code='ownership_steer_content')
                     if explicit_input and (not cancel_receipt or row['status'] == 'DONE'):
                         user_step = step
                     if user_step is not None and image_count is not None:
@@ -1820,7 +1837,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                     continue
                 elif cancelled_step is not None and kind != 'ERROR_MESSAGE':
                     # 原厂若在中断后继续写入业务步骤，本轮已不具备安全的热续依据。
-                    raise InputError('agy_tui_turn_ownership_changed')
+                    raise InputError('agy_tui_turn_ownership_changed', diagnostic_code='ownership_after_cancel')
                 elif user_step is not None and kind == 'ERROR_MESSAGE':
                     if (answer and answer.get('empty_suggestion') and step == answer['step'] + 1
                             and row.get('source') == 'SYSTEM' and row.get('status') == 'DONE'
