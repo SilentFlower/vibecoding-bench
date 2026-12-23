@@ -18,7 +18,7 @@ from threading import Event, Thread
 from agy_auth import (
     ACTIVE_TUI_SOURCES, ACTIVE_TUI_SOURCES_BY_SHA256,
     CANDIDATE_161_BINARY, CANDIDATE_161_BYTES, CANDIDATE_161_LABEL, CANDIDATE_161_SHA256, CANDIDATE_161_VERSION,
-    CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_LABEL, CANDIDATE_SHA256, CANDIDATE_VERSION,
+    CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_SHA256, CANDIDATE_VERSION,
     KNOWN_TUI_SOURCES,
     LEGACY_BINARY, LEGACY_SOURCE_BYTES, LEGACY_SOURCE_SHA256, LEGACY_SOURCE_VERSION, TUI_BACKEND,
 )
@@ -272,32 +272,18 @@ def work_root(identifier: str | None) -> str:
     return '/native/agy/kernels/' + identifier if identifier else '/native/agy'
 
 
-def configured_paths(agy: dict, identifier: str | None, metadata: dict | None, labels: dict, *,
-                     allow_transitional_1520: bool = False) -> dict:
+def configured_paths(agy: dict, identifier: str | None, metadata: dict | None, labels: dict) -> dict:
     """将登记版本绑定到发送器固定路径。
     @param agy 基础配置。
     @param identifier 登记摘要。
     @param metadata 已核对清单。
     @param labels 目标镜像标签。
-    @param allow_transitional_1520 仅滚动升级授权的运行中旧镜像容器过渡放行历史 1.5.20 V2。
     @return 同版发送配置。
     """
-    is_transitional = (
-        allow_transitional_1520
-        and identifier is not None
-        and isinstance(metadata, dict)
-        and metadata.get('backend') == TUI_BACKEND
-        and metadata.get('protocol_version') == 2
-        and metadata.get('source_version') == CANDIDATE_VERSION
-        and metadata.get('source_sha256') == CANDIDATE_SHA256
-    )
-    if identifier is None or (not _is_active_kernel(metadata) and not is_transitional):
+    if identifier is None or not _is_active_kernel(metadata):
         raise ValueError(RETIRED_KERNEL_ERROR)
     source = metadata['source_sha256']
-    if is_transitional:
-        version, binary_path, label = CANDIDATE_VERSION, CANDIDATE_BINARY, CANDIDATE_LABEL
-    else:
-        version, _, binary_path, label = ACTIVE_TUI_SOURCES_BY_SHA256[source]
+    version, _, binary_path, label = ACTIVE_TUI_SOURCES_BY_SHA256[source]
     backend = metadata.get('backend', 'agy')
     if backend not in (labels.get(label) or '').split(','):
         raise ValueError(f'目标发送器镜像未声明所选 {version} 内核能力')

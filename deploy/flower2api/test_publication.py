@@ -12,7 +12,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import manage
-from agy_auth import CANDIDATE_BYTES, CANDIDATE_SHA256, CANDIDATE_VERSION
+from agy_auth import (
+    CANDIDATE_161_BYTES, CANDIDATE_161_LABEL, CANDIDATE_161_SHA256, CANDIDATE_161_VERSION,
+    CANDIDATE_BYTES, CANDIDATE_SHA256, CANDIDATE_VERSION,
+)
 
 
 class PublicationTests(unittest.TestCase):
@@ -29,10 +32,13 @@ class PublicationTests(unittest.TestCase):
         self.input = self.root / "local.json"
         self.output = self.root / "release.json"
         self.bundle = self.root / "images.tar.gz"
+        asset_161 = {'available': True, 'source_version': CANDIDATE_161_VERSION,
+                     'bytes': CANDIDATE_161_BYTES, 'sha256': CANDIDATE_161_SHA256}
         self.manifest = {"schema": 3, "bridge_protocol": 1, "layout_version": 1,
             "release": "ci-123-1", "parent_revision": "a" * 40, "gateway_revision": "b" * 40,
             "dirty_worktree": False, "source_content_sha256": "c" * 64,
-            'agy_auth': {'available': True, 'source_version': CANDIDATE_VERSION, 'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256},
+            'agy_auth': dict(asset_161),
+            'agy_native_161_candidate': dict(asset_161),
             "images": {role: {"reference": f"vibebench-v3-{role}:v3-ci-123-1",
                 "digest": "sha256:" + value * 64,
                 "config_digest": "sha256:" + ("5" if role == "control" else "6") * 64, "platform": "linux/amd64"}
@@ -51,8 +57,9 @@ class PublicationTests(unittest.TestCase):
         return {"Id": self.manifest["images"][role]["digest"], "Os": "linux", "Architecture": "amd64",
             "RepoDigests": [reference + "@sha256:" + ("3" if role == "control" else "4") * 64],
             "Config": {"Labels": {"vibebench.product": "v3", "vibebench.role": role,
-                'vibebench.agy-runtime-protocol': '1', 'vibebench.agy-runtime-source-sha256': CANDIDATE_SHA256,
-                'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256,
+                'vibebench.agy-runtime-protocol': '1', 'vibebench.agy-runtime-source-sha256': CANDIDATE_161_SHA256,
+                'vibebench.agy-auth-source-sha256': CANDIDATE_161_SHA256,
+                CANDIDATE_161_LABEL: 'agy_tui',
                 "vibebench.release": "ci-123-1", "vibebench.parent-revision": "a" * 40,
                 "vibebench.gateway-revision": "b" * 40}}}
 
@@ -89,13 +96,21 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
 
     def test_missing_agy_asset_rejects_before_docker_publication(self) -> None:
-        """缺失能力在镜像推送和发布标记之前拒绝。@return 无。"""
-        for asset in [None, {'available': False, 'source_version': CANDIDATE_VERSION, 'sha256': ''}]:
-            with self.subTest(asset=asset):
-                self.manifest['agy_auth'] = asset
-                self.input.write_text(json.dumps(self.manifest))
+        """缺失能力、仍声明已退役 1.5.20 或携带 agy_native_candidate 均在镜像推送和发布标记之前拒绝。@return 无。"""
+        legacy_1520 = {'available': True, 'source_version': CANDIDATE_VERSION, 'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
+        cases = [
+            {'agy_auth': None},
+            {'agy_auth': {'available': False, 'source_version': CANDIDATE_161_VERSION, 'sha256': ''}},
+            {'agy_native_161_candidate': None},
+            {'agy_auth': legacy_1520},
+            {'agy_native_candidate': legacy_1520},
+        ]
+        for changes in cases:
+            with self.subTest(changes=changes):
+                payload = {**self.manifest, **changes}
+                self.input.write_text(json.dumps(payload))
                 with patch.object(manage, 'command') as command:
-                    with self.assertRaisesRegex(ValueError, 'AGY'):
+                    with self.assertRaisesRegex(ValueError, 'AGY|1.6.1'):
                         manage.publish(self.input, self.output, self.bundle)
                     command.assert_not_called()
                 self.assertFalse(self.output.with_name(self.output.name + '.started').exists())

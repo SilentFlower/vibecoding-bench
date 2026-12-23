@@ -125,11 +125,14 @@ class WorkflowTests(unittest.TestCase):
             delivery = next(i for i, step in enumerate(steps) if (
                 step.get('uses') == 'actions/upload-artifact@v4' if filename == 'v3-build.yml'
                 else 'manage.py publish' in step.get('run', '')))
-            self.assertIn('--agy-candidate-version 1.5.20', steps[build]['run'])
+            self.assertIn('--agy-candidate-version 1.6.1', steps[build]['run'])
+            self.assertNotIn('--agy-candidate-version 1.5.20', steps[build]['run'])
             action = yaml.load((ROOT / '.github/actions/flower2api-agy-artifact/action.yml').read_text(),
                                Loader=yaml.BaseLoader)
-            self.assertTrue(any('agy_artifact.py prepare-candidate' in step.get('run', '')
+            self.assertTrue(any('agy_artifact.py prepare-candidate --version 1.6.1' in step.get('run', '')
                                 for step in action['runs']['steps']))
+            self.assertFalse(any('--version all' in step.get('run', '') or '1.5.20' in step.get('run', '')
+                                 for step in action['runs']['steps']))
             self.assertLess(prepare, build)
             self.assertLess(build, verify)
             self.assertLess(verify, delivery)

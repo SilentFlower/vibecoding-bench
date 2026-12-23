@@ -11,7 +11,6 @@ runtime-build/agy-registration/**
 !native-runtime/ccrb-runtime
 !native-runtime/runtime-release.json
 !agy-native-candidate
-!agy-native-candidate/agy-1.5.20
 !agy-native-candidate/agy-1.6.1
 !agy-native-candidate/agy-native-candidate-unavailable
 !cc2api

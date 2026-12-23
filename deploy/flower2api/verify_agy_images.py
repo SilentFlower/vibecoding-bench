@@ -6,8 +6,8 @@ from pathlib import Path
 import manage
 from agy_artifact import REGISTRATION_BYTES, REGISTRATION_IMAGE_PATH, REGISTRATION_SHA256
 from agy_auth import (
-    CANDIDATE_161_BINARY, CANDIDATE_161_VERSION, CANDIDATE_BINARY, CANDIDATE_VERSION, LEGACY_BINARY,
-    native_161_candidate_asset_identity, native_candidate_asset_identity, require_auth_asset,
+    CANDIDATE_161_BINARY, CANDIDATE_161_VERSION, CANDIDATE_BINARY, LEGACY_BINARY,
+    native_161_candidate_asset_identity, require_auth_asset,
 )
 from agy_kernel_release import PRESET_KERNELS
 from verify_agy_runtime import native_probe
@@ -20,9 +20,8 @@ def verify_images(manifest: Path) -> dict:
     """验证当前同批镜像。@param manifest 本地联合清单。@return 零模型镜像验收证据。"""
     value = json.loads(manifest.read_text())
     auth = require_auth_asset(value.get('agy_auth'))
-    if auth['source_version'] not in (CANDIDATE_VERSION, CANDIDATE_161_VERSION):
-        raise ValueError('AGY 发行镜像须使用受支持的 1.6.1 或过渡 1.5.20 授权制品声明')
-    candidate = native_candidate_asset_identity(value.get('agy_native_candidate'), builtin=value.get('agy_auth'))
+    if auth['source_version'] != CANDIDATE_161_VERSION or value.get('agy_native_candidate') is not None:
+        raise ValueError('AGY 发行镜像须使用纯 1.6.1 授权制品声明，禁止再包含已退役的 1.5.20 候选')
     candidate_161 = native_161_candidate_asset_identity(
         value.get('agy_native_161_candidate'), builtin=value.get('agy_auth'))
     if candidate_161 is None:
@@ -32,12 +31,6 @@ def verify_images(manifest: Path) -> dict:
         path = '/app:/usr/local/bin' if role == 'control' else '/opt/v3/python:/usr/local/bin'
         probe = 'import agy_auth,agy_environment,agy_runtime.capture,agy_runtime.models'
         if role == 'account':
-            transitional_check = (
-                f'path = Path({CANDIDATE_BINARY!r})\nassert path.stat().st_size == {candidate["bytes"]}\n'
-                'with path.open("rb") as stream:\n'
-                f'    assert file_digest(stream, "sha256").hexdigest() == {candidate["sha256"]!r}\n'
-                if candidate is not None else ''
-            )
             probe = (
                 'import io\nfrom hashlib import file_digest\nfrom pathlib import Path\n'
                 'from PIL import Image\n'
@@ -60,7 +53,6 @@ def verify_images(manifest: Path) -> dict:
                 'assert not rule.is_symlink() and rule.is_file()\n'
                 'with rule.open("rb") as stream:\n'
                 f'    assert file_digest(stream, "sha256").hexdigest() == {HOMOGLYPH_RULE_SHA256!r}\n'
-                + transitional_check
                 + f'path = Path({CANDIDATE_161_BINARY!r})\nassert path.stat().st_size == {candidate_161["bytes"]}\n'
                 'with path.open("rb") as stream:\n'
                 f'    assert file_digest(stream, "sha256").hexdigest() == {candidate_161["sha256"]!r}\n'
@@ -105,6 +97,7 @@ def verify_images(manifest: Path) -> dict:
                 '        assert page_img.size[0] > 0 and page_img.size[1] > 0\n'
                 '        assert page_img.getbbox() is not None\n'
                 'assert pos == len(rendered.stdout)\n'
+                f'assert not Path({CANDIDATE_BINARY!r}).exists()\n'
                 f'assert not Path({LEGACY_BINARY!r}).exists()\n'
                 'assert not Path("/opt/v3/python/agy_runtime/resources/observer-c").exists()\n'
                 'assert not Path("/opt/v3/python/agy_runtime/resources/relocation_reclaim.so").exists()'

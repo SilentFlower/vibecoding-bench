@@ -35,9 +35,8 @@ from tui_capacity import tui_process_override
 from native_release_record import IMAGE_LABEL
 from native_sender import prewarm_account_id, stage_asset
 from agy_auth import (
-    CANDIDATE_161_LABEL, CANDIDATE_BACKENDS, CANDIDATE_LABEL, CANDIDATE_VERSION, TUI_BACKEND, auth_asset_identity,
-    native_161_candidate_asset_identity, native_candidate_asset_identity, stage_native_161_candidate,
-    stage_native_candidate,
+    CANDIDATE_161_LABEL, CANDIDATE_161_VERSION, CANDIDATE_BACKENDS, CANDIDATE_LABEL, TUI_BACKEND, auth_asset_identity,
+    native_161_candidate_asset_identity, native_candidate_asset_identity, stage_native_candidate,
 )
 from cpu_resources import default_cpu_limits
 from cli_telemetry_policy import cli_telemetry_mode
@@ -596,7 +595,7 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
     :param release: 仅用于 v3 的唯一批次名
     :param manifest_path: 新清单路径
     :param prebuilt: 从当次源码快照先导出编译产物，再封装两个镜像。
-    :param agy_candidate_version: AGY 请求配套版本，启用 AGY 时缺省为 1.5.20。
+    :param agy_candidate_version: AGY 请求配套版本，启用 AGY 时缺省为 1.6.1。
     :return: None
     """
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", release):
@@ -628,13 +627,10 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
         version_file.write_text(json.dumps({'version': platform_version}) + '\n')
         native_runtime = stage_asset(snapshot / "native-runtime/ccrb-runtime")
         runtime_identity = {name: value for name, value in native_runtime.items() if name != 'version'}
-        agy_auth, candidate = stage_native_candidate(snapshot / 'agy-native-candidate', agy_candidate_version)
-        candidate_161 = stage_native_161_candidate(snapshot / 'agy-native-candidate') if candidate else None
-        if candidate and candidate_161 is None:
-            raise ValueError('启用 AGY 构建必须同时设置 V3_AGY_NATIVE_161_ASSET 提供官方 1.6.1 执行体')
+        agy_auth, candidate_161 = stage_native_candidate(snapshot / 'agy-native-candidate', agy_candidate_version)
         registration = version_file.parent / 'agy-registration'
         registration.mkdir()
-        if candidate:
+        if candidate_161:
             from agy_artifact import prepare_registration
 
             prepare_registration(REPO, registration)
@@ -682,8 +678,6 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
             role_commands[role] = [*build_commands[role], *role_labels, *contexts, "-f", dockerfile, "--target", role,
                 "--build-arg", f"V3_RELEASE={release}", "--build-arg", f"V3_PARENT_REV={parent}",
                 "--build-arg", f"V3_GATEWAY_REV={gateway}",
-                "--build-arg", f"V3_AGY_NATIVE_CANDIDATE_SHA256={candidate['sha256'] if candidate else ''}",
-                "--build-arg", f"V3_AGY_NATIVE_CANDIDATE_BACKENDS={CANDIDATE_BACKENDS if candidate else ''}",
                 "--build-arg", f"V3_AGY_NATIVE_161_SHA256={candidate_161['sha256'] if candidate_161 else ''}",
                 "--build-arg", f"V3_AGY_NATIVE_161_BACKENDS={CANDIDATE_BACKENDS if candidate_161 else ''}",
                 "-t", reference, str(snapshot)]
@@ -718,7 +712,6 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
         json.dump({"schema": 3, "bridge_protocol": 1, "credential_ownership_protocol": 1, "system_update_protocol": 1, "layout_version": 2, "default_cli_version": "2.1.293",
             "release": release, "parent_revision": parent, "gateway_revision": gateway,
             "dirty_worktree": dirty, "source_content_sha256": source_hash, "native_runtime": native_runtime, "agy_auth": agy_auth,
-            **({'agy_native_candidate': candidate} if candidate else {}),
             **({'agy_native_161_candidate': candidate_161} if candidate_161 else {}), "images": images}, output, indent=2)
         output.write("\n")
     print(json.dumps({'event': 'flower2api-build-complete', 'prebuilt': prebuilt,
@@ -1399,8 +1392,8 @@ def main() -> None:
     parser.add_argument("action", choices=("build", "publish", "pull", "load", "check", "up", "status", "stop", "backup", "verify-backup", "storage", "import-offline", "stage-agy-kernel"))
     parser.add_argument("--env", type=Path)
     parser.add_argument("--release")
-    parser.add_argument('--agy-candidate-version', choices=(CANDIDATE_VERSION,),
-                        help='选择 AGY V1、V2 共用的官方执行体版本，启用 AGY 时缺省为 1.5.20')
+    parser.add_argument('--agy-candidate-version', choices=(CANDIDATE_161_VERSION,),
+                        help='选择 AGY 官方执行体版本，启用 AGY 时缺省为 1.6.1')
     parser.add_argument("--manifest", type=Path)
     parser.add_argument('--prebuilt', action=argparse.BooleanOptionalAction, default=True,
         help='默认先编译同源前端和二进制，再封装镜像；使用 --no-prebuilt 切回普通构建')

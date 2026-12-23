@@ -79,7 +79,7 @@ jobs:
       - name: 准备AGY处理产物
         uses: ./.github/actions/flower2api-agy-artifact
       - name: 构建两个镜像并生成版本清单
-        run: python3 deploy/flower2api/manage.py build --agy-candidate-version 1.5.20 --release ci-${{ github.run_id }}-${{ github.run_attempt }} --manifest releases/v3-local.json
+        run: python3 deploy/flower2api/manage.py build --agy-candidate-version 1.6.1 --release ci-${{ github.run_id }}-${{ github.run_attempt }} --manifest releases/v3-local.json
       - name: 后台验收镜像内AGY能力
         run: |
           # 以等待为主，与 CPU 密集的旧库演练同时进行；不携带签名与令牌环境，推送前收口。

@@ -571,19 +571,22 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         self.client.containers.get.return_value.remove.assert_not_called()
 
     def test_staging_is_optional_and_rejects_wrong_binary(self):
-        """CC构建可省略AGY制品；单次暂存拒绝错误 1.5.20 制品并清理残留。@return 无。"""
+        """CC构建可省略AGY制品；单次暂存仅接受 1.6.1、拒绝已退役 1.5.20 与错误制品并清理残留。@return 无。"""
         with patch.dict(os.environ, {}, clear=True):
             auth, candidate = stage_native_candidate(self.data/'staging')
             self.assertFalse(auth['available'])
-            self.assertEqual(CANDIDATE_VERSION, auth['source_version'])
+            self.assertEqual(CANDIDATE_161_VERSION, auth['source_version'])
             self.assertIsNone(candidate)
-            with self.assertRaisesRegex(ValueError, 'V3_AGY_NATIVE_CANDIDATE_ASSET'):
-                stage_native_candidate(self.data/'required-staging', CANDIDATE_VERSION)
+            self.assertTrue((self.data/'staging/agy-native-candidate-unavailable').is_file())
+            with self.assertRaisesRegex(ValueError, 'V3_AGY_NATIVE_161_ASSET'):
+                stage_native_candidate(self.data/'required-staging', CANDIDATE_161_VERSION)
+            with self.assertRaisesRegex(ValueError, '候选版本无效'):
+                stage_native_candidate(self.data/'retired-staging', CANDIDATE_VERSION)
         source = self.data/'synthetic-binary'
         source.write_bytes(b'synthetic')
         with self.assertRaises(ValueError):
-            stage_native_candidate(self.data/'bad-staging', CANDIDATE_VERSION, source=str(source))
-        self.assertFalse((self.data/'bad-staging/agy-1.5.20').exists())
+            stage_native_candidate(self.data/'bad-staging', CANDIDATE_161_VERSION, source=str(source))
+        self.assertFalse((self.data/'bad-staging/agy-1.6.1').exists())
 
     def test_expired_authorization_cleanup_keeps_bound_unknown_material(self):
         """到期新建会话回收；关联未知结果保留对账材料。@return 无。"""

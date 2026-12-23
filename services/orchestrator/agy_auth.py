@@ -139,42 +139,26 @@ def _stage_executable(source: str, target: Path, size: int, sha256: str, descrip
 
 
 def stage_native_candidate(destination: Path, version: str | None = None, *, source: str | None = None) -> tuple[dict, dict | None]:
-    """单次暂存官方 1.5.20 统一执行体，并生成授权与候选两份兼容清单字段。
+    """单次暂存官方 1.6.1 统一执行体，并生成授权与 1.6.1 候选两份清单字段。
     @param destination 快照目录。
-    @param version 显式要求的候选版本；缺省且提供制品时自动启用 1.5.20。
-    @param source 可选本地执行体路径；缺省时读取 V3_AGY_NATIVE_CANDIDATE_ASSET。
-    @return (agy_auth 记录, agy_native_candidate 记录或 None)。
+    @param version 显式要求的候选版本；缺省且提供制品时自动启用 1.6.1。
+    @param source 可选本地执行体路径；缺省时读取 V3_AGY_NATIVE_161_ASSET。
+    @return (agy_auth 记录, agy_native_161_candidate 记录或 None)。
     """
     destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if version is not None and version != CANDIDATE_VERSION:
+    if version is not None and version != CANDIDATE_161_VERSION:
         raise ValueError('AGY 候选版本无效')
-    resolved_source = source if source is not None else os.environ.get('V3_AGY_NATIVE_CANDIDATE_ASSET')
-    if not resolved_source:
-        if version is not None:
-            raise ValueError('请设置 V3_AGY_NATIVE_CANDIDATE_ASSET 提供官方 1.5.20 执行体')
-        (destination / 'agy-native-candidate-unavailable').touch(mode=0o600)
-        return {'available': False, 'source_version': CANDIDATE_VERSION, 'sha256': ''}, None
-    _stage_executable(resolved_source, destination / Path(CANDIDATE_BINARY).name, CANDIDATE_BYTES,
-                      CANDIDATE_SHA256, '1.5.20 执行体')
-    asset = {'available': True, 'source_version': CANDIDATE_VERSION,
-             'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
-    return dict(asset), dict(asset)
-
-
-def stage_native_161_candidate(destination: Path, *, source: str | None = None) -> dict | None:
-    """按需暂存官方 1.6.1 执行体至同批构建上下文。
-    @param destination 快照目录。
-    @param source 可选本地 1.6.1 执行体路径；缺省时读取 V3_AGY_NATIVE_161_ASSET。
-    @return 已核验的 agy_native_161_candidate 记录或 None。
-    """
-    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
     resolved_source = source if source is not None else os.environ.get('V3_AGY_NATIVE_161_ASSET')
     if not resolved_source:
-        return None
+        if version is not None:
+            raise ValueError('请设置 V3_AGY_NATIVE_161_ASSET 提供官方 1.6.1 执行体')
+        (destination / 'agy-native-candidate-unavailable').touch(mode=0o600)
+        return {'available': False, 'source_version': CANDIDATE_161_VERSION, 'sha256': ''}, None
     _stage_executable(resolved_source, destination / Path(CANDIDATE_161_BINARY).name, CANDIDATE_161_BYTES,
                       CANDIDATE_161_SHA256, '1.6.1 执行体')
-    return {'available': True, 'source_version': CANDIDATE_161_VERSION,
-            'bytes': CANDIDATE_161_BYTES, 'sha256': CANDIDATE_161_SHA256}
+    asset = {'available': True, 'source_version': CANDIDATE_161_VERSION,
+             'bytes': CANDIDATE_161_BYTES, 'sha256': CANDIDATE_161_SHA256}
+    return dict(asset), dict(asset)
 
 
 def native_document(value: dict, *, require_refresh: bool = True) -> dict:

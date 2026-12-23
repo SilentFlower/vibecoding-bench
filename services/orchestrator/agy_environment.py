@@ -17,9 +17,9 @@ from docker.errors import NotFound
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, create_environment, role_container
 from account_runtime import RuntimeBusy
 from account_update_identity import compatible_account_origin, configured_release, role_release
-from agy_auth import CANDIDATE_161_LABEL, CANDIDATE_161_SHA256, CANDIDATE_LABEL, CANDIDATE_SHA256, CANDIDATE_VERSION, TUI_BACKEND
+from agy_auth import CANDIDATE_161_LABEL, CANDIDATE_161_SHA256, TUI_BACKEND
 from agy_cli_logs import archive as archive_cli_logs
-from agy_kernel import IDENTIFIER, NATIVE_SOURCES, candidate_receipt, configured_paths, effective_kernel, kernel_id, request_kernel, selection, supports_tool_continuation
+from agy_kernel import IDENTIFIER, NATIVE_SOURCES, configured_paths, effective_kernel, kernel_id, request_kernel, selection, supports_tool_continuation
 from native_capture_policy import capture_enabled
 from native_criu_settings import read_settings as read_criu
 from resource_budget import account_limits, agy_worker_limits, default_account_memory
@@ -34,17 +34,15 @@ class BackgroundPreparationDeferred(ValueError):
     """等待当前账号、环境或节点重新具备后台准备资格。"""
 
 
-def sender_config(configuration: dict, fingerprint: dict, labels: dict, *, allow_transitional_1520: bool = False) -> dict:
+def sender_config(configuration: dict, fingerprint: dict, labels: dict) -> dict:
     """核对现役镜像并冻结 AGY 资源。
     @param configuration 网关配置。
     @param fingerprint 账号预算。
     @param labels 目标镜像。
-    @param allow_transitional_1520 仅滚动升级授权的运行中旧镜像容器允许校验过渡 1.5.20 标签。
     @return 发送器容量。
     """
-    required_label = CANDIDATE_LABEL if allow_transitional_1520 else CANDIDATE_161_LABEL
     if (labels.get('vibebench.agy-runtime-protocol') != '1'
-            or TUI_BACKEND not in (labels.get(required_label) or '').split(',')):
+            or TUI_BACKEND not in (labels.get(CANDIDATE_161_LABEL) or '').split(',')):
         raise ValueError('账号镜像缺少固定 AGY 1.6.1 运行能力')
     workers = configuration.get('concurrency')
     sender_mib, _ = agy_worker_limits(workers, fingerprint)
@@ -328,33 +326,12 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
         if selected_kernel is None:
             _apply_initial_preset(runtime, row, configuration)
         saved_kernel = selection(runtime, row)
-        transitional_1520 = False
-        transitional_meta = None
-        if previous is not None and selected_kernel is None and all(present) and saved_kernel is not None:
-            try:
-                saved_meta = candidate_receipt(runtime._root(row), saved_kernel)
-            except (OSError, ValueError):
-                saved_meta = None
-            if (isinstance(saved_meta, dict)
-                    and saved_meta.get('backend') == TUI_BACKEND
-                    and saved_meta.get('protocol_version') == 2
-                    and saved_meta.get('source_version') == CANDIDATE_VERSION
-                    and saved_meta.get('source_sha256') == CANDIDATE_SHA256):
-                # 仅滚动升级授权（compatible_account_origin）下仍在运行的老镜像 1.5.20 V2 容器在后台排队重建前不断流；
-                # 停机唤醒、新建、改选或重建均走下方现役 1.6.1 强制收敛。
-                transitional_1520 = True
-                transitional_meta = saved_meta
-        desired = sender_config(configuration,json.loads(row['fingerprint_json']),labels,
-                                allow_transitional_1520=transitional_1520)
-        if transitional_1520:
-            current_kernel, metadata = saved_kernel, transitional_meta
-        else:
-            current_kernel, metadata = request_kernel(runtime, row, image, selected_kernel or saved_kernel,
-                                                       verify=selected_kernel is not None)
+        desired = sender_config(configuration,json.loads(row['fingerprint_json']),labels)
+        current_kernel, metadata = request_kernel(runtime, row, image, selected_kernel or saved_kernel,
+                                                   verify=selected_kernel is not None)
         if selected_kernel is not None and all(present) and saved_kernel != current_kernel:
             raise ValueError('目标 AGY 角色选择与归档内核身份不一致')
-        desired = configured_paths(desired, current_kernel, metadata, labels,
-                                   allow_transitional_1520=transitional_1520)
+        desired = configured_paths(desired, current_kernel, metadata, labels)
         if all(present):
             try:
                 containers = {role:role_container(runtime,row,role) for role in ROLE_COLUMNS}

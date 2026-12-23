@@ -17,21 +17,20 @@ import verify_agy_images as verifier
 
 
 class AgyImageTests(unittest.TestCase):
-    """覆盖验收顺序、1.5.20/1.6.1 双资产校验、V2 依赖守卫、回滚预检与历史回退清单兼容。"""
+    """覆盖验收顺序、纯 1.6.1 资产校验、V2 依赖守卫、回滚预检、纯 1.6.1 回装同步重建与历史回退清单兼容。"""
 
     def setUp(self) -> None:
         """建立独立的同批引用。@return 无。"""
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.manifest = Path(temporary.name) / 'manifest.json'
-        asset = {'available': True, 'source_version': CANDIDATE_VERSION,
-                 'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
-        asset_161 = {'available': True, 'source_version': CANDIDATE_161_VERSION,
-                     'bytes': CANDIDATE_161_BYTES, 'sha256': CANDIDATE_161_SHA256}
+        self.asset_1520 = {'available': True, 'source_version': CANDIDATE_VERSION,
+                           'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
+        self.asset_161 = {'available': True, 'source_version': CANDIDATE_161_VERSION,
+                          'bytes': CANDIDATE_161_BYTES, 'sha256': CANDIDATE_161_SHA256}
         self.value = {
-            'agy_auth': dict(asset),
-            'agy_native_candidate': dict(asset),
-            'agy_native_161_candidate': dict(asset_161),
+            'agy_auth': dict(self.asset_161),
+            'agy_native_161_candidate': dict(self.asset_161),
             'images': {role: {'reference': 'synthetic-' + role} for role in ('control', 'account')},
         }
         self.manifest.write_text(json.dumps(self.value))
@@ -53,10 +52,12 @@ class AgyImageTests(unittest.TestCase):
         self.assertTrue(result['passed'])
 
     def test_missing_or_legacy_auth_asset_stops_before_any_container(self) -> None:
-        """能力声明缺失（含缺 1.6.1）或仍声明已退役 1.5.9 时，发行验收保持零容器启动。@return 无。"""
+        """能力声明缺失（含缺 1.6.1）、仍声明已退役 1.5.20/1.5.9 或携带 agy_native_candidate 时，发行验收保持零容器启动。@return 无。"""
         cases = [
             {name: value for name, value in self.value.items() if name != 'agy_auth'},
             {name: value for name, value in self.value.items() if name != 'agy_native_161_candidate'},
+            {**self.value, 'agy_auth': dict(self.asset_1520)},
+            {**self.value, 'agy_native_candidate': dict(self.asset_1520)},
             {**self.value, 'agy_auth': {'available': True, 'source_version': '1.5.9',
                 'bytes': LEGACY_SOURCE_BYTES, 'sha256': LEGACY_SOURCE_SHA256}},
         ]
@@ -70,7 +71,7 @@ class AgyImageTests(unittest.TestCase):
                 probe.assert_not_called()
 
     def test_candidate_image_checks_executable_pillow_homoglyph_and_no_legacy_v1(self) -> None:
-        """账号镜像验收核对 1.5.20 与 1.6.1 双执行体、GIF 解码、同形体规则、登记归档及退役制品已清除。@return 无。"""
+        """账号镜像验收核对纯 1.6.1 执行体、GIF/PDF 解码、同形体规则、登记归档，并强制断言 /usr/local/bin/agy-1.5.20 与 1.5.9 缺失。@return 无。"""
         with patch.object(verifier.manage, 'inspect_images'), patch.object(verifier.manage, 'command') as command, \
                 patch.object(verifier, 'native_probe', return_value={'passed': True}):
             self.assertTrue(verifier.verify_images(self.manifest)['passed'])
@@ -79,8 +80,8 @@ class AgyImageTests(unittest.TestCase):
         self.assertNotIn(CANDIDATE_BINARY, control)
         self.assertNotIn(CANDIDATE_161_BINARY, control)
         self.assertNotIn(REGISTRATION_IMAGE_PATH, control)
-        self.assertIn(CANDIDATE_BINARY, account)
-        self.assertIn(CANDIDATE_SHA256, account)
+        self.assertIn(f'assert not Path({CANDIDATE_BINARY!r}).exists()', account)
+        self.assertNotIn(CANDIDATE_SHA256, account)
         self.assertIn(CANDIDATE_161_BINARY, account)
         self.assertIn(CANDIDATE_161_SHA256, account)
         self.assertIn(REGISTRATION_IMAGE_PATH, account)
@@ -98,15 +99,15 @@ class AgyImageTests(unittest.TestCase):
         compile(account, '<account-verify>', 'exec')
 
     def test_inspect_images_accepts_dual_161_and_legacy_manifests_and_rejects_missing_161_label(self) -> None:
-        """宿主机镜像校验核对 1.6.1 标签、兼容历史 1.5.20/1.5.9 清单，拒绝缺失 1.6.1 标签的双版本清单。@return 无。"""
+        """宿主机镜像校验核对纯 1.6.1 标签、兼容历史 1.5.20/1.5.9 清单，拒绝缺失 1.6.1 标签的清单。@return 无。"""
         def run_case(auth_asset: dict, label_sha: str, candidate_label: str,
                      *, include_1520: bool = True, include_161: bool = False, label_161: str = '') -> None:
             manifest = {
                 'schema': 3, 'layout_version': 2, 'release': 'ci-1-1', 'parent_revision': 'p' * 40, 'gateway_revision': 'g' * 40,
                 'credential_ownership_protocol': 1, 'system_update_protocol': 1,
                 'agy_auth': auth_asset,
-                **({'agy_native_candidate': self.value['agy_native_candidate']} if include_1520 else {}),
-                **({'agy_native_161_candidate': self.value['agy_native_161_candidate']} if include_161 else {}),
+                **({'agy_native_candidate': dict(self.asset_1520)} if include_1520 else {}),
+                **({'agy_native_161_candidate': dict(self.asset_161)} if include_161 else {}),
                 'images': {
                     'control': {'reference': 'ghcr.io/silentflower/flower2api-control:v3-ci-1-1', 'digest': 'sha256:' + '1' * 64},
                     'account': {'reference': 'ghcr.io/silentflower/flower2api-account:v3-ci-1-1', 'digest': 'sha256:' + '2' * 64},
@@ -127,9 +128,10 @@ class AgyImageTests(unittest.TestCase):
                     labels.update({
                         'vibebench.agy-auth-source-sha256': label_sha,
                         'vibebench.agy-runtime-source-sha256': label_sha,
-                        CANDIDATE_LABEL: candidate_label,
                         CANDIDATE_161_LABEL: label_161,
                     })
+                    if candidate_label:
+                        labels[CANDIDATE_LABEL] = candidate_label
                 return json.dumps([{'Id': manifest['images'][role]['digest'], 'Config': {'Labels': labels}}])
 
             with patch.object(verifier.manage, 'command', side_effect=fake_command):
@@ -137,21 +139,21 @@ class AgyImageTests(unittest.TestCase):
 
         legacy_auth = {'available': True, 'source_version': '1.5.9',
                        'bytes': LEGACY_SOURCE_BYTES, 'sha256': LEGACY_SOURCE_SHA256}
-        # 阶段 1 过渡双执行体、未来阶段 2 纯 1.6.1 清单、历史 1.5.20 与 1.5.9 回退清单均应通过核验。
-        run_case(self.value['agy_auth'], CANDIDATE_SHA256, 'agy_tui', include_161=True, label_161='agy_tui')
-        run_case(self.value['agy_native_161_candidate'], CANDIDATE_161_SHA256, '',
+        # 阶段 2 纯 1.6.1 清单、阶段 1 过渡双执行体、历史 1.5.20 与 1.5.9 回退清单均应通过只读核验。
+        run_case(self.asset_161, CANDIDATE_161_SHA256, '',
                  include_1520=False, include_161=True, label_161='agy_tui')
-        run_case(self.value['agy_auth'], CANDIDATE_SHA256, 'agy_tui', include_161=False, label_161='')
+        run_case(self.asset_1520, CANDIDATE_SHA256, 'agy_tui', include_161=True, label_161='agy_tui')
+        run_case(self.asset_1520, CANDIDATE_SHA256, 'agy_tui', include_161=False, label_161='')
         run_case(legacy_auth, LEGACY_SOURCE_SHA256, 'agy,agy_tui', include_161=False, label_161='')
         with self.assertRaisesRegex(ValueError, '1.6.1 候选执行能力'):
-            run_case(self.value['agy_auth'], CANDIDATE_SHA256, 'agy_tui', include_161=True, label_161='')
+            run_case(self.asset_1520, CANDIDATE_SHA256, 'agy_tui', include_161=True, label_161='')
         with self.assertRaisesRegex(ValueError, '1.6.1 候选执行能力'):
-            run_case(self.value['agy_native_161_candidate'], CANDIDATE_161_SHA256, '',
+            run_case(self.asset_161, CANDIDATE_161_SHA256, '',
                      include_1520=False, include_161=True, label_161='')
         for rejected in ('agy', ''):
             with self.subTest(rejected=rejected):
                 with self.assertRaisesRegex(ValueError, '1.5.20 候选执行能力'):
-                    run_case(self.value['agy_auth'], CANDIDATE_SHA256, rejected)
+                    run_case(self.asset_1520, CANDIDATE_SHA256, rejected)
 
     def test_rollback_precheck_blocks_stopped_startup_and_pending_161_accounts(self) -> None:
         """回滚到不含 1.6.1 的旧镜像前，必须拦住已停机账号、首启配置与待切/错误记录中的 1.6.1 绑定。@return 无。"""
@@ -396,30 +398,246 @@ class AgyImageTests(unittest.TestCase):
                 legacy_host._require_agy_161_target_support(selected)
 
     def test_manage_build_rejects_missing_161_asset_before_registration_or_docker(self):
-        """启用 AGY 构建但缺失 V3_AGY_NATIVE_161_ASSET 时，manage.build 必须在打包登记包和 Docker 构建前即刻报错。@return 无。"""
+        """显式要求 1.6.1 但缺失 V3_AGY_NATIVE_161_ASSET 或传入已退役 1.5.20 时，manage.build 必须在打包登记包和 Docker 构建前报错。@return 无。"""
+        import os
         import agy_artifact
         import manage
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             manifest = root / 'manifest.json'
-            fake_candidate = {'available': True, 'source_version': '1.5.20', 'bytes': 1, 'sha256': 'a' * 64}
-            fake_auth = {'available': True, 'source_version': '1.5.20', 'bytes': 1, 'sha256': 'a' * 64}
 
             def fake_command(*args, **_kwargs):
                 if args[:2] == ('git', 'rev-parse'):
                     return '0' * 40 + '\n'
                 if args[:2] == ('git', 'status'):
                     return ''
-                raise AssertionError(f'缺失 1.6.1 执行体时不得继续执行构建命令: {args}')
+                raise AssertionError(f'校验未通过时不得继续执行构建命令: {args}')
+
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch.object(manage, '_build_arguments', return_value=['docker', 'build']), \
+                    patch.object(manage, 'command', side_effect=fake_command), \
+                    patch.object(manage, 'stage_asset', return_value={'version': '1', 'sha256': 'b' * 64, 'bytes': 1}), \
+                    patch.object(agy_artifact, 'prepare_registration', side_effect=AssertionError('不应执行登记包构建')):
+                with self.assertRaisesRegex(ValueError, 'V3_AGY_NATIVE_161_ASSET'):
+                    manage.build('ci-missing-161', manifest, prebuilt=False, agy_candidate_version='1.6.1')
+                with self.assertRaisesRegex(ValueError, '候选版本无效'):
+                    manage.build('ci-retired-1520', manifest, prebuilt=False, agy_candidate_version='1.5.20')
+            self.assertFalse(manifest.exists())
+
+    def test_manage_build_emits_pure_161_manifest_and_build_args_without_1520(self):
+        """manage.build 仅传递 1.6.1 构建参数并生成无 agy_native_candidate 的纯 1.6.1 清单。@return 无。"""
+        import hashlib
+        import agy_artifact
+        import build_tui_kernel
+        import manage
+        import package_tui_kernel
+        from native_release_record import IMAGE_LABEL
+        from tui_kernel_catalog import ABI as TUI_KERNEL_ABI
+        from tui_kernel_update import KERNEL_LABEL
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / 'manifest.json'
+            docker_calls = []
+            runtime_identity = {'sha256': 'b' * 64, 'bytes': 1}
+            paired_kernel = {}
+
+            def fake_build_kernel(_snapshot, out_dir):
+                digest = '9' * 64
+                (out_dir / digest).mkdir(parents=True, exist_ok=True)
+                return digest
+
+            def fake_package_kernel(_snapshot, target):
+                target.write_bytes(b'synthetic-kernel-zip')
+                digest = '9' * 64
+                paired_kernel.update({
+                    'abi': TUI_KERNEL_ABI,
+                    'manifest_sha256': digest,
+                    'size': target.stat().st_size,
+                    'sha256': hashlib.sha256(target.read_bytes()).hexdigest(),
+                })
+                return digest
+
+            def fake_command(*args, **_kwargs):
+                if args[:2] == ('git', 'rev-parse'):
+                    return '0' * 40 + '\n'
+                if args[:2] == ('git', 'status'):
+                    return ''
+                if args[:2] == ('docker', 'build'):
+                    docker_calls.append(args)
+                    return ''
+                if args[:3] == ('docker', 'image', 'inspect'):
+                    role = 'control' if 'control' in args[3] else 'account'
+                    labels = {'vibebench.cli-scratchpad-storage': '1'} if role == 'control' else {
+                        'vibebench.cli-scratchpad-protocol': '1',
+                        'vibebench.tui-kernel-abi': TUI_KERNEL_ABI,
+                        KERNEL_LABEL: json.dumps(paired_kernel, separators=(',', ':')),
+                        IMAGE_LABEL: json.dumps(runtime_identity, separators=(',', ':')),
+                    }
+                    return json.dumps([{'Id': 'sha256:' + ('1' if role == 'control' else '2') * 64,
+                                        'Size': 1234, 'Os': 'linux', 'Architecture': 'amd64',
+                                        'Config': {'Labels': labels}}])
+                raise AssertionError(f'unexpected command: {args}')
 
             with patch.object(manage, '_build_arguments', return_value=['docker', 'build']), \
                     patch.object(manage, 'command', side_effect=fake_command), \
-                    patch.object(manage, 'stage_asset', return_value={'version': '1', 'sha256': 'b' * 64, 'bytes': 1}), \
-                    patch.object(manage, 'stage_native_candidate', return_value=(fake_auth, fake_candidate)), \
-                    patch.object(manage, 'stage_native_161_candidate', return_value=None), \
-                    patch.object(agy_artifact, 'prepare_registration', side_effect=AssertionError('不应执行登记包构建')):
-                with self.assertRaisesRegex(ValueError, 'V3_AGY_NATIVE_161_ASSET'):
-                    manage.build('ci-missing-161', manifest, prebuilt=False)
-            self.assertFalse(manifest.exists())
+                    patch.object(manage, '_image_config_digest', return_value='sha256:' + '3' * 64), \
+                    patch.object(manage, 'stage_asset', return_value={'version': '1', **runtime_identity}), \
+                    patch.object(manage, 'stage_native_candidate',
+                                 return_value=(dict(self.asset_161), dict(self.asset_161))) as stage_fn, \
+                    patch.object(manage, 'restore_upstream_checkout_bytes'), \
+                    patch.object(manage, '_build_source_digests', return_value=('4' * 64, '5' * 64)), \
+                    patch.object(manage, 'deduplicate_immutable_tree'), \
+                    patch.object(manage.subprocess, 'run', return_value=SimpleNamespace(returncode=1)), \
+                    patch.object(agy_artifact, 'prepare_registration') as prep_reg, \
+                    patch.object(build_tui_kernel, 'build', side_effect=fake_build_kernel), \
+                    patch.object(package_tui_kernel, 'package_kernel', side_effect=fake_package_kernel):
+                manage.build('ci-pure-161', manifest, prebuilt=False, agy_candidate_version='1.6.1')
+            stage_fn.assert_called_once()
+            prep_reg.assert_called_once()
+            self.assertEqual(2, len(docker_calls))
+            for call_args in docker_calls:
+                joined = ' '.join(call_args)
+                self.assertNotIn('V3_AGY_NATIVE_CANDIDATE_', joined)
+                self.assertIn(f'V3_AGY_NATIVE_161_SHA256={CANDIDATE_161_SHA256}', joined)
+                self.assertIn('V3_AGY_NATIVE_161_BACKENDS=agy_tui', joined)
+            emitted = json.loads(manifest.read_text())
+            self.assertEqual(self.asset_161, emitted['agy_auth'])
+            self.assertEqual(self.asset_161, emitted['agy_native_161_candidate'])
+            self.assertNotIn('agy_native_candidate', emitted)
+
+    def test_dockerfile_and_dockerignore_physically_exclude_1520_and_bind_tui_deps_to_161(self):
+        """静态守卫：Dockerfile 与 dockerignore 物理剔除 agy-1.5.20、旧构建参数与 1520 标签，且依赖门控绑定 1.6.1。@return 无。"""
+        root = Path(__file__).resolve().parents[2]
+        dockerfile = (root / 'images/v3/Dockerfile').read_text(encoding='utf-8')
+        dockerignore = (root / 'images/v3/Dockerfile.dockerignore').read_text(encoding='utf-8')
+        self.assertNotIn('V3_AGY_NATIVE_CANDIDATE_', dockerfile)
+        self.assertNotIn('vibebench.agy-runtime-1520-candidates', dockerfile)
+        self.assertIn('test ! -e /usr/local/bin/agy-1.5.20', dockerfile)
+        self.assertIn('if [ -n "$V3_AGY_NATIVE_161_BACKENDS" ]; then', dockerfile)
+        self.assertIn('vibebench.agy-runtime-source-sha256=$V3_AGY_NATIVE_161_SHA256', dockerfile)
+        self.assertIn('vibebench.agy-auth-source-sha256=$V3_AGY_NATIVE_161_SHA256', dockerfile)
+        self.assertNotIn('!agy-native-candidate/agy-1.5.20', dockerignore)
+        self.assertIn('!agy-native-candidate/agy-1.6.1', dockerignore)
+
+    def test_pure_161_downgrade_to_dual_binary_target_disables_local_rollout_while_upgrades_stay_rolling(self):
+        """P1-1 回归：纯 1.6.1 切回历史双执行体目标时禁止本机后台滚动改为同步重建；正向升至纯 1.6.1 与后续升级保持滚动快切。@return 无。"""
+        host = object.__new__(host_mod.HostDeployment)
+        ctl = {'Id': 'sha256:ctl', 'Config': {'Labels': {
+            'vibebench.local-account-rollout': '1',
+            'vibebench.tui-kernel-rollout': '1',
+        }}}
+        acc_dual = {'Id': 'sha256:acc-dual', 'Config': {'Labels': {
+            CANDIDATE_LABEL: 'agy_tui',
+            CANDIDATE_161_LABEL: 'agy_tui',
+        }}}
+        acc_pure_161_a = {'Id': 'sha256:acc-161-a', 'Config': {'Labels': {
+            CANDIDATE_161_LABEL: 'agy_tui',
+        }}}
+        acc_pure_161_b = {'Id': 'sha256:acc-161-b', 'Config': {'Labels': {
+            CANDIDATE_161_LABEL: 'agy_tui',
+        }}}
+        sel_a = {'selection': {'control': {'reference': 'ctl:a'}, 'account': {'reference': 'acc:a'}}}
+        sel_b = {'selection': {'control': {'reference': 'ctl:b'}, 'account': {'reference': 'acc:b'}}}
+
+        # 1. 阶段 1（双执行体）→ 阶段 2（纯 1.6.1）：允许本机后台滚动。
+        with patch.object(host, 'verify_images', side_effect=[{'control': ctl, 'account': acc_dual},
+                                                              {'control': ctl, 'account': acc_pure_161_a}]):
+            self.assertTrue(host.supports_local_rollout(sel_a, sel_b))
+        # 2. 阶段 2（纯 1.6.1）→ 后续纯 1.6.1：允许本机后台滚动。
+        with patch.object(host, 'verify_images', side_effect=[{'control': ctl, 'account': acc_pure_161_a},
+                                                              {'control': ctl, 'account': acc_pure_161_b}]):
+            self.assertTrue(host.supports_local_rollout(sel_a, sel_b))
+        # 3. 阶段 2（纯 1.6.1）→ 历史双执行体（如 v1.68.0）：关闭本机后台滚动，强制同步重建后再开放准入。
+        with patch.object(host, 'verify_images', side_effect=[{'control': ctl, 'account': acc_pure_161_a},
+                                                              {'control': ctl, 'account': acc_dual}]):
+            self.assertFalse(host.supports_local_rollout(sel_a, sel_b))
+
+        # 4. 沿真实 SystemUpdater._execute 与 HostDeployment.supports_local_rollout 执行历史 install 与 rollback：
+        #    两条入口均调用同步 update_environments 而非 stage_local_rollout，确保旧控制端接管前完成本机账号重建。
+        from collections import deque
+        from contextlib import nullcontext
+        import threading
+        import system_updater as updater_mod
+        from unittest.mock import MagicMock
+
+        for action in ('install', 'rollback'):
+            with self.subTest(action=action):
+                updater = object.__new__(updater_mod.SystemUpdater)
+                updater.root = self.manifest.parent
+                updater.lock = threading.RLock()
+                updater.policy = {'schema_version': 1, 'deployment': 'test'}
+                updater.state = {'revision': 'rev-1', 'history': [], 'current': sel_a,
+                                 'active_operation': 'op-1', 'account_rollout_operation': None}
+                updater._events = deque()
+                updater._event_lock = threading.Lock()
+                updater._event_cond = threading.Condition(updater._event_lock)
+                updater._event_seq = 0
+                updater._sse_subscribers = 0
+                backend = MagicMock()
+                events = []
+                backend.fast_transition.return_value = True
+
+                def real_supports_rollout(orig, target):
+                    with patch.object(host, 'verify_images', side_effect=[
+                        {'control': ctl, 'account': acc_pure_161_a},
+                        {'control': ctl, 'account': acc_dual},
+                    ]):
+                        return host.supports_local_rollout(orig, target)
+
+                running_agy = {
+                    'environment_id': 'a' * 32, 'platform': 'antigravity', 'gateway_account_id': 7,
+                    'generation': 3, 'node_kind': 'local',
+                    'roles': {role: {'state': 'running', 'image_id': acc_pure_161_a['Id']}
+                              for role in ('network', 'cli', 'sender')},
+                }
+                backend.supports_local_rollout.side_effect = real_supports_rollout
+                backend.capture.return_value = {'environments': [running_agy], 'nodes': []}
+                backend.drained.return_value = {'ready': True, 'blockers': []}
+                backend.plan_tui_kernel.return_value = None
+                backend.prepare.side_effect = lambda *_a, **_kw: events.append('prepare')
+                backend.verify_prepared.side_effect = lambda *_a, **_kw: events.append('verify_prepared')
+                backend.switch.side_effect = lambda *_a, **_kw: events.append('switch')
+                backend.update_environments.side_effect = lambda *_a, **_kw: events.append('update_environments')
+                backend.health.side_effect = lambda *_a, **_kw: events.append('health')
+                backend.release.side_effect = lambda *_a, **_kw: events.append('release')
+                backend.prefetch_nodes = None
+                backend.resume_nodes = None
+                backend.prepare_nodes = None
+                backend.validate_settled_switch = None
+                updater.backend = backend
+                updater._stop_active_prefetch = lambda: None
+                updater.cleanup_idle_images = lambda *_a, **_kw: None
+                updater._cancelled = lambda _op: False
+                updater._phase = lambda op, phase, **_kw: op.__setitem__('phase', phase)
+                updater._record = lambda _op: None
+                updater._acquire_update_storage = lambda: None
+                updater._pending_tui_kernel = lambda _sel: None
+                updater._retention_change = nullcontext
+                updater._start_post_install_cleanup = lambda: None
+                updater._start_rollout = lambda: None
+                updater._finish = lambda *_a, **_kw: None
+                target_sel = {'release': {'release': 'system-ci-old', 'schema_version': 1},
+                              'selection': {'control': {'reference': 'ctl:b'}, 'account': {'reference': 'acc:b'}}}
+                # 严格遵循真实合同：仅 install 允许携带 prepared_operation_id，rollback 不携带。
+                request_payload = {'drain_timeout_seconds': 60}
+                if action == 'install':
+                    request_payload['prepared_operation_id'] = 'prep-1'
+                operation = {
+                    'operation_id': 'op-1', 'action': action, 'phase': 'preparing',
+                    'target_release': 'system-ci-old',
+                    'original': {'release': {'release': 'system-ci-new'}, **sel_a},
+                    'target': target_sel['release'], 'selected': target_sel,
+                    'request': request_payload,
+                }
+                updater._execute(operation)
+                self.assertEqual(operation['phase'], 'succeeded')
+                self.assertFalse(operation['rolling_accounts'])
+                self.assertEqual(events, [
+                    'verify_prepared' if action == 'install' else 'prepare',
+                    'switch', 'update_environments', 'health', 'release',
+                ])
+                backend.stage_local_rollout.assert_not_called()
 

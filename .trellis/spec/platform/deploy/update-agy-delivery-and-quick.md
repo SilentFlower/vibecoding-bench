@@ -5,48 +5,49 @@ triggers: [AGY产物交付, 中央快速换版, 节点独立更新]
 
 # AGY 产物交付与中央快速换版契约
 
-## Scenario: AGY 1.5.20 官方执行体随镜像交付与发行前验收
+## Scenario: AGY 1.6.1 官方执行体随镜像交付与发行前验收
 
 ### 1. Scope / Trigger
 
-修改 AGY 固定 1.5.20 执行映像的 CI 输入、Docker 上下文、单 V2 登记包、V2 镜像依赖及正式发布完整性检查时适用。已退役的 `1.5.9` 执行体、`agy-runtime-build` C 编译层与 `agy-criu` 已物理移除。
+修改 AGY 固定 1.6.1 执行映像的 CI 输入、Docker 上下文、单 V2 登记包、V2 镜像依赖及正式发布完整性检查时适用。已退役的 `1.5.9` 与 `1.5.20` 执行体、`agy-runtime-build` C 编译层与 `agy-criu` 均已物理移除。
 
 ### 2. Signatures
 
 ```bash
-python3 deploy/flower2api/agy_artifact.py prepare-candidate --directory <构建私有目录> [--source <官方tar.gz>]
+python3 deploy/flower2api/agy_artifact.py prepare-candidate --version 1.6.1 --directory <构建私有目录> [--source <官方tar.gz>]
 python3 deploy/flower2api/agy_artifact.py prepare-registration --directory <登记输出目录>
 sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_images.py --manifest releases/v3-local.json
 ```
 
-- `prepare-candidate --version all` 流式下载并双层校验官方过渡 `1.5.20`（281662176 字节，SHA-256 `f4fd2a6b...`）与现役 `1.6.1`（369959912 字节，SHA-256 `93a2c733...`）归档与唯一成员 `antigravity`，原子发布为 `agy-1.5.20` 与 `agy-1.6.1` 并经 `GITHUB_ENV` 写入 `V3_AGY_NATIVE_CANDIDATE_ASSET` 与 `V3_AGY_NATIVE_161_ASSET`。
+- `prepare-candidate --version 1.6.1` 流式下载并双层校验官方 `1.6.1`（369959912 字节，SHA-256 `93a2c733...`）归档与唯一成员 `antigravity`，原子发布为 `agy-1.6.1` 并经 `GITHUB_ENV` 写入 `V3_AGY_NATIVE_161_ASSET`；拒绝 `1.5.20` / `all` 等已退役输入。
 - `verify_agy_runtime.native_probe(image, *, crash=False, image_package=False, preset='1.6.1-v2')` 正式验收以 `image_package=True` 验证镜像内单 `1.6.1-v2` 登记包（273943 字节，SHA-256 `6d3d92c3...`）的正常与 `SIGKILL` 退出，只挂合成状态。
 - 探针失败在 stderr 输出脱敏 `event=agy-probe-failure`（含 `phase`、`credential_generation`、`capture_failed` 及白名单 `state/event_counts/error_codes/runtime`）；清理异常另输出 `event=agy-probe-cleanup-failure,steps=[connection|container|state|client]`。
 
 ### 3. Contracts
 
-- 官方 `1.5.20` 归档固定为 103733851 字节、SHA-256 `7a29d559...`（执行体 281662176 字节，`f4fd2a6b...`）；官方 `1.6.1` 归档固定为 130971707 字节、SHA-256 `773d7e6b...`（执行体 369959912 字节，`93a2c733...`），均保持在 Git 源码之外。
-- Dockerfile 专属白名单允许 `agy-native-candidate/agy-1.5.20`（阶段 1 兼容过渡底座，供老宿主 `system_updater` 跨版升级验收）、`agy-native-candidate/agy-1.6.1`、缺省标记与 `orchestrator/agy_runtime/**`。`system_release.py` 在任一现役候选（`candidate` 或 `candidate_161`）存在时均将 `REGISTRATION_SHA256` 纳入账号 `content_sha256` 身份。
-- 阶段 1 正式构建暂存双执行体产出过渡清单，读侧 `auth_asset_identity` 与 `inspect_images` 提前放宽兼容纯 `1.6.1` 清单及历史 `1.5.20`/`1.5.9` 清单。进入阶段 2 物理删除 `agy-1.5.20` 前，生产节点须先升级至阶段 1 并完成同协议独立宿主更新器源码刷新与离线包验收。整批回滚至不含 `1.6.1` 标签的旧镜像前，宿主预检拦截全部本地/远程 `1.6.1` 账号、Unified OAuth 凭据与未收口凭据操作。
-- `verify_agy_images.py` 在发布前通过 `sudo` 调用同一虚拟环境，在 UID 1001、断网、只读根、cap-drop 容器内核对：`pyte`、真实多帧 GIF→PNG 解码、生产 `python3 -I -B` 调用 `1.6.1-v2` 登记包内 `pdf_render.py` + `pypdfium2==5.15.2` 渲染多页 PDF、同形体规则摘要、`agy-1.6.1`（及过渡 `agy-1.5.20` 若清单声明）与单 `1.6.1-v2` 登记包、退役文件缺失，以及 `1.6.1-v2` 正常停机与 `SIGKILL` 物理退出零模型提交门禁；账号镜像同步发射 `vibebench.agy-pdf-render-protocol="1"`。
+- 官方 `1.6.1` 归档固定为 130971707 字节、SHA-256 `773d7e6b...`（执行体 369959912 字节，`93a2c733...`），保持在 Git 源码之外。
+- Dockerfile 专属白名单仅允许 `agy-native-candidate/agy-1.6.1`、缺省标记与 `orchestrator/agy_runtime/**`，显式移除 `!agy-native-candidate/agy-1.5.20` 与 `V3_AGY_NATIVE_CANDIDATE_*` / `vibebench.agy-runtime-1520-candidates`，并将 `/tmp/agy-tui-requirements.txt` 安装门控及 `vibebench.agy-auth-source-sha256` / `vibebench.agy-runtime-source-sha256` 统一切至 `1.6.1`。`system_release.py` 在 `candidate_161` 存在时继续将 `REGISTRATION_SHA256` 纳入账号 `content_sha256` 身份。
+- 新发行构建仅产出纯 `1.6.1` 清单（`agy_auth` 指向 `1.6.1` 且省略 `agy_native_candidate`）；`release_ci.py::validate_publish_source` 与 `verify_agy_images.py` 均在任何外部发布或容器启动前拒绝带 `1.5.20` 声明的新清单。读侧 `auth_asset_identity` 与 `manage.py::inspect_images` 保留对历史 `1.5.20`/`1.5.9` 发行清单的只读兼容。
+- **跨版升级与回装边界**：生产节点须先升级阶段 1 收敛至 `1.6.1-v2` 并按同协议源码刷新流程更新宿主（`upgrade_system_updater.py` 仅处理 v1→v2；未刷新 `v1.68.0` 宿主在离线包降级路径会拒收纯 `1.6.1` 清单，在线拉取路径不触发旧版本白名单）；`system_update_host.py::_supports_agy_account_rollout` 在纯 `1.6.1` 来源经历史「安装」切回含 `1520` 标签的双执行体目标（如 `v1.68.0`）时关闭本机后台滚动、改为同步重建后再开放准入，防止旧控制端 503，正向升至纯 `1.6.1` 与后续升级仍保持零停机快切。该保护须先对独立宿主完成阶段 2 同协议源码刷新后生效，刷新前退回历史双执行体版本须使用显式 `rollback` 入口。整批回滚至不含 `1.6.1` 标签的旧镜像前，宿主预检拦截全部本地/远程 `1.6.1` 账号、Unified OAuth 凭据与未收口凭据操作。
+- `verify_agy_images.py` 在发布前通过 `sudo` 调用同一虚拟环境，在 UID 1001、断网、只读根、cap-drop 容器内核对：`pyte`、真实多帧 GIF→PNG 解码、生产 `python3 -I -B` 调用 `1.6.1-v2` 登记包内 `pdf_render.py` + `pypdfium2==5.15.2` 渲染多页 PDF、同形体规则摘要、`agy-1.6.1` 与单 `1.6.1-v2` 登记包、**强制断言 `/usr/local/bin/agy-1.5.20` 与 `/usr/local/bin/agy-1.5.9` 等退役文件缺失**，以及 `1.6.1-v2` 正常停机与 `SIGKILL` 物理退出零模型提交门禁；账号镜像同步发射 `vibebench.agy-pdf-render-protocol="1"`。
 - 连接、容器、临时状态及 Docker 客户端独立尝试清理；诊断或清理异常保留原验证错误。原验证成功而清理失败时返回非零状态。
 
 ### 4. Validation & Error Matrix
 
 | 条件 | 结果 |
 | --- | --- |
-| 归档链接、长度/摘要或成员名不符 | 非零退出；新输入保持未发布 |
+| 归档链接、长度/摘要、成员名不符或请求退役版本 `1.5.20`/`all` | 非零退出；新输入保持未发布 |
 | 下载中断 | 临时目录清理，零残留执行体 |
-| 正式清单缺失能力、仍声明已退役 `1.5.9` 或实际镜像标签失配 | 在镜像推送和签发前拒绝 |
-| `Pillow` GIF/PNG 解码、同形体规则、V2 能力或零模型退出验收失败 | 阻止候选交付及正式发布 |
+| 正式清单缺失 `1.6.1` 能力、仍声明已退役 `1.5.20`/`1.5.9` 或携带 `agy_native_candidate`，或镜像标签失配 | 在容器启动、镜像推送和签发前拒绝 |
+| 账号镜像残存 `/usr/local/bin/agy-1.5.20`、`Pillow` GIF/PNG 解码、同形体规则、V2 能力或零模型退出验收失败 | 阻止候选交付及正式发布 |
 | 普通 runner 直接调用需改属状态的探针 | `PermissionError`；工作流须通过 `sudo` 调用同一解释器 |
 | 退出观察窗口内仍有监督器或 `/memfd:agy-native-runtime` 存活 | 诊断标记 `shutdown`，候选交付拒绝 |
 | 单项清理失败 | 后续清理继续；保留首错，原成功路径转为清理失败 |
 
 ### 5. Scenarios and Examples
 
-- 正常：CI 准备并双层校验官方 `1.5.20` 与 `1.6.1` 双执行体 → `manage.py build` 单次暂存并打包双 V2 登记包 → `verify_agy_images.py` 验收镜像内依赖与 `1.5.20-v2`/`1.6.1-v2` 双预设断网探针 → 手动构建保存清单，正式发布继续原兼容、签名流程。
-- 边界：在线 GHCR 正常拉取直接升级；已有 `v2` 宿主如需离线包或保留 GHCR 失败自动降级 bundle 能力，须先按同协议源码刷新流程同步宿主更新器源码副本；整批回退历史 `1.5.9` 发行仍可被新版校验器加载。
+- 正常：CI 准备并双层校验官方 `1.6.1` 执行体 → `manage.py build --agy-candidate-version 1.6.1` 单次暂存并打包单 `1.6.1-v2` 登记包 → `verify_agy_images.py` 验收镜像内依赖、断言 `/usr/local/bin/agy-1.5.20` 缺失并跑 `1.6.1-v2` 断网探针 → 手动构建保存清单，正式发布继续原兼容、签名流程。
+- 边界：已刷新阶段 1 源码的 `v2` 宿主通过在线 GHCR 与离线 `v3-images.tar.gz` 均可平滑升级至纯 `1.6.1` 阶段 2 发行；整批回退历史 `1.5.20`/`1.5.9` 发行仍可被新版校验器只读加载，经历史「安装」切回双执行体目标自动走同步重建。
 - 错误用法：删除 `agy-runtime-build` 时一并移除 `/opt/v3/python/agy_runtime/resources/system-prompt-homoglyph-v1.json` 或放任 `Pillow` 静默退回源码编译。正确处理：原位只读保留规则文件、强制 `--only-binary=:all:` 安装并在 `verify_agy_images.py` 实跑 GIF→PNG 解码与摘要核验。
 - 故障定位：正式CI准备失败时先保留受控阶段与资源摘要，再删除临时根。错误用法是把完整HOME或原生日志直接打印；正确处理是先做白名单投影，再依据正式CI证据定位根因。
 - 预算边界：旧代退役45秒、新代启动约8秒仍可处于原有生命周期预算内。错误用法是给整代准备45秒截止；正确处理是使用现有120秒请求上限，并在退役后及Popen前复核原截止。

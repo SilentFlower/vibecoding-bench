@@ -1,8 +1,8 @@
 name: flower2api AGY 官方执行体
-description: 核对并准备 AGY 1.5.20 与 1.6.1 官方执行体
+description: 核对并准备 AGY 1.6.1 官方执行体
 runs:
   using: composite
   steps:
-    - name: 准备官方 AGY 1.5.20 与 1.6.1 执行体
+    - name: 准备官方 AGY 1.6.1 执行体
       shell: bash
-      run: python3 deploy/flower2api/agy_artifact.py prepare-candidate --version all --directory "$RUNNER_TEMP/agy-candidates"
+      run: python3 deploy/flower2api/agy_artifact.py prepare-candidate --version 1.6.1 --directory "$RUNNER_TEMP/agy-candidates"

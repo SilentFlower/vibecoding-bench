@@ -427,8 +427,8 @@ class AgyEnvironmentTests(unittest.TestCase):
         self.assertEqual(observed_selection['saved'], k161)
         self.assertEqual(selection(self.runtime, row72), k161)
 
-    def test_rolling_upgrade_keeps_transitional_1520_running_container_serving(self):
-        """P1-2：中央切至阶段 1 后，滚动升级授权（compatible_account_origin）下的旧 1.5.20 V2 运行容器继续不断流返回绑定；无过渡授权时强制收敛至 1.6.1。@return 无。"""
+    def test_rolling_upgrade_rejects_legacy_1520_only_running_container_without_161_label(self):
+        """阶段 2 清理 1.5.20 过渡放行后，即使存在 compatible_account_origin 授权，仅含 1.5.20 标签的旧镜像运行容器也直接拒绝。@return 无。"""
         row = register(self.runtime, 81)
         self.runtime._update(row, state='ready', generation=2, container_id='cli',
                              network_container_id='network', sender_container_id='sender')
@@ -441,7 +441,6 @@ class AgyEnvironmentTests(unittest.TestCase):
         self.runtime.gateway._request.return_value = config
         self.runtime.client.images.get.return_value = old_image
 
-        # 在盘面构造真实合法的历史 1.5.20-v2 登记目录与 sender.json（无 1.6.1 标签的旧镜像运行中）。
         sender_dir = self.runtime._root(row) / 'runtime/sender'
         kmeta = {'backend': 'agy_tui', 'protocol_version': 2, 'source_version': '1.5.20',
                  'source_sha256': CANDIDATE_SHA256, 'files': {}}
@@ -452,26 +451,19 @@ class AgyEnvironmentTests(unittest.TestCase):
         binding = {'account_id': 81, 'environment_id': row['environment_id'], 'generation': 2,
                    'release_id': 'old-release', 'endpoint': 'http://synthetic:8091',
                    'secret': 'synthetic-secret-at-least-32-bytes'}
-        options = configured_paths(
-            sender_config(config, json.loads(row['fingerprint_json']), old_labels, allow_transitional_1520=True),
-            kid, kmeta, old_labels, allow_transitional_1520=True,
-        )
-        atomic_json(sender_dir / 'sender.json', {'binding': binding, 'agy': options, 'proxy_source': config['proxy_url']})
-        self.runtime._wait_network = Mock()
-        self.runtime._sender_active = Mock(return_value=0)
+        atomic_json(sender_dir / 'sender.json', {
+            'binding': binding,
+            'agy': {'backend': 'agy_tui', 'protocol_version': 2, 'source_sha256': CANDIDATE_SHA256,
+                    'binary_path': '/usr/local/bin/agy-1.5.20', 'module_root': f'/run/v3/agy-kernels/{kid}',
+                    'work_root': f'/native/agy/kernels/{kid}', 'adapter_revision': kid},
+            'proxy_source': config['proxy_url'],
+        })
         running_container = SimpleNamespace(status='running', attrs={'Image': 'sha256:old-1520-img'}, reload=lambda: None)
 
         origin = {'release': 'old-release', 'image_id': 'sha256:old-1520-img'}
         with patch('agy_environment.compatible_account_origin', return_value=origin), \
                 patch('agy_environment.role_release', return_value='old-release'), \
                 patch('agy_environment.role_container', return_value=running_container):
-            result = transport(self.runtime, 81, wake=True)
-        self.assertEqual(result['endpoint'], binding['endpoint'])
-        self.assertEqual(result['agy_request_backend'], 'agy_tui')
-
-        # 撤掉滚动过渡授权后，旧镜像 1.5.20 不再放行，直接按缺 1.6.1 能力拒绝。
-        with patch('agy_environment.compatible_account_origin', return_value=None), \
-                patch('agy_environment.configured_release', return_value='old-release'):
             with self.assertRaisesRegex(ValueError, '1.6.1'):
                 transport(self.runtime, 81, wake=True)
 

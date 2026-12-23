@@ -1,4 +1,4 @@
-"""使用合成AT和断网容器验证固定 AGY 1.5.20 V2 就绪、共享映像、写前校验及物理进程收口。"""
+"""使用合成AT和断网容器验证固定 AGY 1.6.1 V2 就绪、共享映像、写前校验及物理进程收口。"""
 import argparse
 import json
 import os
@@ -10,16 +10,15 @@ import uuid
 from pathlib import Path
 
 from agy_artifact import (
-    CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_SHA256, REGISTRATION_BYTES, REGISTRATION_IMAGE_PATH, REGISTRATION_KERNELS,
-    REGISTRATION_SHA256, _copy_tui_source,
+    REGISTRATION_BYTES, REGISTRATION_IMAGE_PATH, REGISTRATION_KERNELS, REGISTRATION_SHA256, _copy_tui_source,
 )
 from source_layout import source_path
 
 sys.path.insert(0, str(source_path(Path(__file__).resolve().parents[2], 'orchestrator')))
-from agy_auth import ACTIVE_TUI_SOURCES, CANDIDATE_VERSION, TUI_BACKEND
+from agy_auth import ACTIVE_TUI_SOURCES, TUI_BACKEND
 from agy_kernel_release import PRESET_KERNELS, PRESET_VERSIONS
 
-# 覆盖 V2 监督器冷解码 1.5.20 封存映像并拉起原生进程的时间预算。
+# 覆盖 V2 监督器冷解码 1.6.1 封存映像并拉起原生进程的时间预算。
 PREPARE_SECONDS = 120
 # 覆盖监督器正常停机及 SIGKILL 后物理子进程收口的观察窗口。
 SHUTDOWN_SECONDS = 90
@@ -232,13 +231,10 @@ def native_probe(image: str, *, crash: bool = False, image_package: bool = False
             staged = temporary / 'staged'
             staged.mkdir(mode=0o755)
             source = root / 'agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime'
-            if version == CANDIDATE_VERSION:
-                identifier = stage(source, staged)
-            else:
-                with tempfile.TemporaryDirectory(prefix='agy-probe-src-') as src_tmp:
-                    prepared = Path(src_tmp) / 'agy_runtime'
-                    _copy_tui_source(source, prepared, {'backend': TUI_BACKEND, 'source_version': version})
-                    identifier = stage(prepared, staged)
+            with tempfile.TemporaryDirectory(prefix='agy-probe-src-') as src_tmp:
+                prepared = Path(src_tmp) / 'agy_runtime'
+                _copy_tui_source(source, prepared, {'backend': TUI_BACKEND, 'source_version': version})
+                identifier = stage(prepared, staged)
             if identifier != target_kernel:
                 raise ValueError('源码暂存的 V2 内核摘要与发行常量不一致')
             for item in [staged, *staged.rglob('*')]:

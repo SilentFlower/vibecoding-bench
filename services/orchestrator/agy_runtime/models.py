@@ -175,7 +175,7 @@ def _cli_reading(value: dict) -> dict:
 
 
 def decode_cli_usage_quota(payload: dict | None, observed_at_ms: int) -> dict:
-    """解析 agy-1.5.20 -p /usage --output-format json 返回的共享额度快照。
+    """解析 agy-1.6.1 -p /usage --output-format json 返回的共享额度快照。
     @param payload CLI stdout 解析后的顶层 JSON 对象。
     @param observed_at_ms 本次观测时刻（UTC 毫秒）。
     @return 管理页兼容的 platform_quota 共享额度增量快照。

@@ -23,7 +23,10 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
-from agy_auth import CANDIDATE_161_BINARY, CANDIDATE_161_LABEL, CANDIDATE_161_SHA256, CANDIDATE_161_VERSION, TUI_BACKEND
+from agy_auth import (
+    CANDIDATE_161_BINARY, CANDIDATE_161_LABEL, CANDIDATE_161_SHA256, CANDIDATE_161_VERSION, CANDIDATE_LABEL,
+    TUI_BACKEND,
+)
 from agy_kernel_release import PRESET_KERNELS
 from cli_preload import (
     CLI_INSTALL_KILL_AFTER_SECONDS,
@@ -837,7 +840,24 @@ class HostDeployment:
         before, after = (self.verify_images(value['selection']) for value in (original, selected))
         return (all((images['control']['Config'].get('Labels') or {}).get('vibebench.local-account-rollout') == '1'
                     for images in (before, after))
-                and self._supports_kernel_rollout(before, after))
+                and self._supports_kernel_rollout(before, after)
+                and self._supports_agy_account_rollout(before, after))
+
+    @staticmethod
+    def _supports_agy_account_rollout(before: dict, after: dict) -> bool:
+        """校验来源与目标账号镜像的 AGY 能力标签是否允许控制面先切换、本机账号后台滚动。
+
+        :param before: 当前已安装双镜像 inspect 元数据。
+        :param after: 目标候选双镜像 inspect 元数据。
+        :return: 允许本机账号后台滚动时为 True；须同步重建后再开放准入时为 False。
+        """
+        # 阶段 2 纯 1.6.1 账号镜像已移除 1520 能力标签；若经历史「安装」切回仍含 1520 标签的旧双执行体目标
+        # （如 v1.68.0），旧控制端会在后台重建完成前因缺少 1520 标签对本机 AGY 账号返回 503，须降级为同步重建。
+        before_labels = before['account']['Config'].get('Labels') or {}
+        after_labels = after['account']['Config'].get('Labels') or {}
+        before_has_1520 = TUI_BACKEND in (before_labels.get(CANDIDATE_LABEL) or '').split(',')
+        after_has_1520 = TUI_BACKEND in (after_labels.get(CANDIDATE_LABEL) or '').split(',')
+        return before_has_1520 or not after_has_1520
 
     @staticmethod
     def _supports_kernel_rollout(before: dict, after: dict) -> bool:

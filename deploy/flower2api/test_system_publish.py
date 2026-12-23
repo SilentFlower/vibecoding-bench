@@ -12,7 +12,10 @@ import test_system_release as release_tests
 from system_release import create_index, sign_file
 from system_update_contract import validate_index, validate_release, verify_signed
 from test_system_migrations import evidence_for
-from agy_auth import CANDIDATE_BYTES, CANDIDATE_SHA256, CANDIDATE_VERSION
+from agy_auth import (
+    CANDIDATE_161_BYTES, CANDIDATE_161_SHA256, CANDIDATE_161_VERSION,
+    CANDIDATE_BYTES, CANDIDATE_SHA256, CANDIDATE_VERSION,
+)
 
 
 class SystemPublishTests(unittest.TestCase):
@@ -27,8 +30,10 @@ class SystemPublishTests(unittest.TestCase):
         self.bundle.write_bytes(b'synthetic-image-bundle')
         self.fixture.build['bundle'] = {'name': self.bundle.name, 'size': self.bundle.stat().st_size,
             'sha256': hashlib.sha256(self.bundle.read_bytes()).hexdigest()}
-        self.fixture.build['agy_auth'] = {'available': True, 'source_version': CANDIDATE_VERSION,
-            'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
+        asset_161 = {'available': True, 'source_version': CANDIDATE_161_VERSION,
+            'bytes': CANDIDATE_161_BYTES, 'sha256': CANDIDATE_161_SHA256}
+        self.fixture.build['agy_auth'] = dict(asset_161)
+        self.fixture.build['agy_native_161_candidate'] = dict(asset_161)
         self.fixture.manifest.write_text(json.dumps(self.fixture.build))
         self.calls = []
         self.fail_upload = False
@@ -243,6 +248,20 @@ class SystemPublishTests(unittest.TestCase):
         with patch.dict('os.environ', {'GITHUB_REF': 'refs/heads/other'}), self.assertRaises(ValueError):
             self.publish()
         self.assertEqual(self.calls, [])
+
+    def test_retired_1520_manifest_rejected_before_external_commands(self) -> None:
+        """新发行清单仍含已退役 1.5.20 授权、agy_native_candidate 或缺失 agy_native_161_candidate 时，在任何外部发布命令前拒绝。@return None。"""
+        legacy_1520 = {'available': True, 'source_version': CANDIDATE_VERSION,
+                       'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
+        for changes in ({'agy_auth': legacy_1520}, {'agy_native_candidate': legacy_1520},
+                        {'agy_native_161_candidate': None}):
+            with self.subTest(changes=changes):
+                self.calls.clear()
+                payload = {**self.fixture.build, **changes}
+                self.fixture.manifest.write_text(json.dumps(payload))
+                with self.assertRaisesRegex(ValueError, '1.6.1'):
+                    self.publish()
+                self.assertEqual(self.calls, [])
 
 
 if __name__ == '__main__':

@@ -135,8 +135,6 @@ ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/v3-control"]
 
 FROM python:3.12-slim-bookworm AS account
 ARG HEV_VERSION=2.15.0
-ARG V3_AGY_NATIVE_CANDIDATE_SHA256=""
-ARG V3_AGY_NATIVE_CANDIDATE_BACKENDS=""
 ARG V3_AGY_NATIVE_161_SHA256=""
 ARG V3_AGY_NATIVE_161_BACKENDS=""
 ENV DEBIAN_FRONTEND=noninteractive
@@ -153,18 +151,12 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && groupadd --gid 1000 node && useradd --uid 1000 --gid node --create-home --shell /bin/bash node
 RUN groupadd --gid 1001 agy && useradd --uid 1001 --gid agy --create-home --shell /bin/bash agy
 COPY agy-native-candidate/ /usr/local/bin/
-RUN case "$V3_AGY_NATIVE_CANDIDATE_SHA256:$V3_AGY_NATIVE_CANDIDATE_BACKENDS" in \
-      :) test -f /usr/local/bin/agy-native-candidate-unavailable ;; \
-      f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48:agy_tui) \
-        test "$(stat -c %s /usr/local/bin/agy-1.5.20)" = 281662176 \
-        && echo "$V3_AGY_NATIVE_CANDIDATE_SHA256  /usr/local/bin/agy-1.5.20" | sha256sum -c - \
-        && chmod 755 /usr/local/bin/agy-1.5.20 ;; \
-      *) exit 1 ;; \
-    esac \
-    && case "$V3_AGY_NATIVE_161_SHA256:$V3_AGY_NATIVE_161_BACKENDS" in \
-      :) test ! -e /usr/local/bin/agy-1.6.1 ;; \
+RUN case "$V3_AGY_NATIVE_161_SHA256:$V3_AGY_NATIVE_161_BACKENDS" in \
+      :) test -f /usr/local/bin/agy-native-candidate-unavailable \
+        && test ! -e /usr/local/bin/agy-1.5.20 \
+        && test ! -e /usr/local/bin/agy-1.6.1 ;; \
       93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57:agy_tui) \
-        test -f /usr/local/bin/agy-1.5.20 \
+        test ! -e /usr/local/bin/agy-1.5.20 \
         && test "$(stat -c %s /usr/local/bin/agy-1.6.1)" = 369959912 \
         && echo "$V3_AGY_NATIVE_161_SHA256  /usr/local/bin/agy-1.6.1" | sha256sum -c - \
         && chmod 755 /usr/local/bin/agy-1.6.1 ;; \
@@ -220,7 +212,7 @@ COPY orchestrator/agy_runtime/resources/system-prompt-homoglyph-v1.json /opt/v3/
 RUN requirement="$(grep '^Pillow==' /tmp/agy-requirements.txt)" \
     && test -n "$requirement" \
     && python3 -m pip install --no-cache-dir --no-deps --only-binary=:all: --target /opt/v3/python "$requirement" \
-    && if [ -n "$V3_AGY_NATIVE_CANDIDATE_BACKENDS" ]; then \
+    && if [ -n "$V3_AGY_NATIVE_161_BACKENDS" ]; then \
       python3 -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
         --target /opt/v3/python -r /tmp/agy-tui-requirements.txt; \
     fi \
@@ -245,7 +237,7 @@ ARG V3_RELEASE
 ARG V3_PARENT_REV
 ARG V3_GATEWAY_REV
 LABEL vibebench.product="v3" vibebench.role="account" vibebench.release=$V3_RELEASE \
-    vibebench.agy-runtime-protocol="1" vibebench.agy-runtime-source-sha256=$V3_AGY_NATIVE_CANDIDATE_SHA256 \
+    vibebench.agy-runtime-protocol="1" vibebench.agy-runtime-source-sha256=$V3_AGY_NATIVE_161_SHA256 \
     vibebench.agy-tool-continuation-protocol="1" \
     vibebench.agy-progress-prompt-protocol="1" \
     vibebench.agy-subagent-prompt-protocol="1" \
@@ -253,11 +245,10 @@ LABEL vibebench.product="v3" vibebench.role="account" vibebench.release=$V3_RELE
     vibebench.agy-credential-relay-protocol="1" \
     vibebench.agy-pdf-render-protocol="1" \
     vibebench.sender-body-zstd-protocol="1" \
-    vibebench.agy-runtime-1520-candidates=$V3_AGY_NATIVE_CANDIDATE_BACKENDS \
     vibebench.agy-runtime-161-candidates=$V3_AGY_NATIVE_161_BACKENDS \
     vibebench.agy-generation-seconds="240" \
     vibebench.agy-tui-stream-seconds="1800" \
-    vibebench.account-platforms="1" vibebench.agy-auth-source-sha256=$V3_AGY_NATIVE_CANDIDATE_SHA256 \
+    vibebench.account-platforms="1" vibebench.agy-auth-source-sha256=$V3_AGY_NATIVE_161_SHA256 \
     vibebench.tui-sender-protocol="1" \
     vibebench.tui-session-host="1" \
     vibebench.tui-kernel-abi="flower-v2-source/1" \

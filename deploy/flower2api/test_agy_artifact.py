@@ -1,7 +1,8 @@
-"""用合成官方归档验证 AGY 1.5.20 执行体准备与单 V2 登记包交付，全部断开外部下载。"""
+"""用合成官方归档验证 AGY 1.6.1 执行体准备与单 V2 登记包交付，全部断开外部下载。"""
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -14,22 +15,22 @@ import agy_artifact as artifact
 
 
 class AgyArtifactTests(unittest.TestCase):
-    """覆盖官方 1.5.20 归档校验、成员限制与原子交付边界。"""
+    """覆盖官方 1.6.1 归档校验、成员限制、退役版本拒收与原子交付边界。"""
 
     def setUp(self) -> None:
-        """准备独立小型官方归档和固定摘要。@return 无。"""
+        """准备独立小型官方 1.6.1 归档和固定摘要。@return 无。"""
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.image = b'synthetic-1520-image' * 200
+        self.image = b'synthetic-161-image' * 220
         self.source = self.root / 'official.tar.gz'
         self._pack(self.source, [('antigravity', self.image)])
         self.archive = self.source.read_bytes()
         constants = patch.multiple(artifact,
-            CANDIDATE_ARCHIVE_BYTES=len(self.archive),
-            CANDIDATE_ARCHIVE_SHA256=hashlib.sha256(self.archive).hexdigest(),
-            CANDIDATE_BYTES=len(self.image),
-            CANDIDATE_SHA256=hashlib.sha256(self.image).hexdigest(),
+            CANDIDATE_161_ARCHIVE_BYTES=len(self.archive),
+            CANDIDATE_161_ARCHIVE_SHA256=hashlib.sha256(self.archive).hexdigest(),
+            CANDIDATE_161_BYTES=len(self.image),
+            CANDIDATE_161_SHA256=hashlib.sha256(self.image).hexdigest(),
             BLOCK=1024)
         constants.start()
         self.addCleanup(constants.stop)
@@ -44,47 +45,46 @@ class AgyArtifactTests(unittest.TestCase):
                 packed.addfile(info, io.BytesIO(payload))
 
     def test_prepare_candidate_verifies_local_and_downloaded_archive(self) -> None:
-        """本地与远端下载的 1.5.20 官方归档均经双层校验后原子落盘。@return 无。"""
+        """本地与远端下载的 1.6.1 官方归档均经双层校验后原子落盘，并拒绝已退役 1.5.20 与 CLI 写入仅 1.6.1 环境变量。@return 无。"""
         with patch.object(artifact, 'urlopen') as download:
             binary = artifact.prepare_candidate(self.root / 'local', self.source)
             self.assertEqual(self.image, binary.read_bytes())
-            self.assertEqual('agy-1.5.20', binary.name)
+            self.assertEqual('agy-1.6.1', binary.name)
             download.assert_not_called()
         with patch.object(artifact, 'urlopen', return_value=io.BytesIO(self.archive)) as download:
             binary = artifact.prepare_candidate(self.root / 'downloaded')
-            download.assert_called_once_with(artifact.CANDIDATE_URL, timeout=60)
+            download.assert_called_once_with(artifact.CANDIDATE_161_URL, timeout=60)
+            self.assertEqual('agy-1.6.1', binary.name)
             self.assertEqual(self.image, binary.read_bytes())
-        # 验证 1.6.1 独立归档通道使用独立长度/摘要校验并产出 agy-1.6.1。
-        image_161 = b'synthetic-161-image' * 220
-        source_161 = self.root / 'official-161.tar.gz'
-        self._pack(source_161, [('antigravity', image_161)])
-        raw_161 = source_161.read_bytes()
-        with patch.multiple(artifact,
-                            CANDIDATE_161_ARCHIVE_BYTES=len(raw_161),
-                            CANDIDATE_161_ARCHIVE_SHA256=hashlib.sha256(raw_161).hexdigest(),
-                            CANDIDATE_161_BYTES=len(image_161),
-                            CANDIDATE_161_SHA256=hashlib.sha256(image_161).hexdigest()):
-            with patch.object(artifact, 'urlopen', return_value=io.BytesIO(raw_161)) as download_161:
-                binary_161 = artifact.prepare_candidate(self.root / 'downloaded-161', version='1.6.1')
-                download_161.assert_called_once_with(artifact.CANDIDATE_161_URL, timeout=60)
-                self.assertEqual('agy-1.6.1', binary_161.name)
-                self.assertEqual(image_161, binary_161.read_bytes())
+        for retired in ('1.5.20', '1.5.9', 'all'):
+            with self.subTest(version=retired), self.assertRaisesRegex(ValueError, '不受支持'):
+                artifact.prepare_candidate(self.root / f'retired-{retired}', self.source, version=retired)
+        env_file = self.root / 'github.env'
+        with patch.dict(os.environ, {'GITHUB_ENV': str(env_file)}, clear=False), \
+                patch.object(sys, 'argv', ['agy_artifact.py', 'prepare-candidate',
+                                           '--directory', str(self.root / 'cli-out'),
+                                           '--source', str(self.source)]):
+            artifact.main()
+        env_lines = env_file.read_text().splitlines()
+        self.assertEqual(1, len(env_lines))
+        self.assertTrue(env_lines[0].startswith('V3_AGY_NATIVE_161_ASSET='))
+        self.assertTrue(env_lines[0].endswith('/agy-1.6.1'))
 
     def test_changed_archive_or_binary_digest_never_publishes_output(self) -> None:
         """外层归档摘要、内层执行体摘要或成员名不符均拒绝交付。@return 无。"""
-        for field in ('CANDIDATE_ARCHIVE_SHA256', 'CANDIDATE_SHA256'):
+        for field in ('CANDIDATE_161_ARCHIVE_SHA256', 'CANDIDATE_161_SHA256'):
             with self.subTest(field=field), patch.object(artifact, field, '0' * 64):
                 with self.assertRaises(ValueError):
                     artifact.prepare_candidate(self.root / f'bad-{field}', self.source)
-                self.assertFalse((self.root / f'bad-{field}/agy-1.5.20').exists())
+                self.assertFalse((self.root / f'bad-{field}/agy-1.6.1').exists())
         wrong_member = self.root / 'wrong-member.tar.gz'
         self._pack(wrong_member, [('unexpected', self.image)])
         raw = wrong_member.read_bytes()
-        with patch.multiple(artifact, CANDIDATE_ARCHIVE_BYTES=len(raw),
-                            CANDIDATE_ARCHIVE_SHA256=hashlib.sha256(raw).hexdigest()):
+        with patch.multiple(artifact, CANDIDATE_161_ARCHIVE_BYTES=len(raw),
+                            CANDIDATE_161_ARCHIVE_SHA256=hashlib.sha256(raw).hexdigest()):
             with self.assertRaises(ValueError):
                 artifact.prepare_candidate(self.root / 'bad-member', wrong_member)
-        self.assertFalse((self.root / 'bad-member/agy-1.5.20').exists())
+        self.assertFalse((self.root / 'bad-member/agy-1.6.1').exists())
 
     def test_download_failure_leaves_no_accepted_output(self) -> None:
         """下载中断不留下任何已接受的执行体。@return 无。"""
