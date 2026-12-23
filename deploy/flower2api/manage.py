@@ -872,9 +872,30 @@ def save_image_bundle(references: list[str], bundle_path: Path) -> dict:
     return {"name": bundle_path.name, "sha256": _file_sha256(bundle_path), "size": bundle_path.stat().st_size}
 
 
+PUSH_RETRY_ATTEMPTS = 4
+PUSH_RETRY_DELAYS = (3, 6, 12)
+
+
 def _push_image(entry: dict, reference: str) -> dict:
-    """推送一个已固定角色并核对真实仓库摘要。"""
-    command("docker", "push", reference)
+    """推送一个已固定角色并核对真实仓库摘要，对 GHCR 瞬态失败执行有界幂等重试。
+
+    :param entry: 本地已校验的角色镜像记录。
+    :param reference: 本批次固定远端镜像引用。
+    :return: 附带真实仓库 digest 的已发布角色记录。
+    """
+    # GHCR 在大量全新层首次并行上传时偶发 unknown blob 瞬态错误；对同一固定引用重试 docker push
+    # 幂等且可就地复用已上传层，避免整趟 CI 返工，成功后仍严格核验本地配置 ID 与唯一仓库 digest。
+    for attempt in range(1, PUSH_RETRY_ATTEMPTS + 1):
+        try:
+            command("docker", "push", reference)
+            break
+        except subprocess.CalledProcessError:
+            if attempt >= PUSH_RETRY_ATTEMPTS:
+                raise
+            delay = PUSH_RETRY_DELAYS[min(attempt - 1, len(PUSH_RETRY_DELAYS) - 1)]
+            print(f"推送 {reference} 第 {attempt}/{PUSH_RETRY_ATTEMPTS} 次失败，{delay}s 后重试",
+                  file=sys.stderr, flush=True)
+            time.sleep(delay)
     info = json.loads(command("docker", "image", "inspect", reference, capture=True))[0]
     repository = reference.rsplit(":", 1)[0]
     digests = {value[len(repository) + 1:] for value in info.get("RepoDigests", [])

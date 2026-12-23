@@ -165,7 +165,7 @@ class PublicationTests(unittest.TestCase):
                 self.assertFalse(self.output.with_name(self.output.name + '.started').exists())
 
     def test_push_failure_retains_marker_and_refuses_same_attempt(self) -> None:
-        """任一推送失败均无完整清单；同次重试不能覆盖部分发布。
+        """任一推送在重试耗尽后仍失败均无完整清单；同次重试不能覆盖部分发布。
 
         :return: None
         """
@@ -173,15 +173,20 @@ class PublicationTests(unittest.TestCase):
             with self.subTest(role=failed_role):
                 started = self.output.with_name(self.output.name + ".started")
                 started.unlink(missing_ok=True)
+                attempts = []
 
                 def fail(*args, **kwargs):
-                    """只拒绝指定推送，模拟第一件或第二件失败。"""
+                    """只拒绝指定推送，模拟第一件或第二件持续失败。"""
                     if args[:2] == ("docker", "push") and failed_role in args[2]:
+                        attempts.append(args[2])
                         raise subprocess.CalledProcessError(1, args)
                     return self._command(*args, **kwargs)
 
-                with self.assertRaises(subprocess.CalledProcessError):
-                    self._publish(fail)
+                with patch.object(manage.time, "sleep") as sleep_mock:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        self._publish(fail)
+                self.assertEqual(len(attempts), manage.PUSH_RETRY_ATTEMPTS)
+                self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], list(manage.PUSH_RETRY_DELAYS))
                 self.assertFalse(self.output.exists())
                 self.assertFalse(self.bundle.exists())
                 self.assertTrue(started.exists())
@@ -189,6 +194,29 @@ class PublicationTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "attempt"):
                         manage.publish(self.input, self.output, self.bundle)
                     command.assert_not_called()
+
+    def test_push_retries_transient_failure_and_recovers_digest(self) -> None:
+        """docker push 遇 GHCR 瞬态失败时按退避幂等重试并在成功后校验真实仓库摘要。
+
+        :return: None
+        """
+        account_pushes = []
+
+        def flaky(*args, **kwargs):
+            """模拟 account 镜像前两次推送遇瞬态错误、第三次成功。"""
+            if args[:2] == ("docker", "push") and "account" in args[2]:
+                account_pushes.append(args[2])
+                if len(account_pushes) <= 2:
+                    raise subprocess.CalledProcessError(1, args)
+            return self._command(*args, **kwargs)
+
+        with patch.object(manage.time, "sleep") as sleep_mock:
+            result = self._publish(flaky)
+        self.assertEqual(len(account_pushes), 3)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [3, 6])
+        self.assertEqual(result["images"]["account"]["registry_digest"], "sha256:" + "4" * 64)
+        self.assertTrue(self.output.exists())
+        self.assertTrue(self.bundle.exists())
 
     def test_dirty_wrong_ref_or_reused_output_refuses_before_docker(self) -> None:
         """来源、权限范围与输出边界不符时不产生外部写入。
