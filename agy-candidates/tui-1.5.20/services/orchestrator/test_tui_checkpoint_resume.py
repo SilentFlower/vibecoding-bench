@@ -1878,6 +1878,721 @@ class CheckpointTests(TestCase):
         self.assertIn('"images": [1, 2]', serialized)
         self.assertIn('"image": 3', serialized)
 
+    def _scope_hash(self, token=3):
+        """计算当前测试会话对应的监督器公开作用域散列。@param token 令牌编号。@return 64 位小写十六进制散列。"""
+        identity = [self.owner.config[k] for k in ('account_id', 'environment_id', 'environment_generation')]
+        return hashlib.sha256(json.dumps([*identity, token, self.session]).encode()).hexdigest()
+
+    def test_parked_tool_allows_isolated_single_turn_new_dialogue_and_preserves_backfill(self):
+        """停放检查点存在（含有效、已过期、换模型、Gemini/Messages 与多种工具）时，单轮无历史新对话须隔离执行成功，第 2 轮与热工具续轮复用隔离工作区，且原停放回填仍可热恢复。@return 无。"""
+        multi_tools = [
+            {'functionDeclarations': [
+                TOOL,
+                {'name': 'Bash', 'description': '执行命令', 'parameters': {'type': 'object'}},
+                {'name': 'Edit', 'description': '编辑文件', 'parameters': {'type': 'object'}},
+            ]},
+        ]
+        # 1. Messages + 同模型/换模型 + 多工具声明：隔离执行且原 parked_tool 零破坏，第 2 轮命中热缓存。
+        self.session = uuid4().hex * 2
+        pending = self._park([])
+        parked_actor = self.actors[-1]
+        scope = self._scope_hash()
+        main_state = self.owner.sessions / scope / 'session.json'
+        original_parked_bytes = main_state.read_bytes()
+
+        fresh_q = {'role': 'user', 'parts': [{'text': '重开的新问题'}]}
+        raw_same = self._submission([fresh_q], messages=True, tools=True, client_cwd='/workspace')
+        raw_same['body']['tools'] = deepcopy(multi_tools)
+        req_same = raw_same['request_id']
+        self.owner.submit(raw_same)
+        while True:
+            kind, req, data = self.events.get(timeout=5)
+            if req == req_same and kind in ('job_finalized', 'rejected'):
+                self.assertEqual(kind, 'job_finalized', data)
+                self.assertEqual(data.get('status'), 'completed', data)
+                break
+        isolated_actor = self.actors[-1]
+        self.assertIsNone(isolated_actor.previous)
+        self.assertNotEqual(isolated_actor.folder, parked_actor.folder)
+        self.assertEqual(main_state.read_bytes(), original_parked_bytes)
+        guard_dir = self.owner.sessions / scope / 'parked-new-dialogue'
+        self.assertFalse(list(guard_dir.glob('*.json')) if guard_dir.exists() else [])
+
+        # 新对话第 2 轮经 history-workspaces 直接复用 isolated_actor 热进程。
+        raw_t2 = self._submission([fresh_q, ANSWER, {'role': 'user', 'parts': [{'text': '第 2 轮追问'}]}],
+                                  messages=True, tools=True, client_cwd='/workspace')
+        raw_t2['body']['tools'] = deepcopy(multi_tools)
+        req_t2 = raw_t2['request_id']
+        self.owner.submit(raw_t2)
+        while True:
+            kind, req, data = self.events.get(timeout=5)
+            if req == req_t2 and kind in ('job_finalized', 'rejected'):
+                self.assertEqual(kind, 'job_finalized', data)
+                self.assertEqual(data.get('status'), 'completed', data)
+                break
+        self.assertIs(self.actors[-1], isolated_actor)
+        self.assertEqual(main_state.read_bytes(), original_parked_bytes)
+
+        # 换模型发起另一单轮带工具新对话同样一次成功，不报 agy_tui_session_model_changed。
+        raw_other_model = self._submission([{'role': 'user', 'parts': [{'text': '换模型重开'}]}],
+                                           messages=True, tools=True, client_cwd='/workspace')
+        raw_other_model['model'] = 'gemini-3.8-flash-high'
+        raw_other_model['native_model'] = 'MODEL_GEMINI_3_8_FLASH'
+        raw_other_model['body']['tools'] = deepcopy(multi_tools)
+        req_other = raw_other_model['request_id']
+        self.owner.submit(raw_other_model)
+        while True:
+            kind, req, data = self.events.get(timeout=5)
+            if req == req_other and kind in ('job_finalized', 'rejected'):
+                self.assertEqual(kind, 'job_finalized', data)
+                self.assertEqual(data.get('status'), 'completed', data)
+                break
+        other_model_actor = self.actors[-1]
+        self.assertNotEqual(other_model_actor.folder, parked_actor.folder)
+        self.assertNotEqual(other_model_actor.folder, isolated_actor.folder)
+        self.assertEqual(main_state.read_bytes(), original_parked_bytes)
+
+        # 原停放批次的合法工具回填仍可命中 parked_tool 热恢复。
+        self._finish(pending, 'parked_tool')
+        self.assertEqual(self.actors[-1].db, parked_actor.db)
+
+        # 2. 已过期停放 + Gemini（messages_history=False）单轮带工具请求正常隔离，第 2 轮复用隔离工作区。
+        self.session = uuid4().hex * 2
+        self._park([])
+        scope_g = self._scope_hash()
+        state_g = self.owner.sessions / scope_g / 'session.json'
+        saved_g = json.loads(state_g.read_text(encoding='utf-8'))
+        saved_g['parked_tool']['expires_at_ms'] = 0
+        atomic_json(state_g, saved_g)
+        gem_q = {'role': 'user', 'parts': [{'text': '过期停放后的Gemini单轮'}]}
+        self._send([gem_q], messages=False, tools=True, client_cwd='/workspace')
+        gem_actor = self.actors[-1]
+        self.assertIsNone(gem_actor.previous)
+        self._send([gem_q, ANSWER, {'role': 'user', 'parts': [{'text': 'Gemini第2轮'}]}],
+                   messages=False, tools=True, client_cwd='/workspace')
+        self.assertIs(self.actors[-1], gem_actor)
+
+        # 3. 隔离工作区自身发起热工具续轮（_attach 公开 scope 核对）及再次停放后同文重开均正常工作。
+        self.session = uuid4().hex * 2
+        self._park([])
+        nested_head = [{'role': 'user', 'parts': [{'text': '读取'}]}]
+        nested_backfill = [*nested_head, {'role': 'model', 'parts': [{'functionCall': deepcopy(CALL)}]}, REPLY]
+        with patch.object(tui_supervisor, 'MCP_HOT_WAIT_SECONDS', 5):
+            raw_hot = self._submission(nested_head, messages=True, tools=True)
+            self.owner.submit(raw_hot)
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == raw_hot['request_id'] and kind == 'native_event' and data.get('event', {}).get('native_tool_pending'):
+                    break
+            hot_actor = self.actors[-1]
+            self.owner.finish_tools({
+                'request_id': str(uuid4()),
+                'previous_request_id': raw_hot['request_id'],
+                'api_token_id': 3,
+                'body': {'contents': deepcopy(nested_backfill)},
+            }, Event())
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if kind in ('tools_finished', 'control_error'):
+                    self.assertEqual(kind, 'tools_finished', data)
+                    break
+            child = self._submission(nested_backfill, messages=True, tools=True)
+            child.update(previous_tool_attempt=raw_hot['request_id'], previous_tool_revision=self.revision,
+                         credential_snapshot=deepcopy(raw_hot['credential_snapshot']))
+            self.owner.submit(child)
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == child['request_id'] and kind in ('job_finalized', 'rejected'):
+                    self.assertEqual(kind, 'job_finalized', data)
+                    self.assertEqual(data.get('status'), 'completed', data)
+                    break
+            self.assertIs(self.actors[-1], hot_actor)
+
+        # 隔离工作区再次停放后同文重开继续成功，且最后一次隔离停放的回填仍命中 parked_tool 热恢复。
+        nested_parked_diag = self._send(nested_head, messages=True, tools=True)
+        self.assertEqual(nested_parked_diag.get('tool_park_reason'), 'hot_wait')
+        nested_actor = self.actors[-1]
+        nested_again = self._send(nested_head, messages=True, tools=True)
+        self.assertEqual(nested_again.get('tool_park_reason'), 'hot_wait')
+        self.assertNotEqual(self.actors[-1].folder, nested_actor.folder)
+        latest_nested_actor = self.actors[-1]
+        nested_resumed = self._send(nested_backfill, messages=True, tools=True)
+        self.assertEqual(nested_resumed.get('checkpoint_resume'), 'parked_tool')
+        self.assertEqual(self.actors[-1].db, latest_nested_actor.db)
+
+    def test_parked_new_dialogue_guard_survives_parent_recovery_and_rotates_after_ready(self):
+        """核对公开会话单轮防重指针在原停放恢复为 ready 后仍守住在途/未决/取消/崩溃防重，ready 后同文重开（含换系统词）轮换全新工作区且各自多轮独立路由，并守住负向安全边界。@return 无。"""
+        # 1. P0-1a：隔离工作区 B 在途运行期间，即使原主会话 A 恢复为 ready，同文重试 X 仍报 agy_tui_session_busy（原厂仅写入 1 次）。
+        self.session = uuid4().hex * 2
+        pending = self._park([])
+        entered = Event()
+        release = Event()
+        ask_calls = []
+        orig_ask = FixtureActor.ask
+
+        def gated_ask(actor, prompt, *args, **kwargs):
+            """拦截目标单轮正文并挂起等待主会话恢复，统计真实写入次数。@param actor,prompt,args,kwargs 原参数。@return 合成答复。"""
+            if prompt == '并发防重单轮':
+                ask_calls.append(prompt)
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return orig_ask(actor, prompt, *args, **kwargs)
+
+        x_row = [{'role': 'user', 'parts': [{'text': '并发防重单轮'}]}]
+        with patch.object(FixtureActor, 'ask', gated_ask):
+            raw_x = self._submission(x_row, messages=True, tools=True)
+            req_x = raw_x['request_id']
+            self.owner.submit(raw_x)
+            self.assertTrue(entered.wait(5))
+            # 主会话 A 在 B 仍在途期间收到原工具合法回填并恢复为 ready。
+            self._finish(pending, 'parked_tool')
+            with self.assertRaisesRegex(InputError, '^agy_tui_session_busy$'):
+                self.owner.submit(self._submission(x_row, messages=True, tools=True))
+            release.set()
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == req_x and kind == 'job_finalized':
+                    self.assertEqual(data.get('status'), 'completed', data)
+                    break
+        self.assertEqual(len(ask_calls), 1)
+
+        # 2. P0-1b / P0-1c / P0-1d：B 分别落盘 unresolved、cancelled 与崩溃遗留 phase='active' 后，
+        #    主会话 A 恢复为 ready，再次重试 X 仍全部被拦截，原厂零新增写入。
+        for mode, expected_code in (
+            ('unresolved', 'agy_tui_session_uncertain'),
+            ('cancelled', 'agy_tui_turn_cancelled'),
+            ('active_crash', 'agy_tui_session_uncertain'),
+        ):
+            with self.subTest(guard_mode=mode):
+                self.session = uuid4().hex * 2
+                pending_m = self._park([])
+                x_text = f'跨恢复防重-{mode}'
+                x_body = [{'role': 'user', 'parts': [{'text': x_text}]}]
+                write_count = []
+
+                def failing_ask(actor, prompt, until, cancelled, *, before_write, **options):
+                    """按场景模拟写后异常、写前取消或模拟写后强杀留 active。@return 合成答复。"""
+                    if prompt == x_text:
+                        write_count.append(prompt)
+                        if mode == 'cancelled':
+                            cancelled.set()
+                            raise InputError('request_cancelled')
+                        before_write()
+                        raise InputError('request_deadline_exceeded')
+                    return orig_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+
+                with patch.object(FixtureActor, 'ask', failing_ask):
+                    raw_m = self._submission(x_body, messages=True, tools=True)
+                    req_m = raw_m['request_id']
+                    self.owner.submit(raw_m)
+                    while True:
+                        kind, req, data = self.events.get(timeout=5)
+                        if req == req_m and kind in ('job_finalized', 'rejected'):
+                            break
+                if mode == 'active_crash':
+                    # 模拟进程被强杀未写 unresolved，仅留 B/session.json phase='active'。
+                    scope_m = self._scope_hash()
+                    full_key = tui_supervisor._history_key(x_body)
+                    guard_file = self.owner.sessions / scope_m / 'parked-new-dialogue' / (full_key + '.json')
+                    target_scope = json.loads(guard_file.read_text(encoding='utf-8'))['scope']
+                    target_dir = self.owner.sessions / target_scope
+                    for item in (target_dir / 'unresolved').glob('*.json'):
+                        item.unlink()
+                    atomic_json(target_dir / 'session.json', {'phase': 'active', 'model': 'gemini-3-flash'})
+                # 主会话 A 恢复为 ready（parked_tool 消失）。
+                self._finish(pending_m, 'parked_tool')
+                # 重试同文 X 必须继续被防重指针拦截；且经 clear_work_copies 重启清理后仍保持拦截。
+                with self.assertRaisesRegex(InputError, f'^{expected_code}$'):
+                    self.owner.submit(self._submission(x_body, messages=True, tools=True))
+                if mode == 'unresolved':
+                    self.owner.close()
+                    clear_work_copies(SimpleNamespace(_root=lambda row: self.root), {'generation': 1}, upgrade=False)
+                    self._start(1)
+                    with self.assertRaisesRegex(InputError, f'^{expected_code}$'):
+                        self.owner.submit(self._submission(x_body, messages=True, tools=True))
+                self.assertEqual(len(write_count), 1)
+
+        # 3. P1-1：隔离工作区 B1 正常完成 ready 后，同文重开并更换系统词在全新工作区 B2 成功，
+        #    不串入 B1 上下文也不报 agy_tui_system_prompt_session_changed，且 B1/B2 各自完整历史独立命中原工作区。
+        self.session = uuid4().hex * 2
+        self._park([])
+        reopen_q = [{'role': 'user', 'parts': [{'text': '重复首轮正文'}]}]
+        replies = iter(['B1专属回复', 'B2专属回复', 'B1续答', 'B2续答'])
+
+        def distinct_ask(actor, prompt, until, cancelled, *, before_write, **options):
+            """为连续两次同文重开返回不同模型正文以验证各自历史路由互不覆盖。@return 合成答复。"""
+            answer = orig_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+            if prompt.startswith(('重复首轮正文', '继续B1', '继续B2')):
+                answer['text'] = next(replies)
+            return answer
+
+        with (patch.object(system_prompt, '_rule', return_value=({}, 'a' * 64)),
+              patch.object(FixtureActor, 'ask', distinct_ask)):
+            raw_b1 = self._submission(reopen_q, messages=True, tools=True, client_cwd='/workspace')
+            raw_b1['system_prompt_policy'] = system_prompt.default_policy()
+            raw_b1['body']['systemInstruction'] = {'parts': [{'text': '系统词版本一'}]}
+            req_b1 = raw_b1['request_id']
+            self.owner.submit(raw_b1)
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == req_b1 and kind in ('job_finalized', 'rejected'):
+                    self.assertEqual(kind, 'job_finalized', data)
+                    self.assertEqual(data.get('status'), 'completed', data)
+                    break
+            actor_b1 = self.actors[-1]
+            self.assertIsNone(actor_b1.previous)
+
+            raw_b2 = self._submission(reopen_q, messages=True, tools=True, client_cwd='/workspace')
+            raw_b2['system_prompt_policy'] = system_prompt.default_policy()
+            raw_b2['body']['systemInstruction'] = {'parts': [{'text': '系统词版本二'}]}
+            req_b2 = raw_b2['request_id']
+            self.owner.submit(raw_b2)
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == req_b2 and kind in ('job_finalized', 'rejected'):
+                    self.assertEqual(kind, 'job_finalized', data)
+                    self.assertEqual(data.get('status'), 'completed', data)
+                    break
+            actor_b2 = self.actors[-1]
+            self.assertIsNone(actor_b2.previous)
+            self.assertIsNot(actor_b2, actor_b1)
+            self.assertNotEqual(actor_b2.folder, actor_b1.folder)
+
+            # B1 与 B2 的完整多轮历史均保留在 history-workspaces，分别精确复用 actor_b1 与 actor_b2 热进程（零新建进程）。
+            actors_before_t2 = len(self.actors)
+            raw_b1_t2 = self._submission(
+                [*reopen_q, {'role': 'model', 'parts': [{'text': 'B1专属回复'}]}, {'role': 'user', 'parts': [{'text': '继续B1'}]}],
+                messages=True, tools=True, client_cwd='/workspace')
+            raw_b1_t2['system_prompt_policy'] = system_prompt.default_policy()
+            raw_b1_t2['body']['systemInstruction'] = {'parts': [{'text': '系统词版本一'}]}
+            self.owner.submit(raw_b1_t2)
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == raw_b1_t2['request_id'] and kind in ('job_finalized', 'rejected'):
+                    self.assertEqual(kind, 'job_finalized', data)
+                    self.assertEqual(data.get('status'), 'completed', data)
+                    break
+            self.assertEqual(len(self.actors), actors_before_t2)
+            self.assertTrue(actor_b1.prompts[-1].startswith('继续B1'), actor_b1.prompts)
+
+            raw_b2_t2 = self._submission(
+                [*reopen_q, {'role': 'model', 'parts': [{'text': 'B2专属回复'}]}, {'role': 'user', 'parts': [{'text': '继续B2'}]}],
+                messages=True, tools=True, client_cwd='/workspace')
+            raw_b2_t2['system_prompt_policy'] = system_prompt.default_policy()
+            raw_b2_t2['body']['systemInstruction'] = {'parts': [{'text': '系统词版本二'}]}
+            self.owner.submit(raw_b2_t2)
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == raw_b2_t2['request_id'] and kind in ('job_finalized', 'rejected'):
+                    self.assertEqual(kind, 'job_finalized', data)
+                    self.assertEqual(data.get('status'), 'completed', data)
+                    break
+            self.assertEqual(len(self.actors), actors_before_t2)
+            self.assertTrue(actor_b2.prompts[-1].startswith('继续B2'), actor_b2.prompts)
+
+        # 4. 负向安全边界：原目录 cancelled 回执拦截、带历史前缀失配仍报 gemini_pending_history_mismatch、
+        #    符号链接/损坏防重指针 fail-closed、以及线程启动失败原子回滚防重指针。
+        self.session = uuid4().hex * 2
+        self._park([])
+        scope_neg = self._scope_hash()
+        # 4a. 带非空历史且前缀不符仍严格报 gemini_pending_history_mismatch。
+        bad_hist = [{'role': 'user', 'parts': [{'text': '错前文'}]}, ANSWER, {'role': 'user', 'parts': [{'text': '追问'}]}]
+        with self.assertRaisesRegex(InputError, '^gemini_pending_history_mismatch$'):
+            self.owner.submit(self._submission(bad_hist, messages=True, tools=True))
+        # 4b. 原目录已存在 cancelled 回执时，单轮停放隔离不得绕过。
+        blocked_row = [{'role': 'user', 'parts': [{'text': '原会话已取消文本'}]}]
+        prompt_hash = hashlib.sha256('原会话已取消文本'.encode()).hexdigest()
+        atomic_json(tui_supervisor.private_dir(self.owner.sessions / scope_neg / 'cancelled') / (prompt_hash + '.json'),
+                    {'request_id': str(uuid4())})
+        with self.assertRaisesRegex(InputError, '^agy_tui_turn_cancelled$'):
+            self.owner.submit(self._submission(blocked_row, messages=True, tools=True))
+        # 4c. 损坏与符号链接防重指针均 fail-closed 报 agy_tui_session_uncertain。
+        corrupt_row = [{'role': 'user', 'parts': [{'text': '指针损坏文本'}]}]
+        corrupt_key = tui_supervisor._history_key(corrupt_row)
+        corrupt_file = tui_supervisor.private_dir(self.owner.sessions / scope_neg / 'parked-new-dialogue') / (corrupt_key + '.json')
+        corrupt_file.write_text('{bad-json', encoding='utf-8')
+        with self.assertRaisesRegex(InputError, '^agy_tui_session_uncertain$'):
+            self.owner.submit(self._submission(corrupt_row, messages=True, tools=True))
+        outside = self.root / 'outside-guard.json'
+        outside.write_text(json.dumps({'scope': 'a' * 64}), encoding='utf-8')
+        corrupt_file.unlink()
+        corrupt_file.symlink_to(outside)
+        with self.assertRaisesRegex(InputError, '^agy_tui_session_uncertain$'):
+            self.owner.submit(self._submission(corrupt_row, messages=True, tools=True))
+        # 4d. 线程启动失败时自动回滚防重指针，紧接着重试正常成功。
+        rollback_row = [{'role': 'user', 'parts': [{'text': '线程启动回滚测试'}]}]
+        with patch.object(tui_supervisor.threading.Thread, 'start', side_effect=RuntimeError('boom')):
+            with self.assertRaisesRegex(InputError, '^agy_tui_start_failed$'):
+                self.owner.submit(self._submission(rollback_row, messages=True, tools=True))
+        rb_key = tui_supervisor._history_key(rollback_row)
+        self.assertFalse((self.owner.sessions / scope_neg / 'parked-new-dialogue' / (rb_key + '.json')).exists())
+        self._send(rollback_row, messages=True, tools=True)
+        # 4e. 写前首输出超时取消自动清理防重指针，紧接着同文重试一次成功。
+        timeout_row = [{'role': 'user', 'parts': [{'text': '写前首输出超时测试'}]}]
+
+        def pre_write_timeout_ask(actor, prompt, until, cancelled, *, before_write, **options):
+            """模拟尚未写入原厂即遭遇首输出超时取消。@return 合成答复。"""
+            if prompt == '写前首输出超时测试':
+                for job in list(self.owner.jobs.values()):
+                    if job.value.get('body') is None and job.value.get('prompt_sha256') == hashlib.sha256(prompt.encode()).hexdigest():
+                        job.value['first_output_timeout'] = True
+                cancelled.set()
+                raise InputError('request_cancelled')
+            return orig_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+
+        with patch.object(FixtureActor, 'ask', pre_write_timeout_ask):
+            raw_to = self._submission(timeout_row, messages=True, tools=True)
+            req_to = raw_to['request_id']
+            self.owner.submit(raw_to)
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == req_to and kind in ('job_finalized', 'rejected'):
+                    self.assertEqual(kind, 'rejected', data)
+                    break
+        to_key = tui_supervisor._history_key(timeout_row)
+        self.assertFalse((self.owner.sessions / scope_neg / 'parked-new-dialogue' / (to_key + '.json')).exists())
+        self._send(timeout_row, messages=True, tools=True)
+
+    def test_parked_single_turn_model_scope_guard_recoverable_tool_and_preturn_cleanup(self):
+        """核对停放隔离的四项安全收紧：换模型专属目录防重（在途/取消/未决/崩溃）、隔离区热续失败冷恢复（双协议）、同问同答双模型路由隔离及写前拒绝清理指针。@return 无。"""
+        from agy_runtime import pdf_render
+
+        orig_ask = FixtureActor.ask
+        orig_resume = FixtureActor.resume_tools
+        alt_model = 'gemini-3.8-flash-high'
+        alt_native = 'MODEL_GEMINI_3_8_FLASH'
+
+        def wait_terminal(req_id):
+            """等待指定请求的终态事件并返回 (kind, data)。@param req_id 请求编号。@return 事件元组。"""
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == req_id and kind in ('job_finalized', 'rejected'):
+                    return kind, data
+
+        def make_alt(contents, *, messages=True, tools=True, client_cwd='/workspace'):
+            """构造切换至备用模型的请求载荷。@param contents 轮次内容。@return 提交字典。"""
+            raw = self._submission(contents, messages=messages, tools=tools, client_cwd=client_cwd)
+            raw['model'] = alt_model
+            raw['native_model'] = alt_native
+            return raw
+
+        # 1. P0-1a：主会话 A 就绪后，换模型 M2 单轮进入 model_scope 挂起在途；随后主会话 A 停放，
+        #    再以 M2 重试同文 X 必须拦截 agy_tui_session_busy（原厂仅写入 1 次）。
+        self.session = uuid4().hex * 2
+        self._send([QUESTION], messages=True, tools=True, client_cwd='/workspace')
+        entered = Event()
+        release = Event()
+        m2_writes = []
+
+        def hold_m2_ask(actor, prompt, *args, **kwargs):
+            """挂起 M2 单轮以制造 model_scope 在途占用。@return 合成答复。"""
+            if prompt.startswith('换模型在途单轮'):
+                m2_writes.append(prompt)
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return orig_ask(actor, prompt, *args, **kwargs)
+
+        m2_busy_q = [{'role': 'user', 'parts': [{'text': '换模型在途单轮'}]}]
+        with patch.object(FixtureActor, 'ask', hold_m2_ask):
+            raw_m2_busy = make_alt(m2_busy_q)
+            self.owner.submit(raw_m2_busy)
+            self.assertTrue(entered.wait(5))
+            # 主会话 A 在 M2 仍在途期间进入工具停放态。
+            self._park([QUESTION, ANSWER])
+            with self.assertRaisesRegex(InputError, '^agy_tui_session_busy$'):
+                self.owner.submit(make_alt(m2_busy_q))
+            release.set()
+            kind, data = wait_terminal(raw_m2_busy['request_id'])
+            self.assertEqual((kind, data.get('status')), ('job_finalized', 'completed'))
+        self.assertEqual(len(m2_writes), 1)
+
+        # 2. P0-1b：model_scope 留存 cancelled / unresolved / active 崩溃态后主会话 A 停放，
+        #    同模型同文重试全被拦截（零新增写入），仅 cancelled 态下的异文新单轮仍正常放行。
+        for mode, expected_code in (
+            ('cancelled', 'agy_tui_turn_cancelled'),
+            ('unresolved', 'agy_tui_session_uncertain'),
+            ('active_crash', 'agy_tui_session_uncertain'),
+        ):
+            with self.subTest(model_scope_guard=mode):
+                self.session = uuid4().hex * 2
+                self._send([QUESTION], messages=True, tools=True, client_cwd='/workspace')
+                scope_m = self._scope_hash()
+                model_scope = tui_supervisor._digest([scope_m, 'model', alt_model])
+                x_text = f'换模型防重-{mode}'
+                x_body = [{'role': 'user', 'parts': [{'text': x_text}]}]
+                writes = []
+
+                def fail_m2_ask(actor, prompt, until, cancelled, *, before_write, **options):
+                    """在 model_scope 制造取消或写后超时。@return 合成答复。"""
+                    if prompt.startswith(x_text):
+                        writes.append(prompt)
+                        if mode == 'cancelled':
+                            cancelled.set()
+                            raise InputError('request_cancelled')
+                        before_write()
+                        raise InputError('request_deadline_exceeded')
+                    return orig_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+
+                with patch.object(FixtureActor, 'ask', fail_m2_ask):
+                    raw_fail = make_alt(x_body)
+                    self.owner.submit(raw_fail)
+                    wait_terminal(raw_fail['request_id'])
+                if mode == 'active_crash':
+                    target_dir = self.owner.sessions / model_scope
+                    for item in (target_dir / 'unresolved').glob('*.json'):
+                        item.unlink()
+                    atomic_json(target_dir / 'session.json', {'phase': 'active', 'model': alt_model})
+                # 主会话 A 随后停放，再试 M2 同文 X 仍必须核对 model_scope 并拦截。
+                self._park([QUESTION, ANSWER])
+                with self.assertRaisesRegex(InputError, f'^{expected_code}$'):
+                    self.owner.submit(make_alt(x_body))
+                self.assertEqual(len(writes), 1)
+                if mode == 'cancelled':
+                    # model_scope 仅留针对 X 的 cancelled 回执与空态，不同文新单轮 Y 应正常隔离执行成功。
+                    raw_other = make_alt([{'role': 'user', 'parts': [{'text': '换模型异文新问题'}]}])
+                    self.owner.submit(raw_other)
+                    kind, data = wait_terminal(raw_other['request_id'])
+                    self.assertEqual((kind, data.get('status')), ('job_finalized', 'completed'))
+
+        # 3. P1-1：隔离工作区 B 发起工具轮，热续轮遇空白正文触发 recoverable_tool 签发 tool_history_ready=True，
+        #    随后客户端按完整工具结果冷续重试（覆盖 Messages 与 Gemini 双协议），精准路由回 B 一次成功且 A 停放零破坏。
+        def whitespace_resume(actor, results, until, cancelled, *, on_delivered, **options):
+            """模拟原厂热续轮仅输出空白正文以触发 recoverable_tool。@return 空白答复。"""
+            answer = orig_resume(actor, results, until, cancelled, on_delivered=on_delivered, **options)
+            answer['text'] = '  \n\t '
+            return answer
+
+        for messages_mode in (True, False):
+            with self.subTest(recoverable_messages=messages_mode):
+                self.session = uuid4().hex * 2
+                self._park([])
+                scope_r = self._scope_hash()
+                main_state = self.owner.sessions / scope_r / 'session.json'
+                parked_bytes = main_state.read_bytes()
+                head = [{'role': 'user', 'parts': [{'text': '读取'}]}]
+                backfill = [*head, {'role': 'model', 'parts': [{'functionCall': deepcopy(CALL)}]}, REPLY]
+
+                with patch.object(tui_supervisor, 'MCP_HOT_WAIT_SECONDS', 5), \
+                        patch.object(FixtureActor, 'resume_tools', whitespace_resume):
+                    raw_hot = self._submission(head, messages=messages_mode, tools=True)
+                    self.owner.submit(raw_hot)
+                    while True:
+                        kind, req, data = self.events.get(timeout=5)
+                        if req == raw_hot['request_id'] and kind == 'native_event' and data.get('event', {}).get('native_tool_pending'):
+                            break
+                    isolated_folder = self.actors[-1].folder
+                    self.owner.finish_tools({
+                        'request_id': str(uuid4()),
+                        'previous_request_id': raw_hot['request_id'],
+                        'api_token_id': 3,
+                        'body': {'contents': deepcopy(backfill)},
+                    }, Event())
+                    while True:
+                        kind, req, data = self.events.get(timeout=5)
+                        if kind in ('tools_finished', 'control_error'):
+                            self.assertEqual(kind, 'tools_finished', data)
+                            break
+                    child = self._submission(backfill, messages=messages_mode, tools=True)
+                    child.update(previous_tool_attempt=raw_hot['request_id'], previous_tool_revision=self.revision,
+                                 credential_snapshot=deepcopy(raw_hot['credential_snapshot']))
+                    self.owner.submit(child)
+                    kind, data = wait_terminal(child['request_id'])
+                    self.assertEqual(kind, 'job_finalized', data)
+                    self.assertEqual(data.get('status'), 'error', data)
+                    self.assertTrue(data.get('tool_history_ready'), data)
+
+                # 冷续恢复完成前，原首轮公开防重指针必须继续拦截同文重试（防止重复发给原厂）。
+                with self.assertRaisesRegex(InputError, '^agy_tui_session_uncertain$'):
+                    self.owner.submit(self._submission(head, messages=messages_mode, tools=True))
+
+                # 冷工具回执重试必须经 history-workspaces 路由回 isolated_folder 并恢复成功，而非落回停放主目录报 409。
+                raw_cold = self._submission(backfill, messages=messages_mode, tools=True)
+                self.owner.submit(raw_cold)
+                kind, data = wait_terminal(raw_cold['request_id'])
+                self.assertEqual((kind, data.get('status')), ('job_finalized', 'completed'), data)
+                self.assertEqual(self.actors[-1].folder.parents[1], isolated_folder)
+                self.assertEqual(json.loads((isolated_folder / 'session.json').read_text(encoding='utf-8')).get('phase'), 'ready')
+                self.assertEqual(main_state.read_bytes(), parked_bytes)
+                # 精确冷续恢复成功后，公开防重指针已解除（隔离目录既有 unresolved 回执不被删除），再次同文重开不持续 409。
+                head_guard_key = tui_supervisor._history_key(head)
+                guard_file = self.owner.sessions / scope_r / 'parked-new-dialogue' / (head_guard_key + '.json')
+                self.assertFalse(guard_file.exists())
+                self.assertTrue(list((isolated_folder / 'unresolved').glob('*.json')))
+                raw_reopen = self._submission(head, messages=messages_mode, tools=True)
+                self.owner.submit(raw_reopen)
+                kind, data = wait_terminal(raw_reopen['request_id'])
+                self.assertEqual((kind, data.get('status')), ('job_finalized', 'completed'), data)
+                self.assertNotEqual(self.actors[-1].folder, isolated_folder)
+                self.assertEqual(main_state.read_bytes(), parked_bytes)
+                # 同代经 clear_work_copies 重启后再次同文重开依然正常成功，无陈旧指针复燃。
+                if messages_mode:
+                    self.owner.close()
+                    clear_work_copies(SimpleNamespace(_root=lambda row: self.root), {'generation': 1}, upgrade=False)
+                    self._start(1)
+                    raw_after_restart = self._submission(head, messages=messages_mode, tools=True)
+                    self.owner.submit(raw_after_restart)
+                    kind, data = wait_terminal(raw_after_restart['request_id'])
+                    self.assertEqual((kind, data.get('status')), ('job_finalized', 'completed'), data)
+
+        # 4. P1-2：主会话停放期间，两个不同模型对完全相同的首轮问题返回完全相同的回复正文；
+        #    随后两模型各自第 2 轮续问分别命中对应模型工作区（零新建进程、绝不报 model_changed），且兼容旧无模型路由键回退。
+        self.session = uuid4().hex * 2
+        self._park([])
+        scope_m2 = self._scope_hash()
+        same_q = {'role': 'user', 'parts': [{'text': '双模型同问首轮'}]}
+        same_a = {'role': 'model', 'parts': [{'text': '完全一致的首轮回复'}]}
+
+        def identical_ask(actor, prompt, until, cancelled, *, before_write, **options):
+            """为双模型首轮返回完全一致的正文，制造历史摘要碰撞场景。@return 合成答复。"""
+            answer = orig_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+            if prompt.startswith('双模型同问首轮'):
+                answer['text'] = '完全一致的首轮回复'
+            return answer
+
+        with patch.object(FixtureActor, 'ask', identical_ask):
+            raw_m1_t1 = self._submission([same_q], messages=True, tools=True, client_cwd='/workspace')
+            self.owner.submit(raw_m1_t1)
+            self.assertEqual(wait_terminal(raw_m1_t1['request_id'])[1].get('status'), 'completed')
+            actor_m1 = self.actors[-1]
+
+            raw_m2_t1 = make_alt([same_q])
+            self.owner.submit(raw_m2_t1)
+            self.assertEqual(wait_terminal(raw_m2_t1['request_id'])[1].get('status'), 'completed')
+            actor_m2 = self.actors[-1]
+            self.assertNotEqual(actor_m1.folder, actor_m2.folder)
+
+            actors_before = len(self.actors)
+            raw_m1_t2 = self._submission(
+                [same_q, same_a, {'role': 'user', 'parts': [{'text': 'M1专属续问'}]}],
+                messages=True, tools=True, client_cwd='/workspace',
+            )
+            self.owner.submit(raw_m1_t2)
+            kind, data = wait_terminal(raw_m1_t2['request_id'])
+            self.assertEqual((kind, data.get('status')), ('job_finalized', 'completed'), data)
+            self.assertEqual(len(self.actors), actors_before)
+            self.assertTrue(actor_m1.prompts[-1].startswith('M1专属续问'), actor_m1.prompts)
+
+            raw_m2_t2 = make_alt([same_q, same_a, {'role': 'user', 'parts': [{'text': 'M2专属续问'}]}])
+            self.owner.submit(raw_m2_t2)
+            kind, data = wait_terminal(raw_m2_t2['request_id'])
+            self.assertEqual((kind, data.get('status')), ('job_finalized', 'completed'), data)
+            self.assertEqual(len(self.actors), actors_before)
+            self.assertTrue(actor_m2.prompts[-1].startswith('M2专属续问'), actor_m2.prompts)
+
+            # 验证旧版无模型路由键回退兼容及模型归属校验：仅保留手工构造的无模型 <key>.json 时，
+            # 同模型可查回 actor_m2，异模型必须跳过该旧路由回退主工作区而不误撞 model_changed。
+            hist_key = tui_supervisor._history_key([same_q, same_a])
+            routes_dir = self.owner.sessions / scope_m2 / 'history-workspaces'
+            model_route = routes_dir / (tui_supervisor._digest(['model', alt_model, hist_key]) + '.json')
+            m1_route = routes_dir / (tui_supervisor._digest(['model', 'gemini-3-flash', hist_key]) + '.json')
+            legacy_route = routes_dir / (hist_key + '.json')
+            self.assertTrue(model_route.is_file())
+            self.assertFalse(legacy_route.exists())
+            model_route.unlink()
+            m1_route.unlink()
+            atomic_json(legacy_route, {'scope': actor_m2.folder.name})
+            self.assertEqual(
+                self.owner._history_workspace(scope_m2, [same_q, same_a], messages=True, model=alt_model),
+                actor_m2.folder.name,
+            )
+            self.assertEqual(
+                self.owner._history_workspace(scope_m2, [same_q, same_a], messages=True, model='gemini-3-flash'),
+                scope_m2,
+            )
+
+        # 5. Round 2 P1-1：Gemini 协议双模型与同模型双向停放恢复（相同问题与工具参数、不同调用 ID）：
+        #    隔离工作区的无 ID 归一化路由（及历史遗留无模型路由）均不得抢占主工作区原停放回填，且两工作区均可独立热恢复。
+        for same_model_mode in (False, True):
+            with self.subTest(gemini_dual_park_same_model=same_model_mode):
+                self.session = uuid4().hex * 2
+                scope_gp = self._scope_hash()
+                call_a = {'id': 'call-main-a', 'name': 'Read', 'args': {'path': 'a.txt'}}
+                call_b = {'id': 'call-iso-b', 'name': 'Read', 'args': {'path': 'a.txt'}}
+                call_iter = iter([call_a, call_b])
+
+                def distinct_id_ask(actor, prompt, until, cancelled, *, before_write, **options):
+                    """为主停放与隔离停放分别签发相同参数但不同 ID 的工具调用。@return 合成答复。"""
+                    answer = orig_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+                    if answer.get('calls'):
+                        picked = deepcopy(next(call_iter))
+                        answer['calls'] = [picked]
+                        actor.caller.batch['calls'] = [deepcopy(picked)]
+                    return answer
+
+                gem_head = [{'role': 'user', 'parts': [{'text': '读取'}]}]
+                with patch.object(FixtureActor, 'ask', distinct_id_ask):
+                    # 5a. 主工作区 A（gemini-3-flash）在 Gemini 协议下停放 call-main-a。
+                    diag_a = self._send(gem_head, messages=False, tools=True)
+                    self.assertEqual(diag_a.get('tool_park_reason'), 'hot_wait')
+                    actor_a = self.actors[-1]
+
+                    # 5b. 隔离工作区 B（切换 alt_model 或同模型）发相同首轮，停放 call-iso-b。
+                    raw_b = (self._submission(gem_head, messages=False, tools=True)
+                             if same_model_mode else make_alt(gem_head, messages=False, tools=True, client_cwd=None))
+                    self.owner.submit(raw_b)
+                    kind_b, data_b = wait_terminal(raw_b['request_id'])
+                    self.assertEqual((kind_b, data_b.get('status')), ('job_finalized', 'completed'), data_b)
+                    actor_b = self.actors[-1]
+                    self.assertNotEqual(actor_b.folder, actor_a.folder)
+
+                # 在异模型场景下额外植入旧版无模型归一化路由指向 B，核实模型归属校验仍不让 B 抢占 A。
+                if not same_model_mode:
+                    gem_fuzzy = tui_supervisor._parked_prefix_key(
+                        [*gem_head, {'role': 'model', 'parts': [{'functionCall': call_b}]}], messages=False,
+                    )
+                    atomic_json(
+                        tui_supervisor.private_dir(self.owner.sessions / scope_gp / 'history-workspaces')
+                        / (gem_fuzzy + '.json'),
+                        {'scope': actor_b.folder.name},
+                    )
+
+                backfill_a = [
+                    *gem_head,
+                    {'role': 'model', 'parts': [{'functionCall': deepcopy(call_a)}]},
+                    {'role': 'user', 'parts': [{'functionResponse': {'id': 'call-main-a', 'name': 'Read', 'response': {'content': '主库内容'}}}]},
+                ]
+                backfill_b = [
+                    *gem_head,
+                    {'role': 'model', 'parts': [{'functionCall': deepcopy(call_b)}]},
+                    {'role': 'user', 'parts': [{'functionResponse': {'id': 'call-iso-b', 'name': 'Read', 'response': {'content': '隔离库内容'}}}]},
+                ]
+
+                # 5c. 主工作区 A 携带 call-main-a 回填必须精准命中 A 热恢复，绝不误路由至 B。
+                diag_res_a = self._send(backfill_a, messages=False, tools=True)
+                self.assertEqual(diag_res_a.get('checkpoint_resume'), 'parked_tool')
+                self.assertEqual(self.actors[-1].db, actor_a.db)
+
+                # 5d. 隔离工作区 B 携带 call-iso-b 回填必须精准命中 B 热恢复（双模型与同模型均成立）。
+                raw_res_b = (self._submission(backfill_b, messages=False, tools=True)
+                             if same_model_mode else make_alt(backfill_b, messages=False, tools=True, client_cwd=None))
+                self.owner.submit(raw_res_b)
+                kind_rb, data_rb = wait_terminal(raw_res_b['request_id'])
+                self.assertEqual((kind_rb, data_rb.get('status')), ('job_finalized', 'completed'), data_rb)
+                self.assertEqual(data_rb.get('tui_diagnostic', {}).get('checkpoint_resume'), 'parked_tool')
+                self.assertEqual(self.actors[-1].db, actor_b.db)
+
+        # 6. P2-1：停放隔离单轮在进入 _turn() 之前因 PDF 展开失败走写前拒绝返回，
+        #    _execute() finally 必须立即清理 parked-new-dialogue 指针不留孤立文件。
+        self.session = uuid4().hex * 2
+        self._park([])
+        scope_p = self._scope_hash()
+        main_state_p = self.owner.sessions / scope_p / 'session.json'
+        parked_bytes_p = main_state_p.read_bytes()
+        pdf_row = [{'role': 'user', 'parts': [
+            {'text': '坏PDF写前拒绝测试'},
+            {'inlineData': {'mimeType': 'application/pdf', 'data': base64.b64encode(b'%PDF-corrupt').decode('ascii')}},
+        ]}]
+        with patch.object(pdf_render, 'expand_current_media', side_effect=InputError('invalid_gemini_media')):
+            raw_pdf = self._submission(pdf_row, messages=True, tools=True)
+            self.owner.submit(raw_pdf)
+            kind, data = wait_terminal(raw_pdf['request_id'])
+            self.assertEqual(kind, 'rejected', data)
+            self.assertTrue(data.get('before_send'), data)
+            self.assertEqual(data.get('code'), 'invalid_gemini_media')
+        guard_dir_p = self.owner.sessions / scope_p / 'parked-new-dialogue'
+        self.assertFalse(list(guard_dir_p.glob('*.json')) if guard_dir_p.exists() else [])
+        self.assertEqual(main_state_p.read_bytes(), parked_bytes_p)
+
 
 class SteerAndFallbackTests(TestCase):
     """覆盖超 10KB 工具输出 send-immediately steer 拆分、状态机、转录门禁与降级防线的真实行为单测。"""

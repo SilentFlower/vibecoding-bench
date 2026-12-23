@@ -954,14 +954,6 @@ def _same_side_query_input(value, previous):
             or value['plain_input_key'] is not None and value['plain_input_key'] == previous.get('plain_input_key'))
 
 
-def _guard_side_query_receipts(folder, value):
-    """在脱离主工作区前仍核对原防重回执。@param folder 原工作区。@param value 新提交。@return 无。"""
-    keys = [value['prompt_sha256'], _history_key(value['body']['contents'])]
-    if value['plain_input_key'] is not None:
-        keys.append('recovery-' + value['plain_input_key'])
-    _guard_prompt_receipts(folder, keys)
-
-
 def _text_timeout_history(folder, previous, history, value):
     """恢复超时前已核对的历史。@param folder 会话目录。@param previous 已关闭的原轮记录。
     @param history 本次客户端前文。@param value 独立的新请求。@return 用于新原生轮的前文。
@@ -1343,9 +1335,22 @@ class TuiSupervisor:
                 if history_fork:
                     checkpoint_scope = _digest([scope, request_id])
                 elif history:
-                    checkpoint_scope = self._history_workspace(scope, history, messages=value['messages_history'])
+                    checkpoint_scope = self._history_workspace(
+                        scope, history, messages=value['messages_history'], model=value['model'],
+                    )
                 if checkpoint_scope != scope:
                     value['history_origin'] = scope
+            single_turn_full_key = None
+            single_turn_guard_keys = None
+            if checkpoint_scope and not history:
+                # 单轮无历史请求在持锁路径仅计算一次完整输入摘要，供公开会话防重指针核对与停放隔离复用。
+                single_turn_full_key = _history_key(body['contents'])
+                single_turn_guard_keys = (
+                    value['prompt_sha256'],
+                    single_turn_full_key,
+                    *(['recovery-' + value['plain_input_key']] if value['plain_input_key'] is not None else ()),
+                )
+                self._guard_parked_new_dialogue(scope, single_turn_full_key, single_turn_guard_keys)
             if side_candidate and any(
                     job.scope == scope and job.side_query and _same_side_query_input(value, job.value)
                     for job in self.jobs.values()):
@@ -1360,7 +1365,7 @@ class TuiSupervisor:
                              or job.value.get('model') != value['model'] or job.value['messages_history'])
                         for job in prior):
                     # 独立请求使用临时工作区，原作业保留会话占用和工具回填。
-                    _guard_side_query_receipts(self.sessions / checkpoint_scope, value)
+                    _guard_prompt_receipts(self.sessions / checkpoint_scope, single_turn_guard_keys)
                     checkpoint_scope, auxiliary = None, 'side_query'
                 elif value['can_fork_plain_input'] and prior and all(
                         job.value['plain_input_key'] != value['plain_input_key'] for job in prior):
@@ -1406,6 +1411,27 @@ class TuiSupervisor:
             cold_followup = verified_history and (chosen[0] is None or uncertain_attempt is not None)
             parked = previous.get('parked_tool')
             parked_side_query = side_candidate and 'parked_tool' in previous
+            dialogue_guard_key = None
+            if (checkpoint_scope and not history and not side_candidate and parked
+                    and not uncertain_attempt and 'timed_out_input' not in previous):
+                # 停放检查点严格等待带非空历史的 functionResponse；空历史单轮必为全新对话，
+                # 核对原停放目录与同模型专属目录防重回执后分配全新隔离工作区，既保护原停放热恢复，又避免复用已 ready 隔离目录串上下文。
+                _guard_prompt_receipts(self.sessions / checkpoint_scope, single_turn_guard_keys)
+                if previous.get('model') != value['model']:
+                    model_scope = _digest([scope, 'model', value['model']])
+                    if model_scope != checkpoint_scope:
+                        self._guard_workspace_replay(model_scope, single_turn_guard_keys)
+                next_scope = _digest([scope, request_id])
+                if next_scope in self.attached:
+                    raise InputError('agy_tui_session_busy')
+                checkpoint_scope = next_scope
+                value['history_origin'] = scope
+                value['history_prompt_key'] = verified_history or history_fork
+                chosen = self._choose(checkpoint_scope, value, history, side_candidate=side_candidate)
+                previous = chosen[0] or {}
+                uncertain_attempt = previous.pop('uncertain_attempt', None)
+                parked = previous.get('parked_tool')
+                dialogue_guard_key = single_turn_full_key
             if followup:
                 history_key = _history_key(history)
                 if cold_followup:
@@ -1504,7 +1530,7 @@ class TuiSupervisor:
             prompt_changed = False if shadow_fork is not None else (pinned_prompt and self._project_pinned_system(value, previous))
             if parked_side_query or side_candidate and prompt_changed:
                 # 停放回执和已冻结的系统提示继续归主会话，侧路使用当前内核与自己的提示。
-                _guard_side_query_receipts(self.sessions / checkpoint_scope, value)
+                _guard_prompt_receipts(self.sessions / checkpoint_scope, single_turn_guard_keys)
                 checkpoint_scope, auxiliary = None, 'side_query'
                 chosen = self._choose(checkpoint_scope, value, history)
                 previous = {}
@@ -1616,6 +1642,14 @@ class TuiSupervisor:
                 self._record_refresh(relayed)
             if value['tool_definitions'] and not callable(getattr(chosen[3], 'tool_definitions', None)):
                 raise InputError('agy_tui_caller_tools_unsupported:/body/tools')
+            if dialogue_guard_key is not None:
+                # 仅在全部写前预检通过后于同一条件锁内写入公开会话防重指针，保证在途/未决/取消重试跨原停放恢复不失守。
+                dialogue_guard_path = (
+                    private_dir(self.sessions / scope / 'parked-new-dialogue')
+                    / (dialogue_guard_key + '.json')
+                )
+                atomic_json(dialogue_guard_path, {'scope': checkpoint_scope})
+                value['dialogue_guard_path'] = dialogue_guard_path
             # 完整前文会在投递前释放。保留结构标识供并发侧路核对。
             job = TurnJob(value['api_token_id'], threading.Event(), value, until, scope, chosen[2],
                           checkpoint_scope=checkpoint_scope, has_prior_history=bool(history),
@@ -1634,6 +1668,7 @@ class TuiSupervisor:
                 self.attached.discard(checkpoint_scope)
                 if shadow_scope:
                     self.shadow_attached.pop(shadow_scope)
+                self._clear_dialogue_guard(value)
                 raise InputError('agy_tui_start_failed') from None
 
     def search(self, raw):
@@ -1945,7 +1980,9 @@ class TuiSupervisor:
         base = sessions_dir or self.sessions
         generation = (value['environment_generation'] - 1) if expected_generation is None else expected_generation
         try:
-            scope = self._history_workspace(origin, history, sessions_dir=base, messages=value['messages_history'])
+            scope = self._history_workspace(
+                origin, history, sessions_dir=base, messages=value['messages_history'], model=value['model'],
+            )
             folder = base / scope
             source = folder / 'upgrade.db'
             if not source.is_file() or source.resolve() != source:
@@ -1988,39 +2025,205 @@ class TuiSupervisor:
         except (OSError, KeyError, TypeError, ValueError):
             return None
 
-    def _history_workspace(self, scope, history, *, sessions_dir=None, messages=True):
+    @staticmethod
+    def _main_parked_matches(base, scope, history, last_model_index, model):
+        """判断主工作区停放检查点是否按精确调用 ID 匹配当前回填，避免隔离工作区的无 ID 归一化键抢占原停放路由。
+        @param base 会话根目录。@param scope 公开主工作区散列。@param history 客户端历史轮次。
+        @param last_model_index 历史中末条含 functionCall 的模型轮次下标。@param model 可选目标模型名。
+        @return 主工作区是否精确命中当前工具回填。
+        """
+        try:
+            state = read_private(base / scope / 'session.json')
+        except (OSError, ValueError):
+            return False
+        if not isinstance(state, dict):
+            return False
+        if model is not None and state.get('model') != model:
+            return False
+        parked = state.get('parked_tool')
+        if not isinstance(parked, dict):
+            return False
+        prefix_count = parked.get('prefix_count')
+        if type(prefix_count) is not int or last_model_index != prefix_count:
+            return False
+        prefix = history[:prefix_count]
+        prefix_ok = (
+            _history_key(prefix) == parked.get('prefix_key')
+            or (isinstance(parked.get('gemini_prefix_key'), str)
+                and parked['gemini_prefix_key'] == _parked_prefix_key(prefix, messages=False))
+        )
+        if not prefix_ok:
+            return False
+        req_ids = [
+            part['functionCall'].get('id')
+            for part in history[last_model_index].get('parts', ())
+            if isinstance(part, dict) and isinstance(part.get('functionCall'), dict)
+        ]
+        parked_calls = parked.get('calls')
+        if (not req_ids or not all(isinstance(item, str) and item for item in req_ids)
+                or not isinstance(parked_calls, list)):
+            return False
+        parked_ids = [
+            item.get('id')
+            for item in parked_calls
+            if isinstance(item, dict) and isinstance(item.get('id'), str) and item.get('id')
+        ]
+        return len(parked_ids) == len(parked_calls) and req_ids == parked_ids
+
+    def _history_workspace(self, scope, history, *, sessions_dir=None, messages=True, model=None):
+        """按历史前缀、精确调用 ID 与模型身份查回公开会话的隔离工作区，优先精确键与主停放精确匹配，旧无模型键回退时核对模型归属。
+        @param scope 公开会话散列。@param history 客户端历史轮次。@param sessions_dir 可选会话根目录。
+        @param messages 是否 Messages 历史。@param model 可选目标模型名。@return 目标工作区散列。
+        """
         base = sessions_dir or self.sessions
         routes = base / scope / 'history-workspaces'
         if not routes.is_dir():
             return scope
-        anchors = [_history_key(history)]
-        if not messages:
-            anchors.append(_parked_prefix_key(history, messages=False))
+        exact_anchors = [_history_key(history)]
+        fuzzy_anchors = [] if messages else [_parked_prefix_key(history, messages=False)]
+        last_model_index = None
         for index in range(len(history) - 1, -1, -1):
             if history[index].get('role') == 'model':
                 if any('functionCall' in part for part in history[index]['parts']):
-                    anchors.append(_history_key(history[:index + 1]))
+                    last_model_index = index
+                    exact_anchors.append(_history_key(history[:index + 1]))
                     if not messages:
-                        anchors.append(_parked_prefix_key(history[:index + 1], messages=False))
+                        fuzzy_anchors.append(_parked_prefix_key(history[:index + 1], messages=False))
                 break
-        for key in anchors:
-            try:
-                value = read_private(routes / (key + '.json'))
-                workspace = value['scope']
-                if not isinstance(workspace, str) or not SESSION_KEY.fullmatch(workspace):
-                    raise ValueError
+
+        def resolve(keys, *, check_model):
+            for key in keys:
+                try:
+                    entry = read_private(routes / (key + '.json'))
+                    workspace = entry['scope']
+                    if not isinstance(workspace, str) or not SESSION_KEY.fullmatch(workspace):
+                        raise ValueError
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError, KeyError, TypeError):
+                    raise InputError('agy_tui_history_unverified', field='/body/contents') from None
+                if check_model and model is not None:
+                    # 旧版无模型路由键回退时必须核对目标工作区模型归属，防止跨模型历史摘要碰撞抢占路由。
+                    try:
+                        saved = read_private(base / workspace / 'session.json')
+                    except FileNotFoundError:
+                        saved = None
+                    except (OSError, ValueError):
+                        return workspace
+                    if isinstance(saved, dict):
+                        saved_model = saved.get('model')
+                        if isinstance(saved_model, str) and saved_model != model:
+                            continue
                 return workspace
-            except FileNotFoundError:
-                continue
-            except (OSError, ValueError, KeyError, TypeError):
-                raise InputError('agy_tui_history_unverified', field='/body/contents') from None
+            return None
+
+        if model:
+            found = resolve([_digest(['model', model, key]) for key in exact_anchors], check_model=False)
+            if found is not None:
+                return found
+        found = resolve(exact_anchors, check_model=True)
+        if found is not None:
+            return found
+        if fuzzy_anchors:
+            # 进入剥离调用 ID 的 Gemini 归一化路由前，若主工作区自身停放检查点已精确命中调用 ID 与模型，优先保留主工作区。
+            if last_model_index is not None and self._main_parked_matches(base, scope, history, last_model_index, model):
+                return scope
+            if model:
+                found = resolve([_digest(['model', model, key]) for key in fuzzy_anchors], check_model=False)
+                if found is not None:
+                    return found
+            found = resolve(fuzzy_anchors, check_model=True)
+            if found is not None:
+                return found
         return scope
 
     def _remember_history_workspace(self, value, scope, key):
+        """在公开会话下原子登记隔离工作区历史路由（按模型隔离路由键，避免不同模型同问同答或无 ID 归一化互相抢占）。
+        @param value 当前作业载荷。@param scope 隔离工作区散列。@param key 历史摘要键。@return 无。
+        """
         origin = value.get('history_origin')
         if origin:
             routes = private_dir(self.sessions / origin / 'history-workspaces')
-            atomic_json(routes / (key + '.json'), {'scope': scope})
+            model = value.get('model')
+            route_key = _digest(['model', model, key]) if isinstance(model, str) and model else key
+            atomic_json(routes / (route_key + '.json'), {'scope': scope})
+
+    def _guard_workspace_replay(self, target_scope, guard_keys):
+        """核对目标工作区的在途占用、取消/未决回执及活动状态，防止跨工作区重复提交。
+        @param target_scope 待核对的工作区散列。
+        @param guard_keys 待核对的提示、完整内容及恢复防重键集合。
+        @return 无；存在未收口占用或防重回执时抛出对应 InputError。
+        """
+        if target_scope in self.attached:
+            raise InputError('agy_tui_session_busy')
+        target_folder = self.sessions / target_scope
+        _guard_prompt_receipts(target_folder, guard_keys)
+        try:
+            target_state = read_private(target_folder / 'session.json')
+        except FileNotFoundError:
+            target_state = None
+        except (OSError, ValueError):
+            raise InputError('agy_tui_session_uncertain') from None
+        if target_state is not None:
+            if (not isinstance(target_state, dict)
+                    or target_state.get('phase') not in ('ready', 'empty')
+                    or 'timed_out_input' in target_state
+                    or 'uncertain_attempt' in target_state):
+                raise InputError('agy_tui_session_uncertain')
+
+    def _guard_parked_new_dialogue(self, scope, full_key, guard_keys):
+        """核对公开会话在停放隔离期间登记的单轮防重指针，避免原停放恢复后同文重试绕过隔离工作区防重。
+        @param scope 公开会话散列。
+        @param full_key 本轮完整入站内容摘要。
+        @param guard_keys 待核对的提示、完整内容及恢复防重键集合。
+        @return 无；若前次隔离单轮仍在途、已取消、未决或异常留活则抛出对应 InputError。
+        """
+        guard_path = self.sessions / scope / 'parked-new-dialogue' / (full_key + '.json')
+        try:
+            record = read_private(guard_path)
+            target_scope = record['scope']
+            if not isinstance(target_scope, str) or not SESSION_KEY.fullmatch(target_scope):
+                raise ValueError
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError):
+            raise InputError('agy_tui_session_uncertain') from None
+        self._guard_workspace_replay(target_scope, guard_keys)
+        # 前次隔离单轮已安全收口（ready/已停放/无防重回执的写前空退），清理陈旧指针以便后续轮换全新工作区。
+        with suppress(OSError):
+            guard_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _clear_dialogue_guard(value):
+        """在单轮隔离新对话确认安全收口后移除公开会话下的防重指针。
+        @param value 当前作业载荷字典。
+        @return 无。
+        """
+        guard_path = value.pop('dialogue_guard_path', None)
+        if guard_path is not None:
+            with suppress(OSError):
+                guard_path.unlink(missing_ok=True)
+
+    def _clear_recovered_dialogue_guard(self, value, previous, workspace_scope):
+        """隔离工作区经 recoverable_tool 精确冷续恢复收口后，核对目标工作区归属并解除原首轮公开防重指针。
+        @param value 当前冷续恢复作业载荷字典。@param previous 恢复前读取的检查点字典。@param workspace_scope 当前工作区散列。
+        @return 无。
+        """
+        if not (isinstance(previous, dict) and previous.get('tool_recovery_key')):
+            return
+        origin = value.get('history_origin')
+        guard_key = previous.get('dialogue_guard_key')
+        if (not isinstance(origin, str) or not SESSION_KEY.fullmatch(origin)
+                or not isinstance(guard_key, str) or not SESSION_KEY.fullmatch(guard_key)):
+            return
+        guard_path = self.sessions / origin / 'parked-new-dialogue' / (guard_key + '.json')
+        try:
+            record = read_private(guard_path)
+        except (OSError, ValueError):
+            return
+        if isinstance(record, dict) and record.get('scope') == workspace_scope:
+            with suppress(OSError):
+                guard_path.unlink(missing_ok=True)
 
     def _shadow_candidates(self, scope, value, history):
         """按优先级列出同公开会话的潜在主工作区作用域（含精确匹配、主作用域、模型作用域及最近分叉路由）。"""
@@ -2033,7 +2236,7 @@ class TuiSupervisor:
                 candidates.append(target)
 
         try:
-            add(self._history_workspace(scope, history, messages=value['messages_history']))
+            add(self._history_workspace(scope, history, messages=value['messages_history'], model=value['model']))
         except InputError:
             pass
         add(scope)
@@ -2441,6 +2644,7 @@ class TuiSupervisor:
     def _choose(self, scope, value, history, *, verified_history=False, side_candidate=False):
         previous = None
         required_actor = None
+        skip_pinned_kernel = False
         model = value['model']
         prompt_sha256 = value.get('prompt_sha256')
         if scope:
@@ -2489,6 +2693,11 @@ class TuiSupervisor:
                 if (previous.get('phase') not in ('ready', 'empty')
                         or workspace is not None and (not isinstance(workspace, str) or not WORKSPACE_KEY.fullmatch(workspace))):
                     raise InputError('agy_tui_session_uncertain')
+                parked_new_dialogue = (
+                    not history and required_actor is None and 'parked_tool' in previous
+                    and not previous.keys() & {'uncertain_attempt', 'timed_out_input'}
+                )
+                skip_pinned_kernel = parked_new_dialogue
                 if previous.get('model') != model:
                     if (value['messages_history'] and not history and required_actor is None
                             and not previous.keys() & {'uncertain_attempt', 'parked_tool', 'timed_out_input'}):
@@ -2496,7 +2705,7 @@ class TuiSupervisor:
                         if (not side_candidate or previous.get('phase') != 'ready'
                                 or not self._project_pinned_system(value, previous)):
                             raise InputError('agy_tui_session_model_changed', diagnostic_code='agy_tui_new_dialogue_model')
-                    elif not side_candidate or 'parked_tool' not in previous:
+                    elif not parked_new_dialogue:
                         raise InputError('agy_tui_session_model_changed')
             keys = [prompt_sha256]
             if previous and 'timed_out_input' in previous:
@@ -2527,7 +2736,7 @@ class TuiSupervisor:
                 previous = self._restore_legacy(folder, model, prompt_sha256)
         try:
             kernel = self.catalog.selection()['active'] if self.catalog else BUILTIN
-            if previous:
+            if previous and not skip_pinned_kernel:
                 kernel = previous.get('kernel', BUILTIN)
             if kernel == BUILTIN:
                 return previous, kernel, self.revision, interactive, required_actor
@@ -3038,6 +3247,8 @@ class TuiSupervisor:
                         self._remember_history_workspace(value, folder.name, public['key'])
                         if 'astrbot_history_key' in checkpoint:
                             self._remember_history_workspace(value, folder.name, checkpoint['astrbot_history_key'])
+                        self._clear_dialogue_guard(value)
+                        self._clear_recovered_dialogue_guard(value, previous, folder.name)
                 self.jobs[current['request_id']].cancellable = False
         except ParkToolTurn as parked:
             batch = getattr(getattr(actor, 'caller', None), 'batch', None)
@@ -3069,6 +3280,9 @@ class TuiSupervisor:
             self._remember_history_workspace(value, folder.name, parked.args[1])
             if len(parked.args) > 2 and parked.args[2]:
                 self._remember_history_workspace(value, folder.name, parked.args[2])
+            with self.condition:
+                self._clear_dialogue_guard(value)
+                self._clear_recovered_dialogue_guard(value, previous, folder.name)
             raise
         except Exception as error:
             if (scoped and ready and current is value and not waiting_tools and may_have_submitted and cancelled.is_set()
@@ -3125,6 +3339,8 @@ class TuiSupervisor:
                             # 网关首输出超时的取消不是用户放弃，本轮也从未写入原厂，同文重试应正常执行。
                             if cancelled.is_set() and not timeout_cancelled:
                                 self._record_cancelled(folder, value, ready)
+                            else:
+                                self._clear_dialogue_guard(value)
                             atomic_json(state, restore)
                 if required_actor and isinstance(error, InputError) and str(error) == 'agy_tui_process_ended':
                     raise BeforeSendRejected(InputError('agy_tui_session_uncertain')) from None
@@ -3135,6 +3351,7 @@ class TuiSupervisor:
                 with self.condition:
                     if not self.closed:
                         atomic_json(state, restore)
+                        self._clear_dialogue_guard(value)
             elif (scoped and (closed_tool_cancel or recoverable_tool
                     or not waiting_tools and (not ready or 'history_key' in ready)
                     and (text_timeout or parked_timeout or current is not value or not cancelled.is_set()))):
@@ -3185,8 +3402,16 @@ class TuiSupervisor:
                         atomic_json(unresolved.with_name(full_key + '.json'), {'request_id': value['request_id']})
                 if recoverable_tool:
                     checkpoint['tool_recovery_key'] = prefix
+                    guard_key = (
+                        value['dialogue_guard_path'].stem
+                        if value.get('dialogue_guard_path') is not None
+                        else prior.get('dialogue_guard_key')
+                    )
+                    if isinstance(guard_key, str) and SESSION_KEY.fullmatch(guard_key):
+                        # 记住原隔离单轮防重键，待后续冷续精准恢复收口后解除公开指针，避免永久 409。
+                        checkpoint['dialogue_guard_key'] = guard_key
                 atomic_json(state, checkpoint)
-                if parked_timeout:
+                if parked_timeout or recoverable_tool:
                     self._remember_history_workspace(value, folder.name, prefix)
                 if recoverable_tool:
                     current['tool_history_ready'] = True
@@ -3231,6 +3456,7 @@ class TuiSupervisor:
         generation = value['credential_snapshot']['credential_generation']
         expires_at = value['credential_snapshot']['expires_at']
         active = False
+        entered_turn = False
         actor = None
         status = 'error'
         local_rejection = None
@@ -3824,11 +4050,13 @@ class TuiSupervisor:
                 report_capture()
                 if scope or shadow_folder is not None:
                     folder = private_dir(self.sessions / scope) if scope else shadow_folder
+                    entered_turn = True
                     answer, actor, interruption = self._turn(folder, bool(scope), image, value, prompt,
                         until, cancelled, chosen, actor, project, project_tool, follow, delivered, retire, projected,
                         accept_policy, progress, diagnostic)
                 else:
                     with tempfile.TemporaryDirectory(prefix='agy-tui-', dir=self.root) as directory:
+                        entered_turn = True
                         answer, actor, interruption = self._turn(Path(directory), False, image, value, prompt,
                             until, cancelled, chosen, None, project, project_tool, follow, delivered, retire, projected,
                             accept_policy, progress, diagnostic)
@@ -3913,6 +4141,9 @@ class TuiSupervisor:
                                 original.following = None
                                 self.jobs.pop(abandoned_id, None)
                                 self.finished.append(abandoned_id)
+                            if not entered_turn:
+                                # 尚未进入 _turn() 即发生写前拒绝或取消时，目标目录未落防重回执，统一清理孤立指针。
+                                self._clear_dialogue_guard(initial_value)
                             self.attached.discard(scope)
                             if shadow_scope:
                                 self.shadow_attached.pop(shadow_scope)

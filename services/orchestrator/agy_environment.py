@@ -524,9 +524,9 @@ def clear_work_copies(runtime, row: dict, *, upgrade=False, keep_upgrade=False) 
                     routes = scope / 'history-workspaces'
                     if routes.is_dir() and not routes.is_symlink():
                         retained.add(routes.name)
-                # 清除原厂 HOME 和工具进程派生文件。保留原轮待核对与已取消的防重凭据。
+                # 清除原厂 HOME 和工具进程派生文件。保留原轮待核对、已取消与单轮停放隔离防重凭据。
                 for path in scope.iterdir():
-                    if path.name in ('session.json', 'cancelled', 'unresolved') or path.name in retained:
+                    if path.name in ('session.json', 'cancelled', 'unresolved', 'parked-new-dialogue') or path.name in retained:
                         continue
                     if path.is_dir() and not path.is_symlink():
                         shutil.rmtree(path)
