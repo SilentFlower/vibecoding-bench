@@ -1624,6 +1624,43 @@ class AccountRuntime:
     def _sender_active(self, row: dict) -> int:
         return int(self._sender_status(row)["active"])
 
+    def _sender_agy_reload(self, row: dict, expected_adapter_revision: str, *, timeout: float = 20) -> dict:
+        """向运行中账号发送器发起 AGY V2 内核显式热加载并等待目标监督器就绪握手。
+        @param row 当前账号环境记录。@param expected_adapter_revision 期望激活的 64 位内核修订。
+        @param timeout 单次热加载握手超时秒数。@return 发送器返回的已核验热加载回执。
+        """
+        binding = _read_json(self._sender_config(row))["binding"]
+        payload = json.dumps({
+            "expected_adapter_revision": expected_adapter_revision,
+            "timeout_ms": max(1000, min(30000, int(timeout * 1000))),
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            binding["endpoint"] + "/internal/agy/reload",
+            data=payload,
+            headers={
+                "Authorization": "Bearer " + binding["secret"],
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(request, timeout=timeout + 2) as response:
+                value = json.loads(response.read(65537))
+        except urllib.error.HTTPError as error:
+            raw = b""
+            try:
+                raw = error.read(4096)
+            except OSError:
+                pass
+            detail = raw.decode("utf-8", errors="replace").strip()
+            if error.code == 503 and "排空监督器已达上限" in detail:
+                raise RuntimeBusy("AGY 排空监督器已达上限，请等待旧代次收口") from error
+            raise ValueError(f"AGY 内核热加载被拒绝 ({error.code}): {detail or error.reason}") from error
+        if not isinstance(value, dict) or value.get("reloaded") is not True:
+            raise ValueError("AGY 内核热加载回执无效")
+        return value
+
     def tui_runtime_summary(self, row: dict) -> dict | None:
         """只读核对该账号及当前环境代次的 V2 发送器。@param row 已投影的环境。@return 公开状态或未知。"""
         if row.get('role_status', {}).get('sender') != 'running':

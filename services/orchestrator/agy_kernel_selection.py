@@ -134,6 +134,27 @@ def _is_stale(runtime, row: dict, placement, record: dict) -> bool:
             or 'agy_account_deletion' in json.loads(row['fingerprint_json']))
 
 
+def _kernel_confirmed(observed: dict, target: str, *, require_loaded: bool = False) -> bool:
+    """所有收口分支共用的实际加载证明：禁止仅凭残留 `sender.json` 或状态探测失败误判热切成功。
+
+    :param observed: `kernel-read` 返回的观测快照。
+    :param target: 目标内核摘要。
+    :param require_loaded: 是否强制要求发送器明确加载目标内核（热切路径为 True）。
+    :return: 确认目标内核真实生效时返回 True。
+    """
+    if observed.get('kernel') != target:
+        return False
+    if observed.get('sender_running') is False:
+        return True
+    loaded = observed.get('loaded_kernel')
+    if loaded is not None:
+        return loaded == target
+    if require_loaded or observed.get('hot_switch_supported') is True or observed.get('sender_running') is None:
+        # 未知发送器状态（探测失败 -> sender_running=None）或支持热切却无 loaded_kernel 时一律 fail-closed。
+        return False
+    return True
+
+
 def _advance(runtime, row: dict, placement, dispatch: Callable, record: dict, observed: dict, *,
              force: bool = False, release_before_drain: Callable[[], None] | None = None) -> dict:
     path = _path(runtime, row)
@@ -171,6 +192,10 @@ def _advance(runtime, row: dict, placement, dispatch: Callable, record: dict, ob
             recover_switch_lease(runtime, row, owner)
             if stale or current != target:
                 raise ValueError('账号环境或生效内核已变化，请刷新后重试')
+            # 即使 sender.json 已为 target，仍必须通过 _kernel_confirmed 核验发送器真实 loaded_kernel，
+            # 防止上轮热切回滚写盘失败留下的残留 sender.json 在下轮后台重入时误删待切记录。
+            if not _kernel_confirmed(observed, target):
+                raise RuntimeError('发送器实际加载内核尚未与配置一致，保留待切记录待核对')
             path.unlink(missing_ok=True)
             return observed
         staged = dispatch(row, 'kernel-stage', {'preset': record['preset']})
@@ -178,31 +203,40 @@ def _advance(runtime, row: dict, placement, dispatch: Callable, record: dict, ob
             raise ValueError(staged['error'])
         change = {'expected_generation': row['generation'], 'expected_kernel': current, 'kernel': target}
 
-        def apply(lease):
-            with reacquire():
-                fresh_row = verify_locked_record() if lock_released else row
-                return dispatch(fresh_row, 'kernel-apply', {'change': change, 'lease': lease, 'startup': True})
+        result = None
+        used_hot_switch = False
+        if observed.get('hot_switch_supported') is True:
+            hot_result = dispatch(row, 'kernel-apply', {'change': change, 'startup': True, 'hot': True})
+            if not hot_result.get('fallback_legacy'):
+                result = hot_result
+                used_hot_switch = True
 
-        def interrupt():
-            with reacquire():
-                fresh_row = verify_locked_record() if lock_released else row
-                try:
-                    dispatch(fresh_row, 'kernel-interrupt', {})
-                except (ValueError, OSError, DockerException, RequestException) as error:
-                    # 旧节点不认识中断操作时保留待切，等原请求自然收口。
-                    raise KernelBusy('所属节点暂不能中断原发送器') from error
+        if result is None:
+            def apply(lease):
+                with reacquire():
+                    fresh_row = verify_locked_record() if lock_released else row
+                    return dispatch(fresh_row, 'kernel-apply', {'change': change, 'lease': lease, 'startup': True})
 
-        if force:
-            result = force_switch_lease(
-                runtime,
-                row,
-                owner,
-                interrupt,
-                apply,
-                before_drain=release_for_drain if release_before_drain is not None else None,
-            )
-        else:
-            result = switch_lease(runtime, row, owner, apply, recover=True)
+            def interrupt():
+                with reacquire():
+                    fresh_row = verify_locked_record() if lock_released else row
+                    try:
+                        dispatch(fresh_row, 'kernel-interrupt', {})
+                    except (ValueError, OSError, DockerException, RequestException) as error:
+                        # 旧节点不认识中断操作时保留待切，等原请求自然收口。
+                        raise KernelBusy('所属节点暂不能中断原发送器') from error
+
+            if force:
+                result = force_switch_lease(
+                    runtime,
+                    row,
+                    owner,
+                    interrupt,
+                    apply,
+                    before_drain=release_for_drain if release_before_drain is not None else None,
+                )
+            else:
+                result = switch_lease(runtime, row, owner, apply, recover=True)
         # 必须等待 force_switch_lease 在 finally 成功释放网关排他租约后，再重获环境锁删除待切记录，
         # 避免释放失败或重启时丢失原 owner 恢复入口造成永久门禁。
         with reacquire():
@@ -216,9 +250,9 @@ def _advance(runtime, row: dict, placement, dispatch: Callable, record: dict, ob
             if result.get('busy'):
                 return observed
             if result.get('error'):
-                # 写入后回执或目录读取也可能失败，重新读取实际生效值收口。
+                # 写入后回执或目录读取也可能失败，重新读取实际生效值并共用 _kernel_confirmed 核验。
                 observed = dispatch(fresh_row, 'kernel-read', {})
-                if observed['kernel'] != target:
+                if not _kernel_confirmed(observed, target, require_loaded=used_hot_switch):
                     raise ValueError(result['error'])
             else:
                 observed = result['catalog']

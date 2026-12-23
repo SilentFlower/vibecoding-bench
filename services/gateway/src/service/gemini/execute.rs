@@ -484,6 +484,7 @@ pub(super) async fn execute(
     let capture_requested = log_mode == RequestLogMode::Debug;
     let full_egress = capture_requested && full_egress;
     let mut unavailable_history_accounts = Vec::new();
+    let mut draining_excluded_accounts = Vec::new();
     let mut retired_missing_source = false;
     let mut history_preparation_error = None;
     let PreparedGeneration {
@@ -659,7 +660,10 @@ pub(super) async fn execute(
                 }
                 let admission = match admission.filter(|_| !claim.used_history) {
                     Some(admission) => admission,
-                    None => acquire_admission(&account_svc, &current, deadline).await?,
+                    None => {
+                        acquire_admission_with_continuation(&account_svc, &current, deadline, true)
+                            .await?
+                    }
                 };
                 (
                     current,
@@ -698,15 +702,25 @@ pub(super) async fn execute(
                     deadline,
                 };
                 let (model_index, account, scheduling) = if portable_history {
-                    select_portable_history_account(
+                    let mut combined_excluded = unavailable_history_accounts.clone();
+                    for &id in &draining_excluded_accounts {
+                        if !combined_excluded.contains(&id) {
+                            combined_excluded.push(id);
+                        }
+                    }
+                    let res = select_portable_history_account(
                         &account_svc,
                         request,
-                        &mut unavailable_history_accounts,
+                        &mut combined_excluded,
                         &mut history_preparation_error,
                     )
-                    .await?
+                    .await?;
+                    unavailable_history_accounts = combined_excluded;
+                    res
                 } else {
-                    account_svc.select_agy_smart(request).await?
+                    account_svc
+                        .select_agy_smart_excluding_draining(request, &draining_excluded_accounts)
+                        .await?
                 };
                 let resolved = &model_names[model_index];
                 let claim = if let Some((key, body_key, receipt)) = &history
@@ -769,14 +783,39 @@ pub(super) async fn execute(
                 } else {
                     None
                 };
-                let admission = match acquire_admission(&account_svc, &account, deadline).await {
+                let admission = match acquire_admission_raw(&account_svc, &account, deadline, false)
+                    .await
+                {
                     Ok(admission) => admission,
-                    Err(error @ AppError::ServiceUnavailable(_)) if portable_history => {
+                    Err(AgyAdmissionError::Draining)
+                        if receipt_account.is_none() || portable_history =>
+                    {
+                        // 满槽等待期间账号进入滚动排空：撤销未发回执并 0ms 改选健康同组 AGY 账号。
+                        if let Some(mut unsent) = claim {
+                            let _ = unsent.restore_unsent().await;
+                        }
+                        if !draining_excluded_accounts.contains(&account.id) {
+                            draining_excluded_accounts.push(account.id);
+                        }
+                        if portable_history && !unavailable_history_accounts.contains(&account.id) {
+                            unavailable_history_accounts.push(account.id);
+                        }
+                        continue;
+                    }
+                    Err(AgyAdmissionError::Draining) => {
+                        return Err(AppError::AdmissionLimited { retry_after: 1 });
+                    }
+                    Err(AgyAdmissionError::Error(error @ AppError::ServiceUnavailable(_)))
+                        if portable_history =>
+                    {
+                        if let Some(mut unsent) = claim {
+                            let _ = unsent.restore_unsent().await;
+                        }
                         unavailable_history_accounts.push(account.id);
                         history_preparation_error = Some(error);
                         continue;
                     }
-                    Err(error) => return Err(error),
+                    Err(AgyAdmissionError::Error(error)) => return Err(error),
                 };
                 (account, admission, claim, resolved.clone(), scheduling, None)
             };
@@ -1810,26 +1849,62 @@ pub(super) async fn finish_agy_sender_rejection(
     AppError::ServiceUnavailable("AGY账号发送器拒绝请求".into())
 }
 
+enum AgyAdmissionError {
+    Draining,
+    Error(AppError),
+}
+
+async fn acquire_admission_raw(
+    account_svc: &AccountService,
+    account: &Account,
+    deadline: Instant,
+    continuation: bool,
+) -> Result<Arc<Admission>, AgyAdmissionError> {
+    let queue = account_svc
+        .get_or_create_queue(account.id, account.concurrency)
+        .await;
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    let slot = if continuation {
+        queue
+            .acquire_tui(timeout, DEFAULT_REQUEST_SLOT_UNITS, true)
+            .await
+    } else {
+        queue.acquire(timeout, DEFAULT_REQUEST_SLOT_UNITS).await
+    }
+    .map_err(|error| match error {
+        crate::service::account::QueueWaitError::Draining => AgyAdmissionError::Draining,
+        _ => AgyAdmissionError::Error(AppError::AdmissionLimited { retry_after: 1 }),
+    })?;
+    Ok(Arc::new(Admission {
+        _slot: slot,
+        credentials: account_svc
+            .upstream_activity(account.id)
+            .await
+            .map_err(AgyAdmissionError::Error)?,
+        _maintenance: system_update::admission().map_err(AgyAdmissionError::Error)?,
+    }))
+}
+
+async fn acquire_admission_with_continuation(
+    account_svc: &AccountService,
+    account: &Account,
+    deadline: Instant,
+    continuation: bool,
+) -> Result<Arc<Admission>, AppError> {
+    acquire_admission_raw(account_svc, account, deadline, continuation)
+        .await
+        .map_err(|error| match error {
+            AgyAdmissionError::Draining => AppError::AdmissionLimited { retry_after: 1 },
+            AgyAdmissionError::Error(err) => err,
+        })
+}
+
 pub(super) async fn acquire_admission(
     account_svc: &AccountService,
     account: &Account,
     deadline: Instant,
 ) -> Result<Arc<Admission>, AppError> {
-    let queue = account_svc
-        .get_or_create_queue(account.id, account.concurrency)
-        .await;
-    let slot = queue
-        .acquire(
-            deadline.saturating_duration_since(Instant::now()),
-            DEFAULT_REQUEST_SLOT_UNITS,
-        )
-        .await
-        .map_err(|_| AppError::AdmissionLimited { retry_after: 1 })?;
-    Ok(Arc::new(Admission {
-        _slot: slot,
-        credentials: account_svc.upstream_activity(account.id).await?,
-        _maintenance: system_update::admission()?,
-    }))
+    acquire_admission_with_continuation(account_svc, account, deadline, false).await
 }
 
 pub(super) async fn replay_response(

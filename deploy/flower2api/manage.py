@@ -203,7 +203,7 @@ def preflight(values: dict) -> Path:
         for container_port, bindings in (container.get("HostConfig", {}).get("PortBindings") or {}).items():
             for binding in bindings or []:
                 if int(binding.get("HostPort") or 0) == port and binding.get("HostIp", "") in ("", "0.0.0.0", "::", address):
-                    if (own and labels.get("vibebench.role") == "gateway" and container_port == "5674/tcp"
+                    if (own and labels.get("vibebench.role") in ("gateway", "ingress") and container_port == "5674/tcp"
                             and binding.get("HostIp", "") == address):
                         owned_port = owned_port or bool(container.get("State", {}).get("Running"))
                         continue
@@ -613,7 +613,7 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
     with tempfile.TemporaryDirectory(prefix="vibebench-v3-source-") as temporary:
         snapshot = Path(temporary) / 'source'
         snapshot.mkdir()
-        folders = ("cc2api/src", "cc2api/vendor", "cc2api/craftls", "cc2api/web", "images/account",
+        folders = ("cc2api/src", "cc2api/vendor", "cc2api/craftls", "cc2api/web", "sender", "images/account",
             "images/sidecar", "images/worker", "images/v3", "images/pi-agent", "orchestrator", "webui", "project_library",
             "research/github-projects")
         for relative in folders:

@@ -80,7 +80,7 @@ use crate::service::native_contract::{
 };
 use crate::service::native_error::{REJECTION_CAPTURE_HEADER, REJECTION_HEADER, rejection_reason};
 use crate::service::native_prewarm::NativePrewarmer;
-use crate::service::native_runtime::NativeSubmission;
+use crate::service::native_contract::NativeSubmission;
 use crate::service::native_signature_repair::{
     CLEAR_THINKING, EMPTY_MESSAGE, NativeSignatureRepairs, SIGNATURE_ERROR_BODY_LIMIT,
     SignatureRejection, ThinkingRewrite, is_signature_rejection, thinking_rewrite,

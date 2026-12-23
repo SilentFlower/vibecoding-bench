@@ -1532,7 +1532,7 @@ def main() -> None:
     parser.add_argument('--retention-only', action='store_true', help='只执行独立真实镜像保留与回收场景')
     parser.add_argument('--gateway-binary', type=Path, default=source_path(REPO, 'cc2api/target/release/claude-code-gateway'),
         help='启用v3-verification并兼容测试底座glibc的隔离网关二进制')
-    parser.add_argument('--sender-binary', type=Path, default=source_path(REPO, 'cc2api/target/release/account-sender'),
+    parser.add_argument('--sender-binary', type=Path, default=source_path(REPO, 'sender/target/release/account-sender'),
         help='启用v3-verification并兼容测试底座glibc的隔离发送器二进制')
     parser.add_argument('--native-runtime-root', type=Path, help='已验收293-a 制品目录')
     parser.add_argument('--native-history-control', help='提供双版路由与编排器的历史控制镜像，缺省使用 control-base')

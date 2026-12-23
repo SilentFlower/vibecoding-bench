@@ -10,8 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use account_sender::sender_router;
 use claude_code_gateway::service::runtime_transport::{
-    PreparedRequest, SenderConfig, TransportBinding, sender_router,
+    PreparedRequest, SenderConfig, TransportBinding,
 };
 use reqwest::Client;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

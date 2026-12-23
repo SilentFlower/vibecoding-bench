@@ -21,16 +21,22 @@ class SourceLayoutTests(unittest.TestCase):
             root = Path(temporary)
             old, new = root / 'old', root / 'new'
             names = ('images/v3/Dockerfile', 'images/v3/criu/controller.py', 'images/v3/tls-observer/observer.py',
+                'images/v3/account-python-requirements.txt', 'images/v3/agy-tui-requirements.txt',
                 'cc2api/src/main.rs', 'cc2api/Cargo.toml',
                 'cc2api/Cargo.lock', 'cc2api/vendor/dependency.rs', 'cc2api/craftls/lib.rs',
+                'sender/Cargo.toml', 'sender/Cargo.lock',
+                'sender/crates/sender-protocol/src/lib.rs', 'sender/crates/account-sender/src/lib.rs',
                 'orchestrator/runtime_files.py', 'orchestrator/runtime_diagnostics.py',
-                'orchestrator/tui_workspace_launch.py', 'orchestrator/tui_kernel_catalog.py',
+                'orchestrator/tui_workspace_launch.py', 'orchestrator/tui_process.py',
+                'orchestrator/tui_capacity.py', 'orchestrator/tui_kernel_catalog.py',
                 'orchestrator/tui_kernel_update.py', 'orchestrator/tui_kernel_delivery.py',
+                'orchestrator/tui_kernel_json.py', 'orchestrator/tui_direct_version.py',
                 'orchestrator/system_update_contract.py', 'orchestrator/runtime_names.py', 'deploy/v3/package_tui_kernel.py',
                 'orchestrator/cli_quota.py', 'orchestrator/process_metrics.py',
-                'orchestrator/native_sender.py', 'orchestrator/native_release_record.py',
-                'orchestrator/agy_auth.py', 'orchestrator/requirements.txt',
-                'orchestrator/agy_runtime/__init__.py', 'webui/index.html', 'cc2api/web/src/main.ts',
+                'orchestrator/requirements.txt',
+                'orchestrator/agy_runtime/__init__.py',
+                'orchestrator/agy_runtime/resources/system-prompt-homoglyph-v1.json',
+                'webui/index.html', 'cc2api/web/src/main.ts',
                 'cc2api/web/package-lock.json', 'images/account/init.py',
                 'images/sidecar/start.sh', 'deploy/v3/build_tui_kernel.py', 'images/worker/task_followups.py',
                 'images/worker/entrypoint.sh', 'images/account/projects_cli.py')
@@ -47,19 +53,22 @@ class SourceLayoutTests(unittest.TestCase):
                     source.rename(target)
             for role in ('control', 'account'):
                 self.assertEqual(component_content(old, role), component_content(new, role))
-            # 账号镜像包含宿主的验包模块；只改此文件也要触发已有账号更新。
+            # 账号镜像包含宿主的验包模块、独立发送器与账号依赖清单；改动须触发账号更新。
             account_before = component_content(new, 'account')
             source_path(new, 'orchestrator/tui_kernel_catalog.py').write_text('合成内核验包模块变更')
             self.assertNotEqual(account_before, component_content(new, 'account'))
-            changed = source_path(new, 'orchestrator/native_sender.py')
-            changed.write_text('synthetic:changed')
-            self.assertNotEqual(component_content(old, 'account'), component_content(new, 'account'))
             account_before = component_content(new, 'account')
-            source_path(new, 'orchestrator/requirements.txt').write_text('Pillow==13.0.0')
+            source_path(new, 'sender/crates/account-sender/src/lib.rs').write_text('synthetic:changed')
             self.assertNotEqual(account_before, component_content(new, 'account'))
+            account_before = component_content(new, 'account')
+            source_path(new, 'images/v3/account-python-requirements.txt').write_text('Pillow==13.1.0\n')
+            self.assertNotEqual(account_before, component_content(new, 'account'))
+            # 纯控制面文件（网关业务源码、控制面依赖、worker 入口）变动绝不触发账号镜像重建。
             control_before = component_content(new, 'control')
             account_before = component_content(new, 'account')
             source_path(new, 'images/worker/entrypoint.sh').write_text('合成driver改动')
+            source_path(new, 'cc2api/src/main.rs').write_text('synthetic:gateway-only')
+            source_path(new, 'orchestrator/requirements.txt').write_text('fastapi==0.116.0\n')
             self.assertNotEqual(control_before, component_content(new, 'control'))
             self.assertEqual(account_before, component_content(new, 'account'))
 

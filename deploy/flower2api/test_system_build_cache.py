@@ -133,7 +133,7 @@ class BuildCacheTests(unittest.TestCase):
         dockerfile = (ROOT / 'images/v3/Dockerfile').read_text()
         expected = set(re.findall(r'--mount=type=cache,id=([^,]+),target=([^,\s]+)', dockerfile))
         self.assertEqual(actual, expected)
-        self.assertEqual(len(actual), 3)
+        self.assertEqual(len(actual), 4)
         self.assertIn('FLOWER2API_BUILDX_BUILDER', steps[-1]['run'])
         self.assertTrue(all('GITHUB_ENV' not in step.get('run', '') for step in steps[:-1]))
         saver = next(i for i, step in enumerate(steps) if step.get('uses') == 'actions/cache@v5')

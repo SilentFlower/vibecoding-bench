@@ -1,9 +1,15 @@
 """读取宿主签定的本机账号滚动更新记录。"""
+import json
 import os
+import re
 import time
 from pathlib import Path
 
+from system_update_connection import UnixUpdateConnection
 from system_update_contract import BUILD_RE, safe_read, strict_json
+
+REMOTE_NODE_COMPLETED_PATH = '/internal/v3/system-updates/remote-node-completed'
+_NODE_KEY_RE = re.compile(r'[a-f0-9]{32}')
 
 
 def local_install_sources(checkpoint: dict | None, environment_id: str, account_id: int, gateway_id: int,
@@ -60,9 +66,115 @@ def read_rollout(directory: Path, deployment: str, control_release: str, account
             or not isinstance(value.get('environments'), dict)
             or not isinstance(value.get('stopped_environments', {}), dict)
             or not isinstance(value.get('rebuilt_environments', {}), dict)
-            or not isinstance(value.get('tui_install_nodes', {}), dict)):
+            or not isinstance(value.get('tui_install_nodes', {}), dict)
+            or not isinstance(value.get('remote_nodes', {}), dict)):
         raise ValueError('账号后台更新归属无效')
     return value
+
+
+def remote_node_rollout(runtime, node_key: str) -> dict | None:
+    """读取宿主签发的指定远端节点预热/滚动放行记录（中央编排仅只读消费，不写门禁目录）。
+    @param runtime 中央运行时或省略时读取环境变量。@param node_key 32 位节点键。
+    @return 匹配的远端节点放行记录或 None。
+    """
+    directory = os.environ.get('V3_UPDATE_GATE_DIR')
+    release = runtime.release_id if runtime else os.environ.get('V3_RELEASE')
+    if not directory or not release or not isinstance(node_key, str) or not _NODE_KEY_RE.fullmatch(node_key):
+        return None
+    deployment = runtime.deployment if runtime else os.environ.get('V3_DEPLOYMENT_ID', '')
+    account_release = (
+        getattr(runtime, 'account_release_id', release)
+        if runtime
+        else os.environ.get('V3_ACCOUNT_RELEASE') or release
+    )
+    try:
+        record = read_rollout(Path(directory), deployment, release, account_release)
+    except (OSError, ValueError):
+        return None
+    if not record:
+        return None
+    nodes = record.get('remote_nodes')
+    entry = nodes.get(node_key) if isinstance(nodes, dict) else None
+    if not isinstance(entry, dict) or not isinstance(entry.get('environments'), dict):
+        return None
+    return entry
+
+
+def remote_node_environment_rollout(runtime, node_key: str, environment_id: str) -> dict | None:
+    """查询指定远端节点上单个环境的预热/滚动放行来源。
+    @param runtime 中央运行时或 None。@param node_key 节点键。@param environment_id 环境 ID。
+    @return 匹配的环境放行项或 None。
+    """
+    node_entry = remote_node_rollout(runtime, node_key)
+    if not node_entry:
+        return None
+    env = node_entry['environments'].get(environment_id)
+    return env if isinstance(env, dict) else None
+
+
+def build_node_rollout_record(
+    deployment: str,
+    operation_id: str,
+    epoch: str,
+    control_release: str,
+    account_release: str,
+    target_image_id: str,
+    environments: dict,
+) -> dict:
+    """构造与本机宿主完全一致的标准 account-rollout 记录，供远端 node-control 直接复用既有核验链。
+    @param deployment 部署 ID。@param operation_id 维护作业 ID。@param epoch 维护代次标识。
+    @param control_release 目标控制批次。@param account_release 目标账号批次。
+    @param target_image_id 目标账号镜像 ID。@param environments 旧环境完整来源字典。
+    @return 标准 schema_version=1 的 rollout 字典。
+    """
+    return {
+        'schema_version': 1,
+        'deployment': deployment,
+        'operation_id': operation_id,
+        'epoch': epoch,
+        'control_release': control_release,
+        'account_release': account_release,
+        'target_image_id': target_image_id,
+        'environments': environments,
+        'stopped_environments': {},
+        'rebuilt_environments': {},
+        'tui_install_nodes': {},
+    }
+
+
+def notify_remote_node_completed(deployment: str, node_key: str, control_release: str) -> bool:
+    """远端节点滚动收口后经 updater.sock 通知宿主更新器移除中央门禁目录中的 remote_nodes 项。
+    @param deployment 部署 ID。@param node_key 已收口的 32 位节点键。@param control_release 控制批次。
+    @return 成功送达并由宿主更新器确认时返回 True。
+    """
+    socket_dir = os.environ.get('V3_UPDATE_SOCKET_DIR')
+    if not socket_dir or not _NODE_KEY_RE.fullmatch(node_key or '') or not BUILD_RE.fullmatch(control_release or ''):
+        return False
+    directory = Path(socket_dir)
+    try:
+        token = safe_read(directory / 'token', 128, private=True).decode().strip()
+        if not re.fullmatch('[a-f0-9]{64}', token):
+            return False
+        body = json.dumps({
+            'deployment': deployment,
+            'node_key': node_key,
+            'control_release': control_release,
+        }).encode('utf-8')
+        connection = UnixUpdateConnection(directory / 'updater.sock')
+        try:
+            connection.request(
+                'POST',
+                REMOTE_NODE_COMPLETED_PATH,
+                body=body,
+                headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'},
+            )
+            response = connection.getresponse()
+            response.read(8192)
+            return response.status == 200
+        finally:
+            connection.close()
+    except (OSError, ValueError):
+        return False
 
 
 def tui_install_record(runtime=None) -> dict | None:

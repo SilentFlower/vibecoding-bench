@@ -23,15 +23,32 @@ RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libs
 COPY cc2api/Cargo.toml cc2api/Cargo.lock ./
 COPY cc2api/craftls ./craftls
 COPY cc2api/vendor ./vendor
+COPY sender /source/services/sender
 COPY cc2api/src ./src
-COPY native-runtime/runtime-release.json /tmp/ccrb-release.json
 COPY --from=frontend /source/cc2api/web/dist /source/apps/web/dist
 # 依赖及增量产物按项目锁定缓存；交付文件复制到普通镜像层，保持来源与缓存分离。
 RUN --mount=type=cache,id=vibebench-v3-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=vibebench-v3-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=vibebench-v3-cargo-target,target=/source/services/gateway/target,sharing=locked \
-    V3_NATIVE_RUNTIME_RELEASE_JSON="$(cat /tmp/ccrb-release.json)" cargo build --locked --release --bins \
-    && mkdir -p /out && cp target/release/claude-code-gateway target/release/account-sender /out/
+    cargo build --locked --release --bins \
+    && mkdir -p /out && cp target/release/claude-code-gateway target/release/v3-ingress /out/
+
+FROM rust:1.96.0-slim-bookworm AS account-sender-build
+ENV CARGO_BUILD_JOBS=2 CARGO_HTTP_MULTIPLEXING=false CARGO_HTTP_TIMEOUT=60
+WORKDIR /source/services/sender
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY sender/Cargo.toml sender/Cargo.lock ./
+COPY sender/crates ./crates
+COPY cc2api/craftls /source/services/gateway/craftls
+COPY cc2api/vendor /source/services/gateway/vendor
+COPY native-runtime/runtime-release.json /tmp/ccrb-release.json
+# 独立发送器构建阶段零依赖前端与网关业务源码，彻底隔离控制面变更对账号镜像的缓存与产物影响。
+RUN --mount=type=cache,id=vibebench-v3-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=vibebench-v3-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=vibebench-v3-sender-cargo-target,target=/source/services/sender/target,sharing=locked \
+    V3_NATIVE_RUNTIME_RELEASE_JSON="$(cat /tmp/ccrb-release.json)" cargo build --locked --release --bin account-sender \
+    && mkdir -p /out && cp target/release/account-sender /out/
 
 FROM debian:bookworm-slim AS tls-observer-build
 ARG V3_TLS_OBSERVER_DEVELOPMENT=0
@@ -61,6 +78,7 @@ RUN python3 /source/criu/package.py --source /source/criu --out /opt/ccrb-criu \
 
 FROM scratch AS compiled-artifacts
 COPY --from=backend /out/ /out/
+COPY --from=account-sender-build /out/account-sender /out/account-sender
 COPY --from=frontend /source/cc2api/web/dist/ /web/dist/
 COPY --from=frontend /terminal/xterm/ /terminal/xterm/
 COPY --from=frontend /terminal/fit/ /terminal/fit/
@@ -104,6 +122,7 @@ COPY --from=compiled-artifacts /terminal/fit/lib/xterm-addon-fit.js /webui/vendo
 COPY --from=compiled-artifacts /terminal/fit/LICENSE /webui/vendor/xterm-addon-fit-LICENSE
 RUN python -c "from pathlib import Path; p=Path('/webui/index.html'); s=p.read_text(); s=s.replace('https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css','vendor/xterm.css').replace('https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js','vendor/xterm.js').replace('https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js','vendor/xterm-addon-fit.js'); p.write_text(s)"
 COPY --from=compiled-artifacts /out/claude-code-gateway /app/claude-code-gateway
+COPY --from=compiled-artifacts /out/v3-ingress /app/v3-ingress
 COPY --from=compiled-artifacts /web/dist /app/web/dist
 COPY images/v3/control-entrypoint.sh /usr/local/bin/v3-control
 RUN chmod 755 /usr/local/bin/v3-control
@@ -121,6 +140,8 @@ LABEL vibebench.product="v3" vibebench.role="control" vibebench.release=$V3_RELE
     vibebench.node-image-prefetch-records="1" \
     vibebench.migration-transfer-cleanup="1" \
     vibebench.local-account-rollout="1" \
+    vibebench.remote-node-rolling="1" \
+    vibebench.control-bluegreen="1" \
     vibebench.tui-install-handoff="1" \
     vibebench.tui-kernel-rollout="1" \
     vibebench.agy-node-sync="1" \
@@ -178,7 +199,7 @@ COPY images/account/tui-direct-mod /opt/flower/tui/tui-direct-mod
 COPY runtime-build/tui-release-kernel/ /opt/flower/tui-release-kernel/
 COPY runtime-build/tui-release-kernel.zip /opt/flower/tui-release-kernel.zip
 COPY orchestrator/tui_kernel_update.py orchestrator/tui_kernel_delivery.py /opt/flower/tui/
-COPY orchestrator/system_update_contract.py orchestrator/runtime_names.py /opt/flower/tui/
+COPY orchestrator/tui_kernel_json.py /opt/flower/tui/
 COPY orchestrator/tui_direct_version.py orchestrator/tui_kernel_catalog.py /opt/flower/tui/
 COPY --from=tui-guard-build /tui-guard /opt/flower/tui/tui-guard
 COPY --from=tui-guard-build /tui-connect.so /opt/flower/tui/tui-connect.so
@@ -203,7 +224,7 @@ COPY orchestrator/process_metrics.py /usr/local/bin/process_metrics.py
 COPY orchestrator/process_metrics.py /usr/local/bin/v3-process-metrics
 COPY --from=compiled-artifacts /out/account-sender /usr/local/bin/account-sender
 COPY --from=agy-registration /opt/v3/agy-registration/ /opt/v3/agy-registration/
-COPY orchestrator/requirements.txt /tmp/agy-requirements.txt
+COPY images/v3/account-python-requirements.txt /tmp/agy-requirements.txt
 COPY images/v3/agy-tui-requirements.txt /tmp/agy-tui-requirements.txt
 # V2 系统提示词同形体规则由已登记内核直接按此只读绝对路径核验摘要读取，必须原位保留；
 # 禁止对尚不存在的父目录使用 COPY --chmod=0444，避免 BuildKit 同步剥离 /opt/v3/python 目录遍历位。
@@ -244,6 +265,7 @@ LABEL vibebench.product="v3" vibebench.role="account" vibebench.release=$V3_RELE
     vibebench.agy-auto-compact-protocol="1" \
     vibebench.agy-credential-relay-protocol="1" \
     vibebench.agy-pdf-render-protocol="1" \
+    vibebench.agy-hot-switch-protocol="1" \
     vibebench.sender-body-zstd-protocol="1" \
     vibebench.agy-runtime-161-candidates=$V3_AGY_NATIVE_161_BACKENDS \
     vibebench.agy-generation-seconds="240" \
@@ -281,12 +303,20 @@ RUN --mount=type=cache,id=vibebench-v3-cargo-registry,target=/usr/local/cargo/re
     --mount=type=cache,id=vibebench-v3-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=vibebench-v3-cargo-target,target=/source/services/gateway/target,sharing=locked \
     cargo build --locked --release --bins --features v3-verification \
-    && cp target/release/claude-code-gateway target/release/account-sender /out/
+    && cp target/release/claude-code-gateway target/release/v3-ingress /out/
+
+FROM account-sender-build AS verification-sender-build
+RUN --mount=type=cache,id=vibebench-v3-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=vibebench-v3-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=vibebench-v3-sender-cargo-target,target=/source/services/sender/target,sharing=locked \
+    V3_NATIVE_RUNTIME_RELEASE_JSON="$(cat /tmp/ccrb-release.json)" cargo build --locked --release --bin account-sender --features account-sender/v3-verification \
+    && cp target/release/account-sender /out/
 
 FROM control AS verification-control
 COPY --from=verification-backend /out/claude-code-gateway /app/claude-code-gateway
+COPY --from=verification-backend /out/v3-ingress /app/v3-ingress
 LABEL vibebench.verification="extra-ca"
 
 FROM account AS verification-account
-COPY --from=verification-backend /out/account-sender /usr/local/bin/account-sender
+COPY --from=verification-sender-build /out/account-sender /usr/local/bin/account-sender
 LABEL vibebench.verification="extra-ca"

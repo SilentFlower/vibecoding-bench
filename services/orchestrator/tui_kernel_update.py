@@ -8,7 +8,7 @@ import sys
 from uuid import UUID
 
 from runtime_files import atomic_json, directory_fd, private_directory
-from system_update_contract import strict_json
+from tui_kernel_json import strict_json
 import tui_kernel_catalog as catalog
 from tui_kernel_delivery import MAX_PACKAGE_BYTES, _archive_files, _install_verified
 

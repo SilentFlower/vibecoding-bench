@@ -325,11 +325,37 @@ pub fn build_router(
         }))
         .with_state(state.clone());
 
-    // 组合路由：前端 + 管理 API + 其余全部透传网关
+    // 蓝绿切流与待机预热内部控制路由（仅接受 V3_INTERNAL_TOKEN，不依赖后台密码，且绕过 standby/draining 拦截）。
+    let internal_slot_routes = Router::new()
+        .route("/internal/standby/ready", get(standby_ready))
+        .route(
+            "/internal/standby/activate-serving",
+            post(standby_activate_serving),
+        )
+        .route(
+            "/internal/standby/activate-background",
+            post(standby_activate_background),
+        )
+        .route(
+            "/admin/runtime/system-update/slot-drain",
+            post(system_update_slot_drain),
+        )
+        .route(
+            "/admin/runtime/system-update/slot-resume",
+            post(system_update_slot_resume),
+        )
+        .route(
+            "/admin/runtime/system-update/live-replay",
+            get(system_update_live_replay),
+        )
+        .with_state(state.clone());
+
+    // 组合路由：前端 + 管理 API + 蓝绿槽位控制 + 其余全部透传网关
     Router::new()
         .merge(frontend_routes)
         .merge(asset_routes)
         .merge(admin_routes)
+        .merge(internal_slot_routes)
         .merge(
             if std::env::var("V3_RUNTIME_URL")
                 .unwrap_or_default()
@@ -353,11 +379,131 @@ pub fn build_router(
 // --- Handlers ---
 
 /// 读取双端维护接管证明；管理员鉴权沿用管理路由。
-/// @return 精确 epoch 和完整响应生命周期内的进程活动数。
+/// @return 精确 epoch、完整响应生命周期内的进程活动数与活跃账号 ID 列表。
 async fn system_update_status(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
     let mut snapshot = system_update::snapshot()?;
     snapshot["tui_tool_pending"] = json!(state.account_svc.awaiting_tui_tools().await?);
+    snapshot["active_accounts"] = json!(state.account_svc.active_account_ids().await);
     Ok(Json(snapshot))
+}
+
+/// 核验内部控制服务令牌（兼容 `x-v3-service-token` 与 `Authorization: Bearer`）。
+fn require_internal_slot_token(headers: &HeaderMap) -> Result<(), AppError> {
+    let expected = std::env::var("V3_INTERNAL_TOKEN").unwrap_or_default();
+    if expected.len() < 32 {
+        return Err(AppError::Unauthorized);
+    }
+    let service_hdr = headers
+        .get("x-v3-service-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let bearer_hdr = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    let ok = bool::from(expected.as_bytes().ct_eq(service_hdr.as_bytes()))
+        || bool::from(expected.as_bytes().ct_eq(bearer_hdr.as_bytes()));
+    if !ok {
+        return Err(AppError::Unauthorized);
+    }
+    Ok(())
+}
+
+/// 蓝绿待机槽就绪探针：在 `standby`/`serving`/`active` 任一阶段零 DB 写入回报槽位身份。
+async fn standby_ready(headers: HeaderMap) -> Result<Json<Value>, AppError> {
+    require_internal_slot_token(&headers)?;
+    Ok(Json(json!({
+        "ready": true,
+        "slot": crate::service::slot_lifecycle::current_slot(),
+        "stage": crate::service::slot_lifecycle::current_stage().as_str(),
+        "draining": crate::service::slot_lifecycle::is_slot_draining(),
+    })))
+}
+
+/// 推进绿组至 `serving` 阶段：执行幂等默认配置初始化并开放代理接单，仍不启动后台循环。
+async fn standby_activate_serving(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    require_internal_slot_token(&headers)?;
+    state.settings_store.ensure_scheduling_defaults().await?;
+    state
+        .settings_store
+        .ensure_native_message_cache_defaults()
+        .await?;
+    state.settings_store.ensure_subagent_cache_ttl().await?;
+    let stage = crate::service::slot_lifecycle::activate_serving();
+    Ok(Json(json!({
+        "ok": true,
+        "slot": crate::service::slot_lifecycle::current_slot(),
+        "stage": stage.as_str(),
+    })))
+}
+
+/// 推进绿组至完整 `active` 阶段：唤醒并接管全部后台调度循环。
+async fn standby_activate_background(headers: HeaderMap) -> Result<Json<Value>, AppError> {
+    require_internal_slot_token(&headers)?;
+    let stage = crate::service::slot_lifecycle::activate_background();
+    Ok(Json(json!({
+        "ok": true,
+        "slot": crate::service::slot_lifecycle::current_slot(),
+        "stage": stage.as_str(),
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotDrainInput {
+    #[serde(default)]
+    drain_hold_ms: Option<u64>,
+    #[serde(default)]
+    persistent: bool,
+}
+
+/// 将本槽位置入有界暂存排空（默认 4000ms 自愈）或切流确认后的持久排空态。
+async fn system_update_slot_drain(
+    headers: HeaderMap,
+    Json(input): Json<SlotDrainInput>,
+) -> Result<Json<Value>, AppError> {
+    require_internal_slot_token(&headers)?;
+    let hold_ms = input.drain_hold_ms.unwrap_or(4_000);
+    crate::service::slot_lifecycle::enter_slot_drain(hold_ms, input.persistent);
+    Ok(Json(json!({
+        "draining": true,
+        "persistent": input.persistent,
+        "drain_hold_ms": hold_ms,
+        "slot": crate::service::slot_lifecycle::current_slot(),
+    })))
+}
+
+/// 切前失败回退时撤销蓝组排空，立即恢复接单。
+async fn system_update_slot_resume(headers: HeaderMap) -> Result<Json<Value>, AppError> {
+    require_internal_slot_token(&headers)?;
+    crate::service::slot_lifecycle::resume_slot();
+    Ok(Json(json!({
+        "draining": false,
+        "slot": crate::service::slot_lifecycle::current_slot(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct LiveReplayQuery {
+    key: String,
+}
+
+/// 只读核验本网关是否仍在活跃执行指定 AGY `batch_key`（供绿组 P0 防跨网关双发）。
+async fn system_update_live_replay(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<LiveReplayQuery>,
+) -> Result<Json<Value>, AppError> {
+    require_internal_slot_token(&headers)?;
+    let live_state = state.gemini_svc.live_replay_state(&query.key);
+    Ok(Json(json!({
+        "key": query.key,
+        "state": live_state,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -1141,13 +1287,21 @@ async fn runtime_lease_update(
         if input.operation == "claim"
             && !system_install
             && account.is_claude_code()
-            && (crate::service::runtime_lease::node_migration_owner(&input.owner)
-                || input.owner.starts_with("node-sync:")
-                || input.owner.starts_with("maintenance:system-update:"))
+            && crate::service::runtime_lease::is_rolling_drain_owner(&input.owner)
             && state.account_svc.tui_pending(id).await?
         {
             return Err(AppError::ServiceUnavailable(
                 "原 V2 工具轮仍需在源节点收口".into(),
+            ));
+        }
+        if input.operation == "claim"
+            && !system_install
+            && account.is_antigravity()
+            && crate::service::runtime_lease::is_rolling_drain_owner(&input.owner)
+            && state.account_svc.agy_pending(id).await?
+        {
+            return Err(AppError::ServiceUnavailable(
+                "原 AGY 活跃回执仍需在源节点收口".into(),
             ));
         }
         queue.runtime_gate.update(

@@ -194,6 +194,92 @@ impl GeminiService {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    /// 只读核验本网关进程内存中是否仍活跃持有指定 AGY 回执重放，供绿组防跨网关双发。
+    /// @param key 回执 `batch_key`。@return `"active"`、`"closing"` 或 `"absent"`。
+    pub fn live_replay_state(&self, key: &str) -> &'static str {
+        let now = Instant::now();
+        let reg = self.registry();
+        let Some(replay) = reg.replays.get(key) else {
+            return "absent";
+        };
+        if !replay.retained(now) {
+            return "absent";
+        }
+        if replay.is_closing(now) {
+            "closing"
+        } else {
+            "active"
+        }
+    }
+
+    /// 蓝绿切流期间（`draining_gateway_url` 非空）遇到 DB `phase="sending"` 且本地无重放时，
+    /// 向排空中蓝组核验该 `batch_key` 归属：蓝组仍活跃时严禁生成新键双发，等待蓝组结算落库。
+    /// @param batch_key 当前回执主键。@param deadline 请求单调截止时间。
+    /// @return `Ok(true)` 表示蓝组仍在处理且已短等（调用方应重读 DB）；`Ok(false)` 表示无排空对端或蓝组明确无此重放。
+    pub(super) async fn wait_draining_gateway_sending(
+        &self,
+        batch_key: &str,
+        deadline: Instant,
+    ) -> Result<bool, AppError> {
+        let Some(blue_url) = crate::service::slot_lifecycle::draining_gateway_url() else {
+            return Ok(false);
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(AppError::ServiceUnavailable(
+                "原控制槽仍在执行该请求，请稍后重试".into(),
+            ));
+        }
+        let encoded_key = percent_encoding::utf8_percent_encode(
+            batch_key,
+            percent_encoding::NON_ALPHANUMERIC,
+        );
+        let probe_url = format!(
+            "{blue_url}/admin/runtime/system-update/live-replay?key={encoded_key}"
+        );
+        static PEER_CLIENT: std::sync::LazyLock<reqwest::Client> =
+            std::sync::LazyLock::new(|| {
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .connect_timeout(Duration::from_secs(2))
+                    .timeout(Duration::from_secs(2))
+                    .build()
+                    .expect("build peer gateway probe client")
+            });
+        let mut req = PEER_CLIENT.get(&probe_url);
+        if let Ok(token) = std::env::var("V3_INTERNAL_TOKEN")
+            && !token.is_empty()
+        {
+            req = req.header("x-v3-service-token", token);
+        }
+        let peer_state = match tokio::time::timeout(
+            remaining.min(Duration::from_secs(2)),
+            req.send(),
+        )
+        .await
+        {
+            Ok(Ok(resp)) if resp.status().is_success() => resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v["state"].as_str().map(str::to_owned)),
+            _ => None,
+        };
+        if peer_state.as_deref() == Some("absent") {
+            return Ok(false);
+        }
+        // 蓝组回报 active/closing 或探测瞬时抖动但 draining_gateway_url 仍存在：
+        // 严格 fail-closed 等待蓝组落库，绝不派生后继键导致物理双发。
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(AppError::ServiceUnavailable(
+                "原控制槽仍在执行该请求，请稍后重试".into(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(150).min(remaining)).await;
+        Ok(true)
+    }
+
     /// 将工具等待期间的独立单轮从主会话解绑。
     /// @param token_id 入口令牌。@param body 转换后的正文。@param protocol 入口协议。
     /// @param session 当前会话。@param auxiliary 已识别的用途。@return 实际调度会话和用途。

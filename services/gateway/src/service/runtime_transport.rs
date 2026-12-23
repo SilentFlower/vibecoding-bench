@@ -55,15 +55,13 @@ use crate::service::agy_contract::{
     AgySenderConfig, AgySession, AgySubmission, AgySystemPromptPolicy, AgyToolCompletion,
     AgyToolContinuationMode,
 };
-use crate::service::agy_runtime::{AgyCancelOutcome, AgyPool, CANCEL_AWAIT_BUDGET};
 use crate::service::gemini::agy_input_rejection;
 use crate::service::native_contract::{NativeIdlePolicy, validate_idle_timeout};
 use crate::service::native_contract::{
     NativePreparation, NativePreparationControl, NativePreparationStatus, NativeReadinessStatus,
     NativeSourceVersion,
 };
-use crate::service::native_runtime::{NativePool, NativeSenderConfig, NativeSubmission};
-use crate::service::raw_json::RawObject;
+use crate::service::native_contract::{NativeSenderConfig, NativeSubmission};
 use crate::service::request_body_codec::{
     RequestBodyCodecError, decode_zstd_bounded, encode_zstd,
 };
@@ -77,179 +75,66 @@ use crate::service::runtime_bridge::config as runtime_management_config;
 use crate::service::tui_backend::TUI_V2;
 use crate::service::tui_reconnect::BeforeHeaders;
 #[cfg(target_os = "linux")]
-use crate::service::tui_sender::TuiSender;
 use crate::service::tui_sender_response;
 use crate::service::tui_tool_history::{SUGGESTION_SESSION_PREFIX, auxiliary_original_session};
+use crate::service::raw_json::RawObject;
 use crate::tlsfp::{
     TlsProfileId, get_background_request_client_for_profile, get_request_client_for_profile,
 };
-const AGY_TOOL_INPUT_REJECTION: &str = "x-flower2api-agy-input-rejection";
-const AGY_TOOL_FINALIZATION_FAILED: &str = "x-flower2api-agy-finalization-failed";
-// 旧网关只看到 503 并按暂时不可用处理；新网关据此改走持久历史。
-const AGY_TOOL_TURN_MISSING: &str = "x-flower2api-agy-tool-turn-missing";
-const AGY_FIRST_OUTPUT_TIMEOUT: &str = "x-v3-agy-first-output-timeout";
-/// 要求新发送器在取消后有界等待监督器真实终态并返回对账载荷；旧发送器忽略此头返回 204。
-const AGY_AWAIT_FINALIZED: &str = "x-v3-agy-await-finalized";
+pub use sender_protocol::wire::*;
+#[cfg(test)]
+pub(crate) use account_sender::{sender_components_for_test, sender_router};
+#[cfg(test)]
+pub(crate) use account_sender::server::{preparation_identity, read_config};
+
+#[cfg(all(test, target_os = "linux"))]
+fn tui_source_deadline(headers: &HeaderMap) -> Result<Option<Instant>, AppError> {
+    sender_protocol::wire::tui_source_deadline(headers).map_err(AppError::from)
+}
+
+const TUI_LEDGER_REPLY_WINDOW: Duration = Duration::from_millis(250);
+
+/// 使用现有客户端发送已经完成改写的请求，转换为网关 `AppError`。
+pub async fn send_direct(
+    proxy_url: &str,
+    prepared: &PreparedRequest,
+    body: Vec<u8>,
+) -> Result<reqwest::Response, AppError> {
+    sender_protocol::wire::send_direct(proxy_url, prepared, body)
+        .await
+        .map_err(AppError::from)
+}
+
+/// 构造已发出私有提交但尚未确认回复时使用的公开错误。
+pub(super) fn tui_submission_unknown_error() -> AppError {
+    sender_protocol::wire::tui_submission_unknown_error().into()
+}
+
+/// 将受信 V2 准备错误还原为网关 `AppError`。
+pub(super) fn tui_input_rejection(reason: &str) -> Option<AppError> {
+    sender_protocol::wire::tui_input_rejection(reason).map(AppError::from)
+}
+
+/// 生成仅供已协商的 sender 使用的凭据头（返回网关 `AppError`）。
+pub(super) fn tui_account_token_header(token: &str) -> Result<HeaderValue, AppError> {
+    sender_protocol::wire::tui_account_token_header(token).map_err(AppError::from)
+}
+
+/// 按协商版本选取 Messages 协议头（返回网关 `AppError`）。
+pub(super) fn tui_model_headers(
+    headers: &HeaderMap,
+    full_policy: bool,
+) -> Result<BTreeMap<&'static str, String>, AppError> {
+    sender_protocol::wire::tui_model_headers(headers, full_policy).map_err(AppError::from)
+}
+
+fn tui_header_value(value: &str) -> Result<HeaderValue, AppError> {
+    sender_protocol::wire::tui_header_value(value).map_err(AppError::from)
+}
+
 /// 网关单次对账请求上限（含发送与响应体读取），严格小于远端隧道 15 秒控制读超时。
 const AGY_RECONCILE_HTTP_STEP: Duration = Duration::from_secs(10);
 const AGY_RECONCILE_POLL_INTERVAL: Duration = Duration::from_millis(200);
-
-/// 发送器通过 `/internal/agy/cancel` 终态对账返回的已核验物理收口证明。
-#[derive(Debug, Clone)]
-pub(crate) struct AgyClosureProof {
-    pub(crate) event: Value,
-    pub(crate) tool_delivery_event: Option<Value>,
-    pub(crate) search_result_emitted: bool,
-}
-pub(super) const TUI_V2_STATUS_PROTOCOL: u8 = 1;
-// 仅由已绑定 sender 的私有 HTTP 回包转递。公开响应白名单不会交付此头。
-pub(super) const TUI_GATEWAY_ID_HEADER: &str = "x-v3-tui-message-id-mode";
-pub(super) const TUI_CAPTURE: &str = "x-v3-tui-http-capture";
-pub(super) const TUI_BODY_SOURCE: &str = "x-v3-tui-body-source";
-pub(super) const TUI_PARTIAL_USAGE: &str = "x-v3-tui-partial-usage";
-pub(super) const TUI_OPENING_USAGE_PLACEHOLDER: &str = "x-v3-tui-opening-usage-placeholder";
-pub(super) const TUI_CLI_VERSION: &str = "x-v3-tui-cli-version";
-pub(super) const TUI_SESSION_ORIGIN: &str = "x-v3-tui-session-origin";
-pub(super) const TUI_INSTRUCTION_LOCATION: &str = "x-v3-tui-instruction-location";
-pub(super) const TUI_FINAL_CAPTURE: &str = "x-v3-tui-final-capture";
-pub(super) const TUI_INGRESS_CAPTURE: &str = "x-v3-tui-ingress-capture";
-pub(super) const TUI_CLI_SUBMISSION: &str = "x-v3-tui-cli-submission";
-pub(super) const TUI_UPSTREAM_SESSION: &str = "x-v3-tui-upstream-session";
-pub(super) const TUI_UPSTREAM_BOUND: &str = "x-v3-tui-upstream-bound";
-pub(super) const TUI_TITLE_SESSION_MAPPING: &str = "x-v3-tui-title-session-mapping";
-pub(super) const TUI_PROMPT_SUGGESTION: &str = "x-v3-tui-prompt-suggestion";
-pub(super) const TUI_MANAGED_OAUTH: &str = "x-v3-tui-managed-oauth";
-pub(super) const TUI_SYSTEM_PROMPT_POLICY: &str = "x-v3-tui-system-prompt-policy";
-pub(super) const TUI_SUBAGENT_PROMPT: &str = "x-v3-tui-subagent-prompt";
-pub(super) const TUI_MODEL_HEADER_POLICY: &str = "x-v3-tui-model-header-policy";
-pub(super) const TUI_MODEL_ACCEPT_OMITTED: &str = "x-v3-tui-model-accept-omitted";
-pub(super) const TUI_OAUTH_FILE: &str = "x-v3-tui-oauth-file";
-pub(super) const TUI_DIRECT_HTTPS: &str = "x-v3-tui-direct-https";
-pub(super) const TUI_DIRECT_UNAVAILABLE: &str = "tui_direct_unavailable";
-const TUI_ACCOUNT_EXPIRY: &str = "x-v3-tui-account-expiry";
-const TUI_ACCOUNT_MODEL: &str = "x-v3-tui-account-model";
-pub(super) const TUI_SIGNATURE_REPAIR: &str = "x-v3-tui-signature-repair";
-pub(super) const TUI_REPAIR_ATTEMPT: &str = "x-v3-tui-repair-attempt";
-pub(super) const TUI_ERROR_SOURCE: &str = "x-v3-tui-error-source";
-pub(super) const TUI_CLI_INPUT_GUARD: &str = "tui_cli_input_guard";
-pub(super) const TUI_SENDER_CONFIG: &str = "tui_sender_config";
-pub(super) const TUI_PREPARE_LEDGER: &str = "tui_prepare_ledger";
-pub(super) const TUI_PREPARE_BIND: &str = "tui_prepare_bind";
-pub(super) const TUI_PREPARE_EXCHANGE: &str = "tui_prepare_exchange";
-pub(super) const TUI_PREPARE_POOL_PROTOCOL: &str = "tui_prepare_pool_protocol";
-pub(super) const TUI_SEND_CLAIM: &str = "tui_send_claim";
-pub(super) const TUI_SUBMISSION_LEDGER: &str = "tui_submission_ledger";
-pub(super) const TUI_WORKSPACE_BIND: &str = "tui_workspace_bind";
-pub(super) const TUI_JSON_PROJECTION_V1: &str = "gateway-json-v1";
-pub(super) const TUI_SSE_PROJECTION_HEADER: &str = "x-v3-tui-sse-projection";
-pub(super) const TUI_SSE_PROJECTION_V1: &str = "gateway-sse-v1";
-const TUI_LEDGER_REPLY_WINDOW: Duration = Duration::from_millis(250);
-
-/// 核对原生上游会话 UUID，接受十六进制大小写并保留原写法。
-/// @param value 已认证来源的会话值。@return 是否为 36 位连字符 UUID。
-pub(super) fn tui_session_uuid(value: &str) -> bool {
-    value.len() == 36 && Uuid::parse_str(value).is_ok()
-}
-
-/// 限制私有 V2 帧的 Bearer 令牌格式。@param token 账号凭据。@return 是否可安全编码。
-pub(super) fn valid_tui_account_token(token: &str) -> bool {
-    !token.is_empty()
-        && token.len() <= 2048
-        && token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
-}
-
-/// 生成仅供已协商的 sender 使用的凭据头。@param token 账号 AT。@return 标记为敏感的私有头。
-pub(super) fn tui_account_token_header(token: &str) -> Result<HeaderValue, AppError> {
-    let invalid = || AppError::ServiceUnavailable("V2 账号凭据格式无效".into());
-    if !valid_tui_account_token(token) {
-        return Err(invalid());
-    }
-    let mut header = HeaderValue::from_str(token).map_err(|_| invalid())?;
-    header.set_sensitive(true);
-    Ok(header)
-}
-
-/// 按同一次账号读取冻结的完整 V2 OAuth 凭据，仅供已认证的账号发送链使用。
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct TuiOAuthFile {
-    pub(super) access_token: String,
-    pub(super) refresh_token: String,
-    pub(super) expires_at: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) subscription_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) rate_limit_tier: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) profile: Option<Map<String, Value>>,
-}
-
-// 两个既有 2048 字节的令牌及原始账号画像字段走独立帧，避免挤占旧的 4KiB 控制头。
-pub(super) const TUI_OAUTH_FILE_LIMIT: usize = 8192;
-
-impl TuiOAuthFile {
-    /// 校验本轮快照可以交付。@return 令牌与实际到期时间有效。
-    pub(super) fn valid(&self) -> bool {
-        self.valid_format() && self.expires_at > now_ms()
-    }
-
-    /// 在发送器边界验证线协议结构。@return 凭据字段和毫秒时间均可读取。
-    pub(super) fn valid_format(&self) -> bool {
-        valid_tui_account_token(&self.access_token)
-            && valid_tui_account_token(&self.refresh_token)
-            && self.expires_at > 0
-            && self
-                .subscription_type
-                .as_ref()
-                .is_none_or(|value| !value.is_empty())
-            && self
-                .rate_limit_tier
-                .as_ref()
-                .is_none_or(|value| !value.is_empty())
-            && self.profile.as_ref().is_none_or(|profile| {
-                !["accessToken", "refreshToken", "expiresAt"]
-                    .iter()
-                    .any(|key| profile.contains_key(*key))
-                    && profile.get("scopes").is_none_or(|scopes| {
-                        scopes.as_array().is_some_and(|scopes| {
-                            scopes
-                                .iter()
-                                .all(|value| value.as_str().is_some_and(|scope| !scope.is_empty()))
-                        })
-                    })
-            })
-    }
-
-    /// 编码协商后的私有提交头。@return 包含完整凭据的敏感头。
-    pub(super) fn header(&self) -> Result<HeaderValue, AppError> {
-        let invalid = || AppError::ServiceUnavailable("V2 账号凭据无效或已过期".into());
-        if !self.valid() {
-            return Err(invalid());
-        }
-        let payload = serde_json::to_vec(self).map_err(|_| invalid())?;
-        if payload.len() > TUI_OAUTH_FILE_LIMIT {
-            return Err(invalid());
-        }
-        let mut header = HeaderValue::from_str(&STANDARD.encode(payload)).map_err(|_| invalid())?;
-        header.set_sensitive(true);
-        Ok(header)
-    }
-}
-
-/// 核对已鉴权私有链路的 JSON 委托版本。@param headers 私有头。
-/// @return 双方已协商的单值标记是否存在。
-pub(super) fn tui_delegates_json(headers: &HeaderMap) -> bool {
-    tui_projection_marker(headers, TUI_GATEWAY_ID_HEADER, TUI_JSON_PROJECTION_V1)
-}
-
-/// 核对私有协商标记，重复或未知值不构成委托。
-/// @param headers 私有头。@param name 头名。@param expected 协商版本。@return 是否明确选择该版本。
-pub(super) fn tui_projection_marker(headers: &HeaderMap, name: &str, expected: &str) -> bool {
-    let mut values = headers.get_all(name).iter();
-    values.next().is_some_and(|value| value == expected) && values.next().is_none()
-}
 
 /// 核对账号源在模型认领前发出的 CLI 输入拒绝。@param response 已绑定的私有响应。
 /// @return 是否有受信的单值来源和匹配的 HTTP 状态。
@@ -257,276 +142,6 @@ pub(super) fn tui_cli_input_rejected(response: &PrivateResponse) -> bool {
     response.status() == StatusCode::UNPROCESSABLE_ENTITY
         && tui_projection_marker(response.headers(), TUI_ERROR_SOURCE, TUI_CLI_INPUT_GUARD)
 }
-
-/// 读取已绑定 sender 的单值失败阶段。@param headers 私有响应头。
-/// @param permitted 当前私有入口的固定阶段。@return 已核验的阶段。
-pub(super) fn tui_failure_stage(
-    headers: &HeaderMap,
-    permitted: &[&'static str],
-) -> Option<&'static str> {
-    permitted
-        .iter()
-        .copied()
-        .find(|stage| tui_projection_marker(headers, TUI_ERROR_SOURCE, stage))
-}
-
-/// 构造已发出私有提交但尚未确认回复时使用的公开错误。@return 提交状态未知的错误。
-pub(super) fn tui_submission_unknown_error() -> AppError {
-    AppError::BadGateway("V2 请求提交状态未知".into())
-}
-
-/// 内部响应模式，供公开路由采用正文终态记账。
-#[derive(Clone)]
-pub(super) struct TuiGatewayIds;
-
-/// 已鉴权直发响应的首帧用量由投影补齐。
-#[derive(Clone, Copy)]
-pub(super) struct TuiOpeningUsagePlaceholder;
-
-/// 已鉴权事件源在 JSON 投影失败前旁读的实际开场用量，终态始终不完整。
-#[derive(Clone)]
-pub(super) struct TuiPartialUsage(pub Value);
-
-impl TuiPartialUsage {
-    /// 只投影固定数值摘要，忽略与用量无关的扩展。@param value 私有旁读值。@return 安全用量。
-    pub(super) fn from_wire(value: &Value) -> Option<Self> {
-        let source = value.as_object()?;
-        let mut usage = Map::new();
-        for key in [
-            "input_tokens",
-            "output_tokens",
-            "cache_read_input_tokens",
-            "cache_creation_input_tokens",
-        ] {
-            if let Some(count) = source.get(key).and_then(Value::as_u64) {
-                usage.insert(key.into(), count.into());
-            }
-        }
-        if let Some(split) = source.get("cache_creation").and_then(Value::as_object) {
-            let mut selected = Map::new();
-            for key in ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] {
-                if let Some(count) = split.get(key).and_then(Value::as_u64) {
-                    selected.insert(key.into(), count.into());
-                }
-            }
-            if !selected.is_empty() {
-                usage.insert("cache_creation".into(), Value::Object(selected));
-            }
-        }
-        Some(Self(Value::Object(usage)))
-    }
-
-    /// 读取已绑定 sender 的单值私有用量头。@param response 交互来源回包。@return 部分用量证据。
-    pub(super) fn from_response(response: &reqwest::Response) -> Option<Self> {
-        if response.status() != StatusCode::BAD_GATEWAY
-            || !tui_delegates_json(response.headers())
-            || !tui_projection_marker(response.headers(), TUI_BODY_SOURCE, "interactive_cli")
-        {
-            return None;
-        }
-        let mut values = response.headers().get_all(TUI_PARTIAL_USAGE).iter();
-        let raw = values.next()?;
-        if values.next().is_some() {
-            return None;
-        }
-        let value: Value = serde_json::from_slice(&STANDARD.decode(raw.as_bytes()).ok()?).ok()?;
-        Self::from_wire(&value)
-    }
-}
-
-#[cfg(test)]
-mod partial_usage_tests {
-    use super::TuiPartialUsage;
-    use serde_json::json;
-
-    #[test]
-    fn numeric_projection_drops_secrets_and_keeps_missing_counts_unknown() {
-        let value = json!({"input_tokens":37,"output_tokens":-1,"authorization":"synthetic-secret",
-            "cache_creation":{"ephemeral_5m_input_tokens":5,"unknown":"synthetic-secret"}});
-        assert_eq!(
-            TuiPartialUsage::from_wire(&value).unwrap().0,
-            json!({"input_tokens":37,"cache_creation":{"ephemeral_5m_input_tokens":5}})
-        );
-        assert!(TuiPartialUsage::from_wire(&json!(null)).is_none());
-        assert_eq!(TuiPartialUsage::from_wire(&json!({})).unwrap().0, json!({}));
-    }
-}
-
-const META_HEADER: &str = "x-v3-request";
-const ERROR_HEADER: &str = "x-v3-transport-error";
-const AGY_TUI_PREVIOUS_HEADER: &str = "x-v3-agy-tui-previous-attempt";
-const AGY_TUI_REVISION_HEADER: &str = "x-v3-agy-tui-previous-revision";
-const AGY_TUI_SESSION_HEADER: &str = "x-v3-agy-tui-session";
-// 旧发送器忽略该头，辅助轮仍独立生成，绝不能落入可写的主会话。
-const AGY_TUI_SHADOW_HEADER: &str = "x-v3-agy-tui-shadow-session";
-const AGY_TUI_TOOL_HISTORY_VERIFIED_HEADER: &str = "x-v3-agy-tui-tool-history-verified";
-const AGY_MESSAGES_HISTORY_HEADER: &str = "x-v3-agy-messages-history";
-const AGY_TUI_PROJECTION_HEADER: &str = "x-v3-agy-tui-projection";
-const AGY_NATIVE_DEFAULTS_HEADER: &str = "x-v3-agy-native-defaults";
-const AGY_CLIENT_EXTENSION_HEADER: &str = "x-v3-agy-client-extension-offset";
-// 旧发送器自动忽略该私有头；使用无填充 base64url 编码 UTF-8 路径，兼容中文和 Windows 路径。
-const AGY_TUI_CLIENT_CWD_HEADER: &str = "x-v3-agy-tui-client-cwd";
-const AGY_CLIENT_CWD_MAX_BYTES: usize = 4096;
-
-/// 校验客户端声明的工作目录是否为无控制字符的绝对路径，绝不用于宿主或容器目录访问。
-/// @param text 候选路径。@return Unix/Windows/UNC 绝对路径且无控制字符时为真。
-pub(super) fn absolute_client_path(text: &str) -> bool {
-    let b = text.as_bytes();
-    let drive =
-        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\');
-    let unc = text
-        .strip_prefix(r"\\")
-        .and_then(|tail| tail.split_once('\\'))
-        .is_some_and(|(server, rest)| {
-            !matches!(server, "" | "?" | ".")
-                && rest
-                    .split('\\')
-                    .next()
-                    .is_some_and(|share| !share.is_empty())
-        });
-    (text.starts_with('/') || drive || unc) && !text.chars().any(char::is_control)
-}
-
-/// 从独立行 `<cwd>...</cwd>` 标签中提取唯一合法绝对路径。@param text 有边界文本。@return 路径或空。
-pub(super) fn cwd_from_cwd_tag(text: &str) -> Option<&str> {
-    let mut declarations = text.match_indices("<cwd>");
-    let (index, tag) = declarations.next()?;
-    let (dir, tail) = text[index + tag.len()..].split_once("</cwd>")?;
-    if !text[..index].rsplit('\n').next()?.trim().is_empty()
-        || !tail.split('\n').next()?.trim().is_empty()
-        || declarations.next().is_some()
-    {
-        return None;
-    }
-    let dir = dir.trim();
-    absolute_client_path(dir).then_some(dir)
-}
-
-/// 编码客户端工作目录供受信任私有头透传。@param cwd 已校验的客户端路径。@return 无填充 base64url 文本。
-pub(super) fn encode_agy_client_cwd(cwd: &str) -> String {
-    URL_SAFE_NO_PAD.encode(cwd.as_bytes())
-}
-
-/// 解码受信任网关传来的客户端工作目录头。@param headers 已鉴权私有请求头。@return 合法目录或空。
-pub(super) fn decode_agy_client_cwd(headers: &HeaderMap) -> Option<String> {
-    let mut values = headers.get_all(AGY_TUI_CLIENT_CWD_HEADER).iter();
-    let raw = values.next()?.to_str().ok()?;
-    if values.next().is_some() || raw.is_empty() || raw.len() > AGY_CLIENT_CWD_MAX_BYTES * 2 {
-        return None;
-    }
-    let decoded = URL_SAFE_NO_PAD.decode(raw).ok()?;
-    if decoded.is_empty() || decoded.len() > AGY_CLIENT_CWD_MAX_BYTES {
-        return None;
-    }
-    let text = String::from_utf8(decoded).ok()?;
-    (!text.chars().any(char::is_control)).then_some(text)
-}
-
-/// 读取受信网关传来的唯一会话身份，拒绝重复或冲突的写入权限。
-/// @param headers 已鉴权的私有请求头。@return 主会话、只读快照、匿名或格式错误。
-fn agy_tui_session(headers: &HeaderMap) -> Result<Option<AgySession<'_>>, AppError> {
-    let mut session = None;
-    for name in [AGY_TUI_SESSION_HEADER, AGY_TUI_SHADOW_HEADER] {
-        for value in headers.get_all(name) {
-            let key = value.to_str().ok().filter(|id| {
-                id.len() == 64
-                    && id
-                        .bytes()
-                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-            });
-            let Some(key) = key.filter(|_| session.is_none()) else {
-                return Err(AppError::BadRequest("AGY TUI 会话身份无效".into()));
-            };
-            session = Some(if name == AGY_TUI_SESSION_HEADER {
-                AgySession::Main(key)
-            } else {
-                AgySession::Shadow(key)
-            });
-        }
-    }
-    Ok(session)
-}
-
-/// 主会话和快照键须各自唯一且互斥，避免辅助请求提升为写入请求。@return 无。
-#[test]
-fn agy_shadow_header_is_read_only_and_unambiguous() {
-    let mut headers = HeaderMap::new();
-    let key = "a".repeat(64);
-    let value = HeaderValue::from_str(&key).unwrap();
-    assert_eq!(agy_tui_session(&headers).unwrap(), None);
-    headers.insert(AGY_TUI_SHADOW_HEADER, HeaderValue::from_static("invalid"));
-    assert!(agy_tui_session(&headers).is_err());
-    headers.insert(AGY_TUI_SHADOW_HEADER, value.clone());
-    assert_eq!(
-        agy_tui_session(&headers).unwrap(),
-        Some(AgySession::Shadow(&key))
-    );
-    headers.append(AGY_TUI_SHADOW_HEADER, value.clone());
-    assert!(agy_tui_session(&headers).is_err());
-    headers.insert(AGY_TUI_SHADOW_HEADER, value.clone());
-    headers.insert(AGY_TUI_SESSION_HEADER, value);
-    assert!(agy_tui_session(&headers).is_err());
-    headers.remove(AGY_TUI_SHADOW_HEADER);
-    assert_eq!(
-        agy_tui_session(&headers).unwrap(),
-        Some(AgySession::Main(&key))
-    );
-}
-
-/// 客户端工作目录私有头支持 UTF-8 / Windows 路径无损编解码，并拒绝重复、控制字符与非法编码。@return 无。
-#[test]
-fn agy_client_cwd_header_roundtrips_utf8_and_rejects_malformed() {
-    let mut headers = HeaderMap::new();
-    assert_eq!(decode_agy_client_cwd(&headers), None);
-    for path in [
-        "/root/project/xhgj-ai-workorders",
-        "/root/项目/工作区",
-        r"C:\Users\开发者\workspace",
-    ] {
-        headers.insert(
-            AGY_TUI_CLIENT_CWD_HEADER,
-            HeaderValue::from_str(&encode_agy_client_cwd(path)).unwrap(),
-        );
-        assert_eq!(decode_agy_client_cwd(&headers).as_deref(), Some(path));
-    }
-    headers.append(
-        AGY_TUI_CLIENT_CWD_HEADER,
-        HeaderValue::from_str(&encode_agy_client_cwd("/other")).unwrap(),
-    );
-    assert_eq!(decode_agy_client_cwd(&headers), None);
-    headers.insert(
-        AGY_TUI_CLIENT_CWD_HEADER,
-        HeaderValue::from_str(&encode_agy_client_cwd("/bad\npath")).unwrap(),
-    );
-    assert_eq!(decode_agy_client_cwd(&headers), None);
-    headers.insert(
-        AGY_TUI_CLIENT_CWD_HEADER,
-        HeaderValue::from_static("!!!not-base64!!!"),
-    );
-    assert_eq!(decode_agy_client_cwd(&headers), None);
-}
-
-/// 核对可信 sender 在原生提交前的拒绝。@param response 绑定的私有响应。
-/// @param history_fork 本次是否携带新信封字段。@return 未进入发送边界。
-pub(super) fn agy_rejected_before_send(response: &reqwest::Response, history_fork: bool) -> bool {
-    response.headers().get(ERROR_HEADER).map_or_else(
-        // 旧发送器的严格 JSON 提取器在私有处理函数之前拒绝这个新字段。
-        || history_fork && response.status() == StatusCode::UNPROCESSABLE_ENTITY,
-        |value| value == "before-send",
-    )
-}
-const NODE_RELAY_PREFIX: &str = "/cluster-transports/v2/";
-/// 仅在网关与支持解压的远端账号发送器之间使用的内部单跳请求体编码头。
-const INTERNAL_BODY_ENCODING_HEADER: &str = "x-v3-body-encoding";
-/// 账号发送器内部 POST 请求体与解压后字节的共同硬上限。
-const SENDER_BODY_LIMIT: usize = 128 * 1024 * 1024;
-/// 仅当跨节点传输且正文不小于 256 KiB 时启用 Zstd 3 级压缩，避免小请求白耗 CPU。
-const REMOTE_BODY_ZSTD_THRESHOLD: usize = 256 * 1024;
-const REMOTE_BODY_ZSTD_LEVEL: i32 = 3;
-/// 私有请求最多持有的单调执行预算。
-pub(crate) const REQUEST_BUDGET_MS: u64 = 120_000;
-/// 绑定校验允许的跨进程墙钟偏差。
-pub(crate) const CLOCK_SKEW_MS: u64 = 5_000;
 
 /// 判断目标发送器地址是否经由跨节点 SSH 中继转发，本机直连容器无需压缩。
 /// @param endpoint 绑定的发送器根地址。@return 经由 `/cluster-transports/v2/` 时为 true。
@@ -577,19 +192,6 @@ async fn apply_remote_json_body<T: Serialize>(
     Ok(request.body(body))
 }
 
-/// 由调度器登记的单账号传输实例；秘密仅用于服务间鉴权。
-#[derive(Clone, Deserialize, Serialize)]
-pub struct TransportBinding {
-    pub account_id: i64,
-    pub environment_id: String,
-    pub generation: u64,
-    pub endpoint: String,
-    pub secret: String,
-    #[serde(default)]
-    pub release_id: String,
-}
-
-/// 管理面返回的业务绑定，续轮策略在单次派发内冻结。
 #[derive(Deserialize)]
 struct RuntimeBinding {
     #[serde(flatten)]
@@ -662,248 +264,6 @@ struct TuiRollbackProof {
     scope: TuiBindingProof,
     predecessors: Vec<TuiBindingProof>,
     stopped: bool,
-}
-
-/// 请求元信息与原始 body 分开传输，避免重新序列化改变协议字节。
-#[derive(Clone, Deserialize, Serialize)]
-pub struct PreparedRequest {
-    pub account_id: i64,
-    pub environment_id: String,
-    pub generation: u64,
-    pub request_id: String,
-    pub deadline_unix_ms: u64,
-    pub method: String,
-    pub target_url: String,
-    pub headers: Vec<(String, String)>,
-    pub preserve_header_casing: bool,
-    /// 网关冻结的已注册 TLS 标识；历史报文缺字段时保留原内置默认。
-    #[serde(default)]
-    pub tls_profile: TlsProfileId,
-}
-
-/// 账号进程的受限配置；由管理进程原子写入，CLI 用户不可读取。
-#[derive(Clone, Deserialize, Serialize)]
-pub struct SenderConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agy: Option<AgySenderConfig>,
-    #[serde(default)]
-    pub native: Option<NativeSenderConfig>,
-    #[serde(default)]
-    pub native_capture_dir: Option<String>,
-    #[serde(default)]
-    pub native_adaptive_prewarm: bool,
-    pub binding: TransportBinding,
-    pub proxy_url: String,
-    pub allowed_origin: String,
-    #[serde(default)]
-    pub evidence_file: Option<String>,
-    #[serde(default)]
-    pub quota_identity: String,
-}
-
-/// 私有 sender 就绪与绑定核验的失败类别。
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum TuiV2Unavailable {
-    AccountInactive,
-    OauthRequired,
-    ProxyRequired,
-    NotConfigured,
-    NotRunning,
-    BindingUnverified,
-    MessagesToolAndUsageEventsUnavailable,
-    ReadinessUnverified,
-    ReadinessConfig,
-    ReadinessLedger,
-    ReadinessSource,
-    DirectUnavailable,
-}
-
-impl TuiV2Unavailable {
-    /// 将受管发送器拒绝映射到公开错误。@return 投递前的不可用原因。
-    pub(super) fn into_error(self) -> AppError {
-        AppError::ServiceUnavailable(
-            match self {
-                Self::AccountInactive => "当前账号未启用，无法准备交互 V2",
-                Self::OauthRequired => "交互运行时 V2 需要已授权的 OAuth 凭据",
-                Self::ProxyRequired => "交互运行时 V2 需要账号代理",
-                Self::NotConfigured | Self::NotRunning => "V2 没有已配置并运行的账号发送器",
-                Self::BindingUnverified => "V2 账号发送器绑定未通过校验",
-                Self::DirectUnavailable => "V2 账号的 CLI 直发未就绪",
-                Self::MessagesToolAndUsageEventsUnavailable => {
-                    "V2 缺少官方交互终端的完整 Messages 工具和用量事件源"
-                }
-                Self::ReadinessSource => "V2 的账号交互 CLI 或受管策略未就绪",
-                Self::ReadinessUnverified
-                | Self::ReadinessConfig
-                | Self::ReadinessLedger => "V2 账号发送器就绪状态待核对",
-            }
-            .into(),
-        )
-    }
-
-    fn readiness_stage(self) -> &'static str {
-        match self {
-            Self::BindingUnverified => "tui_v2_binding",
-            Self::ReadinessConfig => "tui_readiness_config",
-            Self::ReadinessLedger => "tui_readiness_ledger",
-            Self::ReadinessSource => "tui_readiness_source",
-            Self::DirectUnavailable => TUI_DIRECT_UNAVAILABLE,
-            _ => "tui_v2_readiness",
-        }
-    }
-
-    fn admission_branch(self) -> &'static str {
-        match self {
-            Self::NotConfigured => "tui_readiness_not_configured",
-            Self::NotRunning => "tui_readiness_not_running",
-            Self::MessagesToolAndUsageEventsUnavailable => "tui_readiness_events_unavailable",
-            Self::ReadinessUnverified => "tui_readiness_unverified",
-            _ => self.readiness_stage(),
-        }
-    }
-}
-
-fn tui_binding_present(binding: &TransportBinding) -> bool {
-    binding.account_id > 0
-        && binding.environment_id.len() == 32
-        && binding
-            .environment_id
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
-        && binding.generation > 0
-        && !binding.release_id.is_empty()
-}
-
-fn tui_v2_sender_status(config: &SenderConfig) -> Value {
-    let binding = &config.binding;
-    let reason = if !tui_binding_present(binding) {
-        TuiV2Unavailable::BindingUnverified
-    } else if config.agy.is_some() {
-        TuiV2Unavailable::NotConfigured
-    } else {
-        TuiV2Unavailable::MessagesToolAndUsageEventsUnavailable
-    };
-    // MessageDisplay 提供已完成的文本行。V2 就绪还需要完整的 Messages 工具和用量事件。
-    json!({"protocol": TUI_V2_STATUS_PROTOCOL, "ready": false, "idle": null,
-        "reason": reason, "account_id": binding.account_id, "release_id": binding.release_id})
-}
-
-fn record_headers(
-    config: &SenderConfig,
-    prepared: &PreparedRequest,
-    upstream: &reqwest::Response,
-) -> Result<(), AppError> {
-    record_response_headers(
-        config,
-        prepared,
-        upstream.status().as_u16(),
-        upstream.headers(),
-    )
-}
-
-fn record_response_headers(
-    config: &SenderConfig,
-    prepared: &PreparedRequest,
-    status: u16,
-    response_headers: &HeaderMap,
-) -> Result<(), AppError> {
-    let Some(path) = &config.evidence_file else {
-        return Ok(());
-    };
-    let headers: serde_json::Map<String, serde_json::Value> = response_headers
-        .iter()
-        .filter(|(name, _)| {
-            name.as_str().starts_with("anthropic-ratelimit-unified-")
-                || name.as_str() == "retry-after"
-        })
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), serde_json::json!(value)))
-        })
-        .collect();
-    let record = serde_json::json!({"source": format!("api:{}:{}", config.binding.environment_id, config.quota_identity),
-        "identity": config.quota_identity, "origin": "api", "environment_id": config.binding.environment_id,
-        "account_id": config.binding.account_id, "generation": config.binding.generation,
-        "request_id": prepared.request_id, "ts": now_ms() as f64 / 1000.0,
-        "status": status, "headers": headers});
-    let path = Path::new(path);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|_| AppError::Internal("API evidence unavailable".into()))?;
-    }
-    // 有界保留最近证据；消费者按 inode 重置游标，避免长期账号无限增长。
-    if fs::metadata(path)
-        .map(|value| value.len() >= 16 * 1024 * 1024)
-        .unwrap_or(false)
-    {
-        fs::rename(path, path.with_extension("jsonl.previous"))
-            .map_err(|_| AppError::Internal("API evidence rotation unavailable".into()))?;
-    }
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options
-        .open(path)
-        .map_err(|_| AppError::Internal("API evidence unavailable".into()))?;
-    let mut bytes = serde_json::to_vec(&record)
-        .map_err(|_| AppError::Internal("API evidence unavailable".into()))?;
-    bytes.push(b'\n');
-    file.write_all(&bytes)
-        .map_err(|_| AppError::Internal("API evidence unavailable".into()))
-}
-
-/// 使用现有客户端发送已经完成改写的请求，不增加重试。
-///
-/// @param proxy_url 当前账号的上游代理。
-/// @param prepared 已冻结的方法、地址和有序请求头。
-/// @param body 最终上游 body 字节。
-/// @return 上游原始响应；发送失败不表明请求未被上游接受。
-pub async fn send_direct(
-    proxy_url: &str,
-    prepared: &PreparedRequest,
-    body: Vec<u8>,
-) -> Result<reqwest::Response, AppError> {
-    let client = get_request_client_for_profile(proxy_url, prepared.tls_profile)
-        .map_err(|_| AppError::BadGateway("upstream request client unavailable".into()))?;
-    send_with_client(&client, prepared, body).await
-}
-
-async fn send_with_client(
-    client: &Client,
-    prepared: &PreparedRequest,
-    body: impl Into<RequestBody>,
-) -> Result<reqwest::Response, AppError> {
-    let method = Method::from_bytes(prepared.method.as_bytes())
-        .map_err(|_| AppError::BadRequest("invalid upstream method".into()))?;
-    let mut request = client.request(method, &prepared.target_url);
-    if prepared.preserve_header_casing {
-        request = request.http1_header_casing(
-            prepared
-                .headers
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .chain(once("Content-Length")),
-        );
-    }
-    for (name, value) in &prepared.headers {
-        if name.eq_ignore_ascii_case("authorization") {
-            let mut authorization = HeaderValue::from_str(value)
-                .map_err(|_| AppError::BadRequest("上游凭据格式无效".into()))?;
-            authorization.set_sensitive(true);
-            request = request.header(name, authorization);
-        } else {
-            request = request.header(name, value);
-        }
-    }
-    request
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| AppError::BadGateway("upstream submission status unknown".into()))
 }
 
 /// 已完成环境准备的发送通道；不持有正文或发送许可。
@@ -1638,97 +998,6 @@ fn tui_candidate_client(binding: &TransportBinding) -> Result<Client, AppError> 
         .map_err(|_| AppError::ServiceUnavailable("候选 sender 通道不可用".into()))
 }
 
-const TUI_RECEIPT_PROBE_HEADER: &str = "x-v3-tui-receipt-probe";
-const TUI_READINESS_DEADLINE_HEADER: &str = "x-v3-tui-readiness-deadline-ms";
-
-#[cfg(target_os = "linux")]
-fn tui_source_deadline(headers: &HeaderMap) -> Result<Option<Instant>, AppError> {
-    let mut values = headers.get_all(TUI_READINESS_DEADLINE_HEADER).iter();
-    let Some(value) = values.next() else {
-        return Ok(None);
-    };
-    let invalid = || AppError::BadRequest("V2 业务就绪期限无效".into());
-    if values.next().is_some() {
-        return Err(invalid());
-    }
-    let expires = value
-        .to_str()
-        .ok()
-        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .ok_or_else(invalid)?;
-    let remaining = expires
-        .checked_sub(now_ms())
-        .filter(|value| *value > 0)
-        .ok_or(AppError::AdmissionLimited { retry_after: 1 })?;
-    Ok(Some(
-        Instant::now() + Duration::from_millis(remaining.min(REQUEST_BUDGET_MS)),
-    ))
-}
-
-/// 只在原 sender 的内部状态请求中使用的会话身份。
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct TuiReceiptProbe {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) tool_group: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) previous_generation: Option<u64>,
-    pub(super) principal_id: i64,
-    pub(super) session_id: String,
-}
-
-impl TuiReceiptProbe {
-    #[cfg(target_os = "linux")]
-    fn from_headers(headers: &HeaderMap) -> Result<Option<Self>, AppError> {
-        let mut values = headers.get_all(TUI_RECEIPT_PROBE_HEADER).iter();
-        let Some(value) = values.next() else {
-            return Ok(None);
-        };
-        let invalid = || AppError::BadRequest("V2 回执探测身份无效".into());
-        if values.next().is_some() || value.len() > 2304 {
-            return Err(invalid());
-        }
-        let raw = STANDARD.decode(value.as_bytes()).map_err(|_| invalid())?;
-        let probe: Self = serde_json::from_slice(&raw).map_err(|_| invalid())?;
-        if probe.principal_id <= 0
-            || !valid_id(&probe.session_id)
-            || probe.tool_group.as_ref().is_some_and(|digest| {
-                digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-            })
-        {
-            return Err(invalid());
-        }
-        Ok(Some(probe))
-    }
-}
-
-/// 受信 V2 发送器的状态能力与已选内层版本。
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct TuiSenderStatus {
-    pub(super) idle: bool,
-    pub(super) receipt_idle: Option<bool>,
-    pub(super) receipt_parked: bool,
-    pub(super) agent_summary: bool,
-    pub(super) system_prompt_policy: bool,
-    pub(super) subagent_prompt: bool,
-    pub(super) direct_https: bool,
-    pub(super) sender_body_zstd: bool,
-    pub(super) cli_version: Option<String>,
-}
-
-/// 读取状态帧专用的 CLI 版本字段。@param status 已核验状态帧。@return 已报告的官方版本号。
-pub(super) fn tui_status_cli_version(status: &Value) -> Option<String> {
-    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\A[0-9]{1,9}(?:\.[0-9]{1,9}){2}\z").expect("固定 CLI 版本格式")
-    });
-    status["cli_version"]
-        .as_str()
-        .filter(|value| VERSION.is_match(value))
-        .map(str::to_owned)
-}
-
 async fn tui_status(
     client: &Client,
     binding: &TransportBinding,
@@ -2020,7 +1289,7 @@ pub(crate) async fn tui_account_status(account: &Account) -> Result<(String, boo
     probe_tui_account(account, Duration::from_secs(2), None, None, None)
         .await
         .map(|status| (status.key, status.idle))
-        .map_err(TuiV2Unavailable::into_error)
+        .map_err(|err| err.into_error().into())
 }
 
 /// 当前真实发送器及经控制端授权的前驱。无需启动或重绑定账号。
@@ -2088,7 +1357,7 @@ pub(super) async fn tui_rollback_readiness(
         }
         Ok(status) => Some(status.key),
         Err(TuiV2Unavailable::NotRunning) => None,
-        Err(error) => return Err(error.into_error()),
+        Err(error) => return Err(error.into_error().into()),
     };
     let generation = tui_sender_key_parts(registered).map_or(0, |(_, generation, _, _)| generation);
     let (base, secret, client) = runtime_management_config()?;
@@ -2161,25 +1430,25 @@ pub(super) async fn tui_receipt_status(
         background,
     )
     .await
-    .map_err(TuiV2Unavailable::into_error)
+    .map_err(|err| err.into_error().into())
 }
 
 /// 保存切换时按需唤醒同一账号，以实际 sender 状态核对绑定。
 /// @param account 本次选择的账号。@return 同账号就绪状态。
 pub(super) async fn tui_switch_status(account: &Account) -> Result<TuiBindingStatus, AppError> {
     if let Some(reason) = tui_direct_prerequisite(account) {
-        return Err(reason.into_error());
+        return Err(reason.into_error().into());
     }
     // 保存可以等待远端只读检查完成，列表和详情仍沿用短预算。
     let status = probe_tui_account(account, Duration::from_secs(12), None, None, None).await;
     if tui_fixture(account) {
-        return status.map_err(TuiV2Unavailable::into_error);
+        return status.map_err(|err| err.into_error().into());
     }
     match status {
         Ok(status) if status.direct_https => return Ok(status),
         Ok(_) | Err(TuiV2Unavailable::NotRunning | TuiV2Unavailable::NotConfigured
                    | TuiV2Unavailable::ReadinessSource) => {}
-        Err(error) => return Err(error.into_error()),
+        Err(error) => return Err(error.into_error().into()),
     }
     // 保存 V2 选择时才让编排准备固定交互 CLI，原生 V1 的常规准备无需安装该版本。
     let sender = ready_tui_sender(
@@ -2210,7 +1479,7 @@ fn reject_tui(account: i64, reason: TuiV2Unavailable) -> AppError {
         ?reason,
         "发送前拒绝 V2 请求"
     );
-    reason.into_error()
+    reason.into_error().into()
 }
 
 /// 诊断未由管理动作绑定的 V2 账号。@param account 已授权账号。@return 发送前的不可用原因。
@@ -2222,10 +1491,26 @@ pub(super) async fn tui_unbound(account: &Account) -> AppError {
     reject_tui(account.id, reason)
 }
 
+/// 对远端 `/cluster-transports/v2/...` 中继地址执行槽位无关主机归一化，
+/// 将 `orchestrator-blue` / `orchestrator-green` 统一为规范稳定主机名 `orchestrator`，
+/// 保证蓝绿切流前后远端 CC V2 持久回执绑定摘要与历史 `http://orchestrator:8000/...` 100% 字节一致。
+/// @param endpoint 原始发送器绑定地址。@return 参与摘要计算的规范化地址。
+fn canonical_binding_endpoint(endpoint: &str) -> std::borrow::Cow<'_, str> {
+    if let Ok(mut url) = reqwest::Url::parse(endpoint)
+        && url.path().starts_with(NODE_RELAY_PREFIX)
+        && matches!(url.host_str(), Some("orchestrator-blue" | "orchestrator-green"))
+        && url.set_host(Some("orchestrator")).is_ok()
+    {
+        return std::borrow::Cow::Owned(url.to_string());
+    }
+    std::borrow::Cow::Borrowed(endpoint)
+}
+
 fn tui_binding_key(binding: &TransportBinding, fixture: bool) -> String {
     if fixture {
         return format!("{}:{}", binding.environment_id, binding.generation);
     }
+    let endpoint = canonical_binding_endpoint(&binding.endpoint);
     // 固定代次、发行和节点分配；私有 bearer 仅留在传输边界。
     format!(
         "v1:{:x}",
@@ -2235,7 +1520,7 @@ fn tui_binding_key(binding: &TransportBinding, fixture: bool) -> String {
                 &binding.environment_id,
                 binding.generation,
                 &binding.release_id,
-                &binding.endpoint,
+                endpoint.as_ref(),
             ))
             .expect("纯绑定字段可编码")
         )
@@ -2248,13 +1533,14 @@ fn tui_sender_key(binding: &TransportBinding, fixture: bool) -> String {
         return exact;
     }
     let digest = exact.strip_prefix("v1:").expect("正式传输绑定带摘要");
+    let endpoint = canonical_binding_endpoint(&binding.endpoint);
     // 远端路径含节点身份和分配修订。本机使用已核验的账号 sender 端点。
     let location = Sha256::digest(
         serde_json::to_vec(&(
             binding.account_id,
             &binding.environment_id,
             &binding.release_id,
-            &binding.endpoint,
+            endpoint.as_ref(),
         ))
         .expect("纯绑定字段可编码"),
     );
@@ -2903,193 +2189,6 @@ pub(super) struct TuiMessagesInput<'a> {
     pub signature_repair: Option<bool>,
 }
 
-/// 仅在已鉴权的预留链路传递本轮生效的系统设置。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct TuiBodyPolicy {
-    sub2api: bool,
-    ttl: CacheControlTtlRewrite,
-    adaptive: bool,
-}
-
-impl TuiBodyPolicy {
-    /// 冻结账号源的策略。@param layout 管理员断点策略。@param ttl 断点时长。
-    /// @param adaptive 当前模型和顶层 thinking 是否命中兼容设置。@return 仅限本轮的决策。
-    pub(super) fn new(
-        layout: MessageCacheControlRewrite,
-        ttl: CacheControlTtlRewrite,
-        adaptive: bool,
-    ) -> Self {
-        Self {
-            sub2api: layout == MessageCacheControlRewrite::Sub2api,
-            ttl,
-            adaptive,
-        }
-    }
-}
-
-pub(super) const TUI_BODY_POLICY: &str = "x-v3-tui-body-policy";
-pub(super) const TUI_PERMISSION_CLASSIFIER: &str = "x-v3-tui-permission-classifier";
-pub(super) const TUI_CLI_PREFERENCE: &str = "x-v3-tui-preferred-cli";
-pub(super) const TUI_PRESSURE_RECLAIM: &str = "x-v3-tui-pressure-reclaim-secs";
-pub(super) const TUI_INPUT_POLICY: &str = "x-v3-tui-input-policy";
-pub(super) const TUI_INPUT_FORMAT: &str = "x-v3-tui-input-format";
-const TUI_PREPARE_REASON: &str = "x-v3-tui-prepare-reason";
-const TUI_PREPARE_DETAIL: &str = "x-v3-tui-prepare-detail";
-
-/// 核验工具历史分流短码。@param value 私有准备协议的候选值。@return 可记录的固定短码。
-pub(super) fn tui_tool_history_detail(value: &str) -> Option<&'static str> {
-    const DETAILS: &[&str] = &[
-        "rewritten_receipt",
-        "interrupted_receipt",
-        "install_interrupted_receipt",
-        "actor_missing",
-        "actor_dead_or_claimed",
-        "distinct_receipt",
-        "receipt_mismatch",
-        "native_mode_mismatch",
-        "receipt_plan_mismatch",
-        "missing_cold_history",
-        "receipt_boundary_mismatch",
-    ];
-    DETAILS.iter().copied().find(|detail| *detail == value)
-}
-
-/// 将受信 V2 准备错误还原为和 V1 一致的状态及错误码。
-/// @param reason 源端固定错误码。@return 匹配的公开错误，未知来源值不可披露。
-pub(super) fn tui_input_rejection(reason: &str) -> Option<AppError> {
-    use StatusCode as S;
-    const REASONS: &[(&str, S, &str)] = &[
-        ("tool_history_changed", S::CONFLICT, "本次历史需要独立执行"),
-        (
-            "outstanding_tool",
-            S::CONFLICT,
-            "该轮已开始交付新的工具。请提交该工具 ID 的执行结果后继续",
-        ),
-        (
-            "recovery_used",
-            S::CONFLICT,
-            "本轮替代生成已提交，请先核对该次响应",
-        ),
-        (
-            "unrecoverable_tool",
-            S::CONFLICT,
-            "缺少原工具轮的有效恢复记录，请核对原会话和工具结果",
-        ),
-        ("invalid_header", S::BAD_REQUEST, "请求头格式不合法"),
-        ("duplicate_header", S::BAD_REQUEST, "单值协议请求头重复"),
-        ("invalid_model", S::BAD_REQUEST, "model 必须为非空字符串"),
-        ("invalid_messages", S::BAD_REQUEST, "messages 必须为非空数组"),
-        ("invalid_message", S::BAD_REQUEST, "消息角色无效"),
-        ("invalid_content", S::BAD_REQUEST, "消息 content 必须为文本或内容块数组"),
-        ("invalid_system", S::BAD_REQUEST, "system 必须为文本或文本块数组"),
-        ("invalid_tools", S::BAD_REQUEST, "tools 必须为对象数组"),
-        (
-            "invalid_web_search",
-            S::BAD_REQUEST,
-            "WebSearch 需要有效的独立声明、文本查询及搜索约束",
-        ),
-        ("invalid_max_tokens", S::BAD_REQUEST, "max_tokens 必须为有限数值"),
-        ("invalid_temperature", S::BAD_REQUEST, "temperature 必须为有限数值"),
-        ("invalid_stream", S::BAD_REQUEST, "stream 必须为布尔值"),
-        (
-            "invalid_context_management",
-            S::BAD_REQUEST,
-            "context_management 参数结构不合法",
-        ),
-        (
-            "invalid_metadata",
-            S::BAD_REQUEST,
-            "metadata 必须含合法的会话信息",
-        ),
-        (
-            "context_conflict",
-            S::BAD_REQUEST,
-            "metadata 会话与已登记的会话不一致",
-        ),
-        ("invalid_parameter", S::BAD_REQUEST, "消息参数结构不合法"),
-        (
-            "subagent_binding",
-            S::BAD_REQUEST,
-            "V2 子代理不属于本次入口和会话",
-        ),
-        (
-            "unsupported_parameter",
-            S::UNPROCESSABLE_ENTITY,
-            "当前接口不支持该业务字段或策略",
-        ),
-        (
-            "direct_message_system_unsupported",
-            S::UNPROCESSABLE_ENTITY,
-            "当前交互 CLI 无法保留消息列表中的 system 指令位置",
-        ),
-        (
-            "direct_error_result_image_unsupported",
-            S::UNPROCESSABLE_ENTITY,
-            "当前交互 CLI 无法保留错误工具结果中的图片",
-        ),
-        (
-            "direct_current_cache_unsupported",
-            S::UNPROCESSABLE_ENTITY,
-            "当前交互 CLI 无法保留本轮用户文本的显式缓存断点",
-        ),
-        (
-            "direct_current_image_unsupported",
-            S::UNPROCESSABLE_ENTITY,
-            "当前交互 CLI 无法原样提交该本轮图片",
-        ),
-        (
-            "direct_signed_history_unsupported",
-            S::UNPROCESSABLE_ENTITY,
-            "交互 CLI 无法保留该签名历史。请使用已绑定且可核验来源的历史",
-        ),
-        (
-            "direct_input_unsupported",
-            S::UNPROCESSABLE_ENTITY,
-            "当前交互 CLI 无法完整提交该消息、工具或账号设置组合",
-        ),
-        (
-            "direct_output_format_unsupported",
-            S::UNPROCESSABLE_ENTITY,
-            "当前交互 CLI 直发无法保留结构化输出格式",
-        ),
-        (
-            "direct_tool_choice_unsupported",
-            S::UNPROCESSABLE_ENTITY,
-            "当前交互 CLI 直发无法指定单个工具",
-        ),
-        (
-            "direct_required_tool_unsupported",
-            S::UNPROCESSABLE_ENTITY,
-            "当前交互 CLI 直发无法强制调用至少一个工具",
-        ),
-        (
-            "direct_serial_tools_unsupported",
-            S::UNPROCESSABLE_ENTITY,
-            "当前交互 CLI 直发无法禁止并行工具调用",
-        ),
-        (
-            "direct_temperature_unsupported",
-            S::UNPROCESSABLE_ENTITY,
-            "当前交互 CLI 直发无法保留非默认 temperature",
-        ),
-        (
-            "invalid_native_request",
-            S::UNPROCESSABLE_ENTITY,
-            "原生 CC 正文格式不合法",
-        ),
-    ];
-    REASONS
-        .iter()
-        .find(|(code, _, _)| *code == reason)
-        .map(|&(code, status, message)| AppError::TuiInput {
-            code,
-            status,
-            message,
-            detail: None,
-        })
-}
-
 /// 判断正文是否自报原生 billing 格式。@param body 入站正文。@return 是否含原生格式标记。
 pub(super) fn has_tui_billing_marker(body: &Value) -> bool {
     let system = &body["system"];
@@ -3563,7 +2662,7 @@ pub(super) async fn prepare_tui(
                     ))
             {
                 super::diagnostics::error_stage(TUI_DIRECT_UNAVAILABLE);
-                return Err(TuiV2Unavailable::DirectUnavailable.into_error());
+                return Err(TuiV2Unavailable::DirectUnavailable.into_error().into());
             }
             reservation.input_policy =
                 tui_projection_marker(response.headers(), TUI_INPUT_POLICY, "1");
@@ -3687,106 +2786,6 @@ pub(super) async fn prepare_tui(
         StatusCode::CONFLICT => Err(AppError::Conflict("V2 sender 预留待收口".into())),
         _ => Err(AppError::ServiceUnavailable("V2 sender 未准备就绪".into())),
     }
-}
-
-const TUI_LEGACY_MODEL_HEADERS: &[&str] = &["anthropic-version", "anthropic-beta"];
-const TUI_PROTOCOL_HEADERS: &[&str] = &[
-    "anthropic-version",
-    "anthropic-beta",
-    "accept",
-    "accept-language",
-    "cache-control",
-    "anthropic-dangerous-direct-browser-access",
-    "x-claude-code-prev-tool-durations",
-    "x-claude-code-compaction",
-    "x-claude-code-context-compacted",
-];
-
-/// 按协商版本选取 Messages 协议头。@param headers HTTP 入站头。
-/// @param full_policy 是否使用 V1 的完整协议头规则。@return 可送往账号事件源的选项。
-pub(super) fn tui_model_headers(
-    headers: &HeaderMap,
-    full_policy: bool,
-) -> Result<BTreeMap<&'static str, String>, AppError> {
-    let fields = if full_policy {
-        TUI_PROTOCOL_HEADERS
-    } else {
-        TUI_LEGACY_MODEL_HEADERS
-    };
-    let connection = headers.get_all(CONNECTION);
-    let connection_fields: Vec<_> = connection
-        .iter()
-        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
-        .map(|name| name.trim_ascii())
-        .collect();
-    let mut options: BTreeMap<_, String> = BTreeMap::new();
-    for &name in fields {
-        if full_policy
-            && connection_fields
-                .iter()
-                .any(|field| field.eq_ignore_ascii_case(name.as_bytes()))
-        {
-            continue;
-        }
-        for raw in headers.get_all(name) {
-            let value = if full_policy {
-                // 与 V1 的信封采用同一字节表示，保留合法的 HTTP 扩展字节。
-                raw.as_bytes()
-                    .trim_ascii()
-                    .iter()
-                    .copied()
-                    .map(char::from)
-                    .collect()
-            } else {
-                raw.to_str()
-                    .map_err(|_| AppError::BadRequest("Messages 协议头格式无效".into()))?
-                    .trim()
-                    .replace('\t', " ")
-            };
-            match options.get_mut(name) {
-                None => {
-                    options.insert(name, value);
-                }
-                Some(previous) if name == "anthropic-beta" => {
-                    previous.push(',');
-                    previous.push_str(&value);
-                }
-                Some(previous)
-                    if full_policy
-                        && matches!(name, "accept" | "accept-language" | "cache-control") =>
-                {
-                    previous.push_str(", ");
-                    previous.push_str(&value);
-                }
-                Some(_) if full_policy => {
-                    return Err(tui_input_rejection("duplicate_header").expect("已登记重复头错误"));
-                }
-                Some(previous) if *previous == value => {}
-                Some(_) => return Err(AppError::BadRequest("Messages 协议版本声明冲突".into())),
-            }
-        }
-    }
-    if full_policy
-        && options
-            .get("anthropic-version")
-            .is_some_and(|version| version != "2023-06-01")
-    {
-        return Err(tui_input_rejection("unsupported_parameter").expect("已登记不支持参数错误"));
-    }
-    Ok(options)
-}
-
-fn tui_header_value(value: &str) -> Result<HeaderValue, AppError> {
-    let invalid = || tui_input_rejection("invalid_header").expect("已登记请求头格式错误");
-    if value.is_ascii() {
-        return HeaderValue::from_str(value).map_err(|_| invalid());
-    }
-    let bytes = value
-        .chars()
-        .map(|character| u8::try_from(u32::from(character)))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| invalid())?;
-    HeaderValue::from_bytes(&bytes).map_err(|_| invalid())
 }
 
 /// 只解析已经运行的账号环境，后台准备不会唤醒休眠环境。
@@ -4516,6 +3515,18 @@ fn authorized_previous_release(binding: &TransportBinding, deployment: &str, rel
     })
 }
 
+#[cfg(unix)]
+fn authorized_previous_remote_release(
+    binding: &TransportBinding,
+    node_key: &str,
+    deployment: &str,
+    release: &str,
+) -> bool {
+    read_account_rollout().is_some_and(|(control, record)| {
+        remote_rollout_matches(&record, binding, node_key, deployment, &control, release)
+    })
+}
+
 /// 由宿主安装和原环境证明限定的账号停止许可。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4587,9 +3598,43 @@ fn rollout_matches(
         && entry["origin"]["protocol"] == 1
 }
 
+#[cfg(any(unix, test))]
+fn remote_rollout_matches(
+    record: &Value,
+    binding: &TransportBinding,
+    node_key: &str,
+    deployment: &str,
+    control: &str,
+    release: &str,
+) -> bool {
+    let entry = &record["remote_nodes"][node_key]["environments"][&binding.environment_id];
+    record["schema_version"] == 1
+        && record["deployment"] == deployment
+        && record["control_release"] == control
+        && record["account_release"] == release
+        && entry["gateway_account_id"].as_i64() == Some(binding.account_id)
+        && entry["generation"].as_u64() == Some(binding.generation)
+        && entry["release_id"].as_str() == Some(binding.release_id.as_str())
+}
+
+fn remote_node_key_from_endpoint(endpoint: &reqwest::Url) -> Option<&str> {
+    let rest = endpoint.path().strip_prefix(NODE_RELAY_PREFIX)?;
+    rest.split('/').nth(1)
+}
+
 #[cfg(not(unix))]
 fn authorized_previous_release(
     _binding: &TransportBinding,
+    _deployment: &str,
+    _release: &str,
+) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+fn authorized_previous_remote_release(
+    _binding: &TransportBinding,
+    _node_key: &str,
     _deployment: &str,
     _release: &str,
 ) -> bool {
@@ -4665,6 +3710,10 @@ fn validate_existing_binding(
         || endpoint.fragment().is_some()
         || (binding.release_id != release
             && !(local_endpoint && authorized_previous_release(binding, deployment, release))
+            && !(remote_endpoint
+                && remote_node_key_from_endpoint(&endpoint).is_some_and(|node_key| {
+                    authorized_previous_remote_release(binding, node_key, deployment, release)
+                }))
             && !retained_remote)
     {
         return Err(AppError::ServiceUnavailable(
@@ -4731,1365 +3780,6 @@ fn binding_client(
         .connect_timeout(Duration::from_secs(10))
         .build()
         .map_err(|_| AppError::ServiceUnavailable("node relay unavailable".into()))
-}
-
-/// 账号发送器运行状态；活跃计数覆盖响应流生命周期。
-#[derive(Clone)]
-struct SenderState {
-    config_path: String,
-    native_pool: Arc<NativePool>,
-    agy_pool: Arc<AgyPool>,
-    native_transition: Arc<RwLock<()>>,
-    active: Arc<AtomicU64>,
-    evidence_error: Arc<AtomicBool>,
-    evidence_lock: Arc<Mutex<()>>,
-    #[cfg(target_os = "linux")]
-    tui: Arc<TuiSender>,
-}
-
-struct ActiveRequest(Arc<AtomicU64>);
-
-impl Drop for ActiveRequest {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// 读取账号角色当前冻结的私有发送配置。@param path 私有路径。@return 已校验配置。
-pub(super) fn read_config(path: &str) -> Result<SenderConfig, AppError> {
-    Ok(read_sender_document(path)?.config)
-}
-
-#[derive(Deserialize)]
-struct SenderDocument {
-    #[serde(flatten)]
-    config: SenderConfig,
-    #[cfg(target_os = "linux")]
-    tui_v2: Option<Value>,
-}
-
-fn read_sender_document(path: &str) -> Result<SenderDocument, AppError> {
-    let bytes = std::fs::read(path)
-        .map_err(|_| AppError::ServiceUnavailable("sender configuration unavailable".into()))?;
-    let mut document: SenderDocument = serde_json::from_slice(&bytes)
-        .map_err(|_| AppError::ServiceUnavailable("invalid sender configuration".into()))?;
-    let config = &mut document.config;
-    if let Some(agy) = &config.agy {
-        agy.validate()?;
-        if config.native.is_some() {
-            return Err(AppError::ServiceUnavailable(
-                "账号发送器平台配置冲突".into(),
-            ));
-        }
-    }
-    if let Some(native) = &mut config.native {
-        // 历史字段兼容解码，执行身份统一由本平台固定清单决定。
-        native.release = None;
-        native.kernel_generation = None;
-        // 老安装表可把 293 单独登记，剩余条目均为退役内核。280 单版根路径保留原身份，按不可用处理。
-        if let Some(runtime) = native.runtimes.remove(&NativeSourceVersion::Cc293) {
-            native.binary_path = runtime.binary_path;
-            native.source_version = NativeSourceVersion::Cc293;
-        }
-        native.runtimes.clear();
-    }
-    Ok(document)
-}
-
-fn authenticate(headers: &HeaderMap, config: &SenderConfig) -> Result<(), AppError> {
-    let actual = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or_default();
-    if config.binding.secret.len() < 32
-        || !bool::from(actual.as_bytes().ct_eq(config.binding.secret.as_bytes()))
-    {
-        return Err(AppError::Unauthorized);
-    }
-    Ok(())
-}
-
-/// 在读取私有 POST 正文前验证账号证明，handler 仍在提交前重读当前配置。
-/// @param state 发送器状态。@param request 未读取的请求。@param next 下游路由。
-/// @return 已授权的处理结果，或发送前拒绝。
-async fn authenticate_sender_post(
-    State(state): State<SenderState>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let authenticated =
-        read_config(&state.config_path).and_then(|config| authenticate(request.headers(), &config));
-    match authenticated {
-        Ok(()) => next.run(request).await,
-        Err(error) => {
-            let mut response = error.into_response();
-            response
-                .headers_mut()
-                .insert(ERROR_HEADER, HeaderValue::from_static("before-send"));
-            response
-        }
-    }
-}
-
-/// 在 Bearer 鉴权之后按需有界解压网关发来的内部 Zstd 请求体；未携带内部编码头时零拷贝直通。
-/// @param request 已通过账号发送器鉴权的私有 POST 请求。@param next 下游路由处理。
-/// @return 下游响应，或在解码/超限失败时返回带 `before-send` 标记的拒绝响应。
-async fn decompress_sender_post(request: Request, next: Next) -> Response {
-    if !request.headers().contains_key(INTERNAL_BODY_ENCODING_HEADER) {
-        return next.run(request).await;
-    }
-    let reject = |mut response: Response| {
-        response
-            .headers_mut()
-            .insert(ERROR_HEADER, HeaderValue::from_static("before-send"));
-        response
-    };
-    let mut values = request
-        .headers()
-        .get_all(INTERNAL_BODY_ENCODING_HEADER)
-        .iter();
-    let valid = values.next().is_some_and(|value| {
-        value
-            .to_str()
-            .ok()
-            .is_some_and(|token| token.trim().eq_ignore_ascii_case("zstd"))
-            && values.next().is_none()
-    });
-    if !valid {
-        return reject(AppError::BadRequest("内部请求体压缩编码头无效".into()).into_response());
-    }
-    let (mut parts, body) = request.into_parts();
-    let compressed = match to_bytes(body, SENDER_BODY_LIMIT).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return reject(
-                (StatusCode::PAYLOAD_TOO_LARGE, "内部压缩请求体超出发送器上限").into_response(),
-            );
-        }
-    };
-    let decoded = match tokio::task::spawn_blocking(move || {
-        decode_zstd_bounded(&compressed, SENDER_BODY_LIMIT)
-    })
-    .await
-    {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(RequestBodyCodecError::TooLarge)) => {
-            return reject(
-                (StatusCode::PAYLOAD_TOO_LARGE, "内部解压后请求体超出发送器上限").into_response(),
-            );
-        }
-        Ok(Err(RequestBodyCodecError::InvalidBody)) => {
-            return reject(AppError::BadRequest("内部 Zstd 请求体解码失败".into()).into_response());
-        }
-        Ok(Err(_)) | Err(_) => {
-            return reject(
-                AppError::ServiceUnavailable("内部请求体解压服务暂不可用".into()).into_response(),
-            );
-        }
-    };
-    // 清除单跳编码头与旧长度，确保下游 Json/Bytes/tui_prepare 看到的请求与未压缩时逐字节一致。
-    parts.headers.remove(INTERNAL_BODY_ENCODING_HEADER);
-    parts.headers.remove(CONTENT_LENGTH);
-    next.run(Request::from_parts(parts, Body::from(decoded)))
-        .await
-}
-
-/// 返回当前 Unix 毫秒，用于私有请求的同一时钟截止。@return UTC 毫秒。
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-/// 核对私有请求归属、时限和目标，并冻结本次单调截止。
-/// @param prepared 冻结元信息。
-/// @param config 当前账号绑定。
-/// @return 剩余预算不超过120秒的单调截止；过期或超出时钟偏差时拒绝。
-pub(crate) fn validate_request(
-    prepared: &PreparedRequest,
-    config: &SenderConfig,
-) -> Result<Instant, AppError> {
-    let monotonic_now = Instant::now();
-    validate_request_at(prepared, config, now_ms()).map(|budget| monotonic_now + budget)
-}
-
-fn validate_request_at(
-    prepared: &PreparedRequest,
-    config: &SenderConfig,
-    wall_now_ms: u64,
-) -> Result<Duration, AppError> {
-    validate_request_budget(prepared, config, wall_now_ms, REQUEST_BUDGET_MS)
-}
-
-fn validate_request_budget(
-    prepared: &PreparedRequest,
-    config: &SenderConfig,
-    wall_now_ms: u64,
-    budget_ms: u64,
-) -> Result<Duration, AppError> {
-    let url = reqwest::Url::parse(&prepared.target_url)
-        .map_err(|_| AppError::BadRequest("invalid upstream URL".into()))?;
-    let allowed = reqwest::Url::parse(&config.allowed_origin)
-        .map_err(|_| AppError::ServiceUnavailable("invalid allowed origin".into()))?;
-    // AGY官方路径使用冒号动作，必须在原归属校验内按平台放行精确目标。
-    let allowed_path = if config.agy.is_some() {
-        url.path() == "/v1internal:streamGenerateContent"
-    } else {
-        ["/v1/", "/api/"]
-            .iter()
-            .any(|prefix| url.path().starts_with(prefix))
-    };
-    if url.origin() != allowed.origin()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-        || !allowed_path
-    {
-        return Err(AppError::BadRequest(
-            "runtime request binding or target mismatch".into(),
-        ));
-    }
-    request_budget(
-        &config.binding,
-        prepared.account_id,
-        &prepared.environment_id,
-        prepared.generation,
-        &prepared.request_id,
-        prepared.deadline_unix_ms,
-        wall_now_ms,
-        budget_ms,
-    )
-}
-
-/// 核对绑定、UUID 和原截止。@param binding 当前账号证明。@param account_id 请求账号。
-/// @param environment_id 环境。@param generation 原代次。@param request_id 请求 UUID。
-/// @param deadline_ms 请求截止。@param wall_now_ms 当前墙钟。@param budget_ms 协议上限。@return 剩余预算。
-pub(super) fn request_budget(
-    binding: &TransportBinding,
-    account_id: i64,
-    environment_id: &str,
-    generation: u64,
-    request_id: &str,
-    deadline_ms: u64,
-    wall_now_ms: u64,
-    budget_ms: u64,
-) -> Result<Duration, AppError> {
-    if Uuid::parse_str(request_id).is_err()
-        || deadline_ms <= wall_now_ms
-        || deadline_ms > wall_now_ms.saturating_add(budget_ms + CLOCK_SKEW_MS)
-        || account_id != binding.account_id
-        || environment_id != binding.environment_id
-        || generation != binding.generation
-    {
-        return Err(AppError::BadRequest(
-            "runtime request binding or target mismatch".into(),
-        ));
-    }
-    // 跨进程的墙钟可能回拨；偏差只用于接纳，实际等待仍钳制为原预算。
-    Ok(Duration::from_millis(
-        (deadline_ms - wall_now_ms).min(budget_ms),
-    ))
-}
-
-async fn status(
-    State(state): State<SenderState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, AppError> {
-    let document = read_sender_document(&state.config_path)?;
-    let config = &document.config;
-    authenticate(&headers, config)?;
-    #[cfg(target_os = "linux")]
-    let receipt_probe = TuiReceiptProbe::from_headers(&headers)?;
-    #[cfg(target_os = "linux")]
-    if receipt_probe.as_ref().and_then(|probe| probe.previous_generation)
-        .is_some_and(|source| source == 0 || source >= config.binding.generation)
-    {
-        return Err(AppError::BadRequest("V2 回执探测代次无效".into()));
-    }
-    let tui_v2 = tui_v2_sender_status(config);
-    let active = state
-        .active
-        .load(Ordering::SeqCst)
-        .max(state.agy_pool.active().await);
-    #[cfg(target_os = "linux")]
-    let (tui_v2, active) = {
-        let mut status = tui_v2;
-        let mut tui_active = state.tui.active();
-        if status["reason"] == json!(TuiV2Unavailable::MessagesToolAndUsageEventsUnavailable)
-            && let Some(configuration) = document.tui_v2.as_ref()
-        {
-            let source_deadline = tui_source_deadline(&headers)?;
-            match state
-                .tui
-                .status(
-                    &config.binding,
-                    Some(configuration),
-                    receipt_probe.as_ref(),
-                    source_deadline,
-                )
-                .await
-            {
-                Ok(TuiSenderStatus {
-                    idle,
-                    receipt_idle,
-                    receipt_parked,
-                    agent_summary,
-                    system_prompt_policy,
-                    subagent_prompt,
-                    direct_https,
-                    sender_body_zstd: _,
-                    cli_version,
-                }) => {
-                    if agent_summary {
-                        status["agent_summary_protocol"] = json!(1);
-                    }
-                    if system_prompt_policy {
-                        status["client_system_prompt_policy_protocol"] = json!(1);
-                    }
-                    if subagent_prompt {
-                        status["subagent_prompt_protocol"] = json!(1);
-                    }
-                    if direct_https {
-                        status["direct_https_protocol"] = json!(1);
-                    }
-                    if let Some(version) = cli_version {
-                        status["cli_version"] = json!(version);
-                    }
-                    status["ready"] = json!(true);
-                    status["idle"] = json!(idle);
-                    if let Some(receipt_idle) = receipt_idle {
-                        // 此处的 active 仅统计非 V2 请求，回执空闲由 V2 会话独立证明。
-                        status["receipt_idle"] = json!(receipt_idle);
-                    }
-                    if receipt_parked {
-                        status["receipt_parked"] = json!(true);
-                    }
-                    status["event_source"] = json!("local_unix");
-                    status.as_object_mut().unwrap().remove("reason");
-                    tui_active = state.tui.active().max(u64::from(!idle));
-                }
-                Err(reason) => status["reason"] = json!(reason),
-            }
-        }
-        (status, active + tui_active)
-    };
-    Ok(Json(serde_json::json!({"active": active,
-        "environment_id": config.binding.environment_id, "generation": config.binding.generation,
-        "tui_v2": tui_v2,
-        "evidence_ok": !state.evidence_error.load(Ordering::SeqCst),
-        "sender_body_zstd_protocol": 1,
-        "agy_capture_available": config.agy.is_some() && config.native_capture_dir.is_some(),
-        "agy":if config.agy.is_some() {Some(state.agy_pool.status(config).await)} else {None}})))
-}
-
-#[cfg(target_os = "linux")]
-fn tui_document(state: &SenderState, headers: &HeaderMap) -> Result<SenderDocument, AppError> {
-    let document = read_sender_document(&state.config_path)?;
-    authenticate(headers, &document.config)?;
-    if headers.get_all("authorization").iter().count() != 1 || document.config.agy.is_some() {
-        return Err(AppError::Unauthorized);
-    }
-    if !tui_binding_present(&document.config.binding) {
-        return Err(AppError::ServiceUnavailable(
-            "V2 账号发送器绑定未通过校验".into(),
-        ));
-    }
-    Ok(document)
-}
-
-#[cfg(target_os = "linux")]
-async fn tui_prepare(
-    State(state): State<SenderState>,
-    request: Request,
-) -> Result<Response, AppError> {
-    let document = tui_document(&state, request.headers())?;
-    let prepared = state
-        .tui
-        .prepare(&document.config.binding, document.tui_v2.as_ref(), request)
-        .await;
-    match prepared {
-        Err(
-            error @ (AppError::TuiInput { .. }
-            | AppError::TuiSubagentCapacity
-            | AppError::TuiSubagentAmbiguous
-            | AppError::TuiProviderBackoff { .. }),
-        ) => {
-            let (reason, detail) = match error {
-                AppError::TuiInput { code, detail, .. } => (code, detail),
-                AppError::TuiSubagentCapacity => ("subagent_capacity", None),
-                AppError::TuiProviderBackoff { .. } => ("local_provider_backoff", None),
-                _ => ("subagent_ambiguous", None),
-            };
-            let mut reply = error.into_response();
-            reply
-                .headers_mut()
-                .insert(TUI_PREPARE_REASON, HeaderValue::from_static(reason));
-            if let Some(detail) = detail {
-                reply
-                    .headers_mut()
-                    .insert(TUI_PREPARE_DETAIL, HeaderValue::from_static(detail));
-            }
-            Ok(reply)
-        }
-        Ok(mut reply)
-            if document.config.native_capture_dir.is_none()
-                && reply.headers().contains_key(TUI_CAPTURE) =>
-        {
-            reply
-                .headers_mut()
-                .insert(TUI_CAPTURE, HeaderValue::from_static("disabled"));
-            Ok(reply)
-        }
-        other => other,
-    }
-}
-
-#[cfg(target_os = "linux")]
-async fn tui_control_request(request: Request, rejection: &str) -> Result<HeaderMap, AppError> {
-    let (parts, body) = request.into_parts();
-    // 认证中间件已核验账号。空分块流须读到结束，任何数据字节都拒绝。
-    if !matches!(
-        timeout(Duration::from_secs(2), to_bytes(body, 0)).await,
-        Ok(Ok(_))
-    ) {
-        return Err(AppError::BadRequest(rejection.into()));
-    }
-    Ok(parts.headers)
-}
-
-#[cfg(target_os = "linux")]
-async fn tui_send(
-    State(state): State<SenderState>,
-    request: Request,
-) -> Result<Response, AppError> {
-    let (headers, observation) = if tui_projection_marker(request.headers(), TUI_CAPTURE, "1") {
-        // 采集信封由绑定的网关生成，先鉴权再读取有界正文；取消与旧版发送仍只接受空流。
-        let document = tui_document(&state, request.headers())?;
-        let deadline = TuiSender::capture_deadline(&document.config.binding, request.headers())?;
-        let (parts, body) = request.into_parts();
-        let value = timeout_at(
-            deadline,
-            to_bytes(body, super::native_capture::SNAPSHOT_LIMIT),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|v| serde_json::from_slice(&v).ok())
-        .ok_or_else(|| AppError::BadRequest("V2 采集信封无效".into()))?;
-        (parts.headers, Some(value))
-    } else {
-        (
-            tui_control_request(request, "V2 发送只接收原预留信封").await?,
-            None,
-        )
-    };
-    // 读完结束符后重读配置，避免把在途的旧信封交给新代。
-    let document = tui_document(&state, &headers)?;
-    state
-        .tui
-        .send(
-            &document.config.binding,
-            document.tui_v2.as_ref(),
-            &headers,
-            document
-                .config
-                .native_capture_dir
-                .map(std::path::PathBuf::from)
-                .zip(observation),
-        )
-        .await
-}
-
-#[cfg(target_os = "linux")]
-async fn tui_cancel(
-    State(state): State<SenderState>,
-    request: Request,
-) -> Result<StatusCode, AppError> {
-    let headers = tui_control_request(request, "V2 取消只接收原预留信封").await?;
-    let document = tui_document(&state, &headers)?;
-    state.tui.cancel(&document.config.binding, &headers).await
-}
-
-#[cfg(target_os = "linux")]
-async fn tui_repair(
-    State(state): State<SenderState>,
-    request: Request,
-) -> Result<Response, AppError> {
-    let headers = tui_control_request(request, "V2 签名修复只接收原预留信封").await?;
-    let document = tui_document(&state, &headers)?;
-    state.tui.repair(&document.config.binding, &headers).await
-}
-
-async fn forward(State(state): State<SenderState>, headers: HeaderMap, body: Bytes) -> Response {
-    let mut submitted = false;
-    let result =
-        async {
-            let mut config = read_config(&state.config_path)?;
-            authenticate(&headers, &config)?;
-            // 旧内核标记永远不获发送许可，升级期间的原轮由所属代次排空。
-            if headers.contains_key(TUI_ACCOUNT_MODEL) || headers.contains_key(TUI_ACCOUNT_EXPIRY) {
-                return Err(AppError::BadRequest("V2 模型请求须经账号 CLI 直发".into()));
-            }
-            if config.agy.is_some() {
-                return Err(AppError::BadRequest("AGY账号只接受对应原生执行协议".into()));
-            }
-            if state.evidence_error.load(Ordering::SeqCst) {
-                return Err(AppError::ServiceUnavailable(
-                    "API evidence requires maintenance".into(),
-                ));
-            }
-            let meta = headers
-                .get(META_HEADER)
-                .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| AppError::BadRequest("missing runtime request".into()))?;
-            let bytes = STANDARD
-                .decode(meta)
-                .map_err(|_| AppError::BadRequest("invalid runtime request".into()))?;
-            let prepared: PreparedRequest = serde_json::from_slice(&bytes)
-                .map_err(|_| AppError::BadRequest("invalid runtime request".into()))?;
-            let purpose = headers
-                .get(BACKGROUND_HEADER)
-                .map(|value| {
-                    if headers.get_all(BACKGROUND_HEADER).iter().count() != 1 {
-                        return Err(AppError::BadRequest("后台发送动作头重复".into()));
-                    }
-                    let value = value
-                        .to_str()
-                        .map_err(|_| AppError::BadRequest("后台发送动作头无效".into()))?;
-                    BackgroundPurpose::parse(value)
-                })
-                .transpose()?;
-            if let Some(purpose) = purpose {
-                config.allowed_origin = purpose.validate(&prepared.method, &prepared.target_url)?;
-            }
-            let deadline = validate_request(&prepared, &config)?;
-            state.active.fetch_add(1, Ordering::SeqCst);
-            let guard = ActiveRequest(state.active.clone());
-            submitted = true;
-            let upstream = timeout_at(deadline, async {
-                if purpose.is_some() {
-                    let client = get_background_request_client_for_profile(
-                        &config.proxy_url,
-                        prepared.tls_profile,
-                    )
-                    .map_err(|_| AppError::BadGateway("后台账号客户端不可用".into()))?;
-                    send_with_client(&client, &prepared, body.to_vec()).await
-                } else {
-                    send_direct(&config.proxy_url, &prepared, body.to_vec()).await
-                }
-            })
-            .await
-            .map_err(|_| AppError::BadGateway("upstream submission status unknown".into()))??;
-            let code = upstream.status();
-            {
-                let _lock = state.evidence_lock.lock().unwrap();
-                // 遥测、usage和刷新成功不能充当模型额度恢复证据。
-                if (purpose.is_none() || purpose == Some(BackgroundPurpose::TokenTest))
-                    && record_headers(&config, &prepared, &upstream).is_err()
-                {
-                    // 当前 API 响应仍保持原样，故障通过健康状态阻止下一作业或新提交。
-                    state.evidence_error.store(true, Ordering::SeqCst);
-                }
-            }
-            let response_headers = upstream.headers().clone();
-            // guard 跟随流；下游取消会 drop reqwest 流并关闭该响应，不在这里重放。
-            let stream = unfold(
-                (upstream.bytes_stream(), guard),
-                |(mut stream, guard)| async move {
-                    stream.next().await.map(|item| (item, (stream, guard)))
-                },
-            );
-            let mut response = Response::new(Body::from_stream(stream));
-            *response.status_mut() = code;
-            *response.headers_mut() = response_headers;
-            response.headers_mut().remove("transfer-encoding");
-            // 发送状态由本地发送器签发，不能采用上游响应中的同名头。
-            response.headers_mut().remove(ERROR_HEADER);
-            Ok::<Response, AppError>(response)
-        }
-        .await;
-    result.unwrap_or_else(|error| {
-        let mut response = error.into_response();
-        response.headers_mut().insert(
-            ERROR_HEADER,
-            if submitted {
-                "uncertain"
-            } else {
-                "before-send"
-            }
-            .parse()
-            .unwrap(),
-        );
-        response
-    })
-}
-
-async fn native_status(
-    State(state): State<SenderState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, AppError> {
-    let config = read_config(&state.config_path)?;
-    authenticate(&headers, &config)?;
-    let native = config
-        .native
-        .as_ref()
-        .ok_or_else(|| AppError::ServiceUnavailable("未配置原生运行时".into()))?;
-    if state.evidence_error.load(Ordering::SeqCst) {
-        return Err(AppError::ServiceUnavailable("账号证据写入异常".into()));
-    }
-    let available = state.native_pool.verify(native).is_ok();
-    let mut version = json!({"available":available,"version":"2.1.293"});
-    if available {
-        // 新字段随已核验制品声明，未就绪的版本继续沿历史状态合同。
-        version["ignore_system_prompt_protocol"] = json!(1);
-        version["subagent_prompt_protocol"] = json!(1);
-    }
-    Ok(Json(
-        serde_json::json!({"raw_input_protocol":1,"version":"2.1.293","environment_id":config.binding.environment_id,"generation":config.binding.generation,
-            "sender_body_zstd_protocol":1,
-            "versions":{"2.1.293":version},
-            "release":config.native.as_ref().and_then(|native| native.release.as_ref()),
-            "tls_observer":state.native_pool.tls_status(&config)}),
-    ))
-}
-
-/// 在现有服务鉴权与绑定边界内执行零模型准备。
-/// @param state sender 状态。
-/// @param headers 服务鉴权头。
-/// @param preparation 账号身份和准备截止。
-/// @return 实际进程握手结果。
-async fn native_prepare(
-    State(state): State<SenderState>,
-    headers: HeaderMap,
-    Json(preparation): Json<NativePreparation>,
-) -> Result<Json<NativePreparationStatus>, AppError> {
-    let _guard = state.native_transition.read().await;
-    prepare_sender(&state, &headers, preparation).await
-}
-
-/// 在私有鉴权和精确绑定内只检查原生池，页面检查不触发进程启动。
-/// @param state sender 状态。
-/// @param headers 服务鉴权头。
-/// @param preparation 当前身份和检查截止。
-/// @return 实时进程状态。
-async fn native_readiness(
-    State(state): State<SenderState>,
-    headers: HeaderMap,
-    Json(preparation): Json<NativePreparation>,
-) -> Result<Json<NativeReadinessStatus>, AppError> {
-    let config = read_config(&state.config_path)?;
-    authenticate(&headers, &config)?;
-    preparation.source_version.require_executable()?;
-    let pool = &state.native_pool;
-    if state.evidence_error.load(Ordering::SeqCst) {
-        return Err(AppError::ServiceUnavailable("账号证据写入异常".into()));
-    }
-    let identity = preparation_identity(preparation, &config);
-    let deadline = validate_request(&identity.request, &config)?;
-    let status = timeout_at(deadline, pool.readiness(&config, &identity))
-        .await
-        .map_err(|_| AppError::ServiceUnavailable("原生检查超时".into()))??;
-    if serde_json::to_vec(&read_config(&state.config_path)?).ok()
-        != serde_json::to_vec(&config).ok()
-    {
-        return Err(AppError::ServiceUnavailable(
-            "原生检查期间环境配置已变化".into(),
-        ));
-    }
-    Ok(Json(status))
-}
-
-/// 管理端在运行绑定内同步回收策略，保持账号身份和活动请求的原生命周期。
-/// @param state 当前sender。@param headers 私有鉴权。@param policy 账号及代次绑定。
-/// @return 已应用的秒数，错误绑定或非法值拒绝。
-async fn native_idle_policy(
-    State(state): State<SenderState>,
-    headers: HeaderMap,
-    Json(policy): Json<NativeIdlePolicy>,
-) -> Result<Json<Value>, AppError> {
-    let config = read_config(&state.config_path)?;
-    authenticate(&headers, &config)?;
-    if config.native.is_none()
-        || policy.account_id != config.binding.account_id
-        || policy.environment_id != config.binding.environment_id
-        || policy.generation != config.binding.generation
-    {
-        return Err(AppError::ServiceUnavailable(
-            "空闲策略环境归属已变化".into(),
-        ));
-    }
-    validate_idle_timeout(policy.idle_timeout_secs)?;
-    state.native_pool.set_idle_timeout(policy.idle_timeout_secs);
-    Ok(Json(
-        json!({"ok":true,"idle_timeout_secs":policy.idle_timeout_secs}),
-    ))
-}
-
-async fn prepare_sender(
-    state: &SenderState,
-    headers: &HeaderMap,
-    preparation: NativePreparation,
-) -> Result<Json<NativePreparationStatus>, AppError> {
-    let config = read_config(&state.config_path)?;
-    authenticate(headers, &config)?;
-    preparation.source_version.require_executable()?;
-    let pool = &state.native_pool;
-    if state.evidence_error.load(Ordering::SeqCst) {
-        return Err(AppError::ServiceUnavailable("账号证据写入异常".into()));
-    }
-    pool.verify(
-        config
-            .native
-            .as_ref()
-            .ok_or_else(|| AppError::ServiceUnavailable("未配置原生运行时".into()))?,
-    )?;
-    // 这里只借用既有绑定与截止校验结构；input 没有业务正文，也不会进入 execute。
-    let identity = preparation_identity(preparation, &config);
-    let deadline = validate_request(&identity.request, &config)?;
-    let status = pool.prepare(config.clone(), identity, deadline).await?;
-    let current = read_config(&state.config_path)?;
-    if serde_json::to_vec(&current).ok() != serde_json::to_vec(&config).ok() {
-        return Err(AppError::ServiceUnavailable(
-            "原生准备期间环境配置已变化".into(),
-        ));
-    }
-    Ok(Json(status))
-}
-
-/// 准备和只读检查使用同一身份信封，避免字段映射分叉。
-fn preparation_identity(preparation: NativePreparation, config: &SenderConfig) -> NativeSubmission {
-    NativeSubmission {
-        source_version: preparation.source_version,
-        cache_ttl_rewrite: None,
-        message_cache_policy: None,
-        ingress_capture: None,
-        log_mode: RequestLogMode::Info,
-        request: PreparedRequest {
-            account_id: preparation.account_id,
-            environment_id: preparation.environment_id,
-            generation: preparation.generation,
-            request_id: preparation.preparation_id.clone(),
-            deadline_unix_ms: preparation.deadline_unix_ms,
-            method: "POST".into(),
-            target_url: format!("{}/v1/messages", config.allowed_origin),
-            headers: Vec::new(),
-            preserve_header_casing: false,
-            tls_profile: TlsProfileId::default(),
-        },
-        input: serde_json::json!({"schema_version":1,"request_id":preparation.preparation_id}),
-        bearer: preparation.bearer,
-        device_id: preparation.device_id,
-        account_uuid: preparation.account_uuid,
-        organization_uuid: preparation.organization_uuid,
-        email: preparation.email,
-        concurrency: preparation.concurrency,
-    }
-}
-
-/// 只取消本账号及当前环境代次的准备。
-/// @param state sender 状态。
-/// @param headers 服务鉴权头。
-/// @param control 准备归属和 UUID。
-/// @return 已登记撤销，覆盖准备尚未到达的情况。
-async fn native_prepare_cancel(
-    State(state): State<SenderState>,
-    headers: HeaderMap,
-    Json(control): Json<NativePreparationControl>,
-) -> Result<Json<Value>, AppError> {
-    let config = read_config(&state.config_path)?;
-    authenticate(&headers, &config)?;
-    if control.account_id != config.binding.account_id
-        || control.environment_id != config.binding.environment_id
-        || control.generation != config.binding.generation
-        || Uuid::parse_str(&control.preparation_id).is_err()
-    {
-        return Err(AppError::BadRequest("准备取消归属不匹配".into()));
-    }
-    control.source_version.require_executable()?;
-    if !state.native_pool.cancel_preparation(&control) {
-        return Err(AppError::ServiceUnavailable("原生准备撤销登记已满".into()));
-    }
-    Ok(Json(serde_json::json!({"cancelled":true})))
-}
-
-/// 沿现有账号鉴权和环境准入分派AGY私有请求。@param state 发送器。@param headers 服务证明。@param submission 冻结信封。@param operation 目标操作。@return 原生私有事件流。
-async fn agy_operation(
-    state: SenderState,
-    headers: HeaderMap,
-    mut submission: AgySubmission,
-    operation: AgyOperation,
-) -> Response {
-    let mut started = false;
-    let result = async {
-        let transition = state.native_transition.clone().read_owned().await;
-        let config = read_config(&state.config_path)?;
-        authenticate(&headers, &config)?;
-        let Some(native) = config.agy.as_ref() else {
-            return Err(AppError::ServiceUnavailable(
-                "该账号环境未配置AGY内核".into(),
-            ));
-        };
-        let tui_generation = native.is_tui() && operation == AgyOperation::Generate;
-        if tui_generation && headers.contains_key(AGY_NATIVE_DEFAULTS_HEADER) {
-            // 忽略动作沿私有请求头传递。同形体关闭时也要保留策略信封，以取得空系统段回执。
-            submission.system_prompt_policy.use_native_defaults = true;
-        }
-        let session = if tui_generation {
-            agy_tui_session(&headers)?
-        } else {
-            None
-        };
-        let tui_attempt = headers.get(AGY_TUI_PREVIOUS_HEADER);
-        let tui_revision = headers.get(AGY_TUI_REVISION_HEADER).map(|value| {
-            value.to_str().ok().filter(|id| id.len() == 64 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
-                .ok_or_else(|| AppError::BadRequest("AGY TUI 工具修订无效".into()))
-        }).transpose()?;
-        if tui_attempt.is_some() != tui_revision.is_some()
-            || tui_attempt.is_some() && (!native.is_tui() || operation != AgyOperation::Generate)
-        {
-            return Err(AppError::BadRequest("AGY TUI 原工具绑定已变化".into()));
-        }
-        let previous_tool_attempt = tui_attempt
-            .map(|value| {
-                value.to_str().ok().filter(|id| Uuid::parse_str(id).is_ok())
-                    .ok_or_else(|| AppError::BadRequest("AGY TUI 工具尝试身份无效".into()))
-            })
-            .transpose()?;
-        // 协议来源取自已鉴权的网关。旧登记目录没有此适配模块，沿用原提交形状。
-        submission.messages_history = tui_generation
-            && headers
-                .get(AGY_MESSAGES_HISTORY_HEADER)
-                .is_some_and(|value| value == "1")
-            && Path::new(&native.module_root)
-                .join("agy_runtime/tui_messages_history.py")
-                .is_file();
-        if submission.messages_history
-            && let Some(raw) = headers.get(AGY_CLIENT_EXTENSION_HEADER)
-        {
-            let offset = raw
-                .to_str()
-                .ok()
-                .and_then(|value| value.parse::<usize>().ok());
-            if !submission.system_prompt_policy.use_native_defaults
-                || submission.body.get("systemInstruction").is_some()
-                || headers.get_all(AGY_CLIENT_EXTENSION_HEADER).iter().count() != 1
-                || offset.is_none_or(|value| value == 0)
-            {
-                return Err(AppError::BadRequest("AGY 客户端扩展位置无效".into()));
-            }
-            submission.system_prompt_policy.client_extension_offset = offset;
-        }
-        submission.tui_tool_history_verified = headers
-            .get(AGY_TUI_TOOL_HISTORY_VERIFIED_HEADER)
-            .is_some_and(|value| value == "1");
-        // 只读影子轮与非 V2 生成不注入工作目录纠偏，保持原会话缓存与隔离语义。
-        submission.client_cwd = (tui_generation && !matches!(session, Some(AgySession::Shadow(_))))
-            .then(|| decode_agy_client_cwd(&headers))
-            .flatten();
-        if matches!(session, Some(AgySession::Shadow(_)))
-            && (previous_tool_attempt.is_some()
-                || submission.tui_tool_followup
-                || submission.tui_history_fork)
-        {
-            return Err(AppError::BadRequest(
-                "AGY 只读快照不能认领工具或历史分叉".into(),
-            ));
-        }
-        if submission.tui_history_fork
-            && (!tui_generation || previous_tool_attempt.is_some() || submission.tui_tool_followup)
-        {
-            return Err(AppError::BadRequest(
-                "AGY 独立历史需要同一 V2 公开会话".into(),
-            ));
-        }
-        if submission.tui_tool_history_verified && !submission.tui_tool_followup
-            || submission.tui_tool_followup
-                && (!submission.messages_history
-                    || session.is_none()
-                    || previous_tool_attempt.is_some())
-        {
-            return Err(AppError::BadRequest(
-                "AGY 独立追问需要原 V2 会话历史".into(),
-            ));
-        }
-        let project_text = tui_generation
-            && headers.get(AGY_TUI_PROJECTION_HEADER).is_some_and(|value| value == "1");
-        let budget_ms = if project_text
-            && Path::new(&native.module_root)
-                .join("agy_runtime/tui_stream.py")
-                .is_file()
-        {
-            AGY_TUI_STREAM_SECONDS * 1000
-        } else if operation == AgyOperation::Generate {
-            AGY_REQUEST_SECONDS as u64 * 1000
-        } else {
-            REQUEST_BUDGET_MS
-        };
-        let now = Instant::now();
-        let deadline =
-            now + validate_request_budget(&submission.request, &config, now_ms(), budget_ms)?;
-        submission.validate(now_ms())?;
-        let target = reqwest::Url::parse(&submission.request.target_url)
-            .map_err(|_| AppError::BadRequest("AGY目标无效".into()))?;
-        if submission.request.method != "POST"
-            || target.path() != "/v1internal:streamGenerateContent"
-            || target.query().is_some()
-        {
-            return Err(AppError::BadRequest("AGY目标与冻结业务协议不符".into()));
-        }
-        state.active.fetch_add(1, Ordering::SeqCst);
-        let guard = ActiveRequest(state.active.clone());
-        submission.capture_enabled = submission.capture_enabled
-            && operation != AgyOperation::Search
-            && config.native_capture_dir.is_some();
-        submission.full_egress = operation == AgyOperation::Generate
-            && submission.capture_enabled
-            && headers
-                .get("x-v3-agy-egress-body")
-                .is_some_and(|value| value == "full");
-        // 由 AgyPool::submit 在真正跨越物理写入边界（重复登记或进入 stdin 写入）时才置位 started，
-        // 避免写前拒绝（如 requires_reconciliation、旧代次未收口、启动超时等）误标 uncertain 导致网关锁死工具回执 409。
-        let response = state
-            .agy_pool
-            .submit(
-                &config,
-                &state.config_path,
-                submission,
-                deadline,
-                operation,
-                session,
-                previous_tool_attempt.map(|attempt| (attempt, tui_revision)),
-                project_text,
-                &mut started,
-            )
-            .await?;
-        Ok::<Response, AppError>(hold_agy_stream(response, guard, transition))
-    }
-    .await;
-    result.unwrap_or_else(|error| {
-        let before_send = !started;
-        let mut response = error.into_response();
-        response.headers_mut().insert(
-            ERROR_HEADER,
-            if before_send { "before-send" } else { "uncertain" }
-                .parse()
-                .unwrap(),
-        );
-        response
-    })
-}
-
-fn hold_agy_stream(
-    response: Response,
-    guard: ActiveRequest,
-    transition: OwnedRwLockReadGuard<()>,
-) -> Response {
-    let (parts, body) = response.into_parts();
-    let stream = unfold(
-        (body.into_data_stream(), guard, transition),
-        |(mut stream, guard, transition)| async move {
-            stream
-                .next()
-                .await
-                .map(|item| (item, (stream, guard, transition)))
-        },
-    );
-    Response::from_parts(parts, Body::from_stream(stream))
-}
-
-/// 已退役 V1 预热兼容路由：鉴权后明确告知 AGY V2 随对话按需启动。
-/// @param state 发送器。@param headers 服务证明。@return 固定 409/503 错误。
-async fn agy_warm(
-    State(state): State<SenderState>,
-    headers: HeaderMap,
-) -> Result<Response, AppError> {
-    let _transition = state.native_transition.clone().read_owned().await;
-    let config = read_config(&state.config_path)?;
-    authenticate(&headers, &config)?;
-    if config.agy.is_none() {
-        return Err(AppError::ServiceUnavailable(
-            "该账号环境未配置AGY内核".into(),
-        ));
-    }
-    Err(AppError::Conflict("AGY V2 随对话按需启动".into()))
-}
-
-/// 已退役 V1 准备兼容路由：鉴权后明确告知 AGY V2 按需启动并执行对话请求。
-/// @param state 发送器。@param headers 服务证明。@return 带写前错误标记的 400/503 响应。
-async fn agy_prepare(State(state): State<SenderState>, headers: HeaderMap) -> Response {
-    let result = async {
-        let _transition = state.native_transition.clone().read_owned().await;
-        let config = read_config(&state.config_path)?;
-        authenticate(&headers, &config)?;
-        if config.agy.is_none() {
-            return Err(AppError::ServiceUnavailable(
-                "该账号环境未配置AGY内核".into(),
-            ));
-        }
-        Err(AppError::BadRequest("AGY V2 按需启动并执行对话请求".into()))
-    }
-    .await;
-    result.unwrap_or_else(|error| {
-        let mut response = error.into_response();
-        response
-            .headers_mut()
-            .insert(ERROR_HEADER, "before-send".parse().unwrap());
-        response
-    })
-}
-
-/// 验证原环境并完成工具回填，独立于新凭据发布。@param state 发送器。@param headers 受信证明。@param input 原工具归属。@return 真实收口回执。
-async fn agy_tools(
-    State(state): State<SenderState>,
-    headers: HeaderMap,
-    Json(input): Json<AgyToolCompletion>,
-) -> Result<Response, AppError> {
-    let _transition = state.native_transition.clone().read_owned().await;
-    let config = read_config(&state.config_path)?;
-    authenticate(&headers, &config)?;
-    if config.agy.is_none() {
-        return Err(AppError::ServiceUnavailable("原AGY环境不可用".into()));
-    }
-    let deadline = validate_request(&input.request, &config)?;
-    let target = reqwest::Url::parse(&input.request.target_url)
-        .map_err(|_| AppError::BadRequest("AGY工具目标无效".into()))?;
-    if input.request.method != "POST"
-        || target.path() != "/v1internal:streamGenerateContent"
-        || target.query().is_some()
-    {
-        return Err(AppError::BadRequest("AGY工具目标与原协议不符".into()));
-    }
-    state.active.fetch_add(1, Ordering::SeqCst);
-    let _guard = ActiveRequest(state.active.clone());
-    let result = match state.agy_pool.finish_tools(input, deadline).await {
-        Err(error @ AppError::AgyToolTurnFailed) => {
-            let mut response = error.into_response();
-            response
-                .headers_mut()
-                .insert(AGY_TOOL_FINALIZATION_FAILED, HeaderValue::from_static("1"));
-            return Ok(response);
-        }
-        Err(error @ AppError::AgyToolTurnMissing) => {
-            let mut response = error.into_response();
-            response
-                .headers_mut()
-                .insert(AGY_TOOL_TURN_MISSING, HeaderValue::from_static("1"));
-            return Ok(response);
-        }
-        result => result?,
-    };
-    if let Some(code) = result["input_rejection"].as_str() {
-        let mut response = AppError::BadRequest("AGY原工具轮拒绝回填".into()).into_response();
-        if let Ok(value) = HeaderValue::from_str(code) {
-            response
-                .headers_mut()
-                .insert(AGY_TOOL_INPUT_REJECTION, value);
-        }
-        return Ok(response);
-    }
-    Ok(Json(result).into_response())
-}
-
-/// 投递AGY模型业务。@param state 发送器。@param headers 服务证明。@param submission 冻结请求。@return 私有原生事件流。
-async fn agy_generate(
-    State(state): State<SenderState>,
-    headers: HeaderMap,
-    Json(submission): Json<AgySubmission>,
-) -> Response {
-    agy_operation(state, headers, submission, AgyOperation::Generate).await
-}
-
-/// 执行同代账号的原版搜索。@param state 发送器。@param headers 服务证明。
-/// @param submission 查询和账号归属。@return 搜索收口事件流。
-async fn agy_search(
-    State(state): State<SenderState>,
-    headers: HeaderMap,
-    Json(submission): Json<AgySubmission>,
-) -> Response {
-    agy_operation(state, headers, submission, AgyOperation::Search).await
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct AgyCancellation {
-    account_id: i64,
-    environment_id: String,
-    generation: u64,
-    request_id: String,
-    api_token_id: i64,
-}
-
-/// 核对原发送器、尝试及调用方，再向原监督器登记取消；携带 `x-v3-agy-await-finalized: 1` 时在统一短预算内对账终态。
-/// @param state 发送器。@param headers 服务证明。@param input 原请求归属。@return 204（常规取消）或 200/202 对账响应。
-async fn agy_cancel(
-    State(state): State<SenderState>,
-    headers: HeaderMap,
-    Json(input): Json<AgyCancellation>,
-) -> Result<Response, AppError> {
-    let config = read_config(&state.config_path)?;
-    authenticate(&headers, &config)?;
-    if config.agy.is_none()
-        || input.account_id != config.binding.account_id
-        || input.environment_id != config.binding.environment_id
-        || input.generation != config.binding.generation
-        || Uuid::parse_str(&input.request_id).is_err()
-    {
-        return Err(AppError::BadRequest("AGY取消归属无效".into()));
-    }
-    let first_output_timeout = headers
-        .get(AGY_FIRST_OUTPUT_TIMEOUT)
-        .is_some_and(|value| value == "1");
-    if headers
-        .get(AGY_AWAIT_FINALIZED)
-        .is_some_and(|value| value == "1")
-    {
-        let outcome = state
-            .agy_pool
-            .cancel_await_finalized(
-                &input.request_id,
-                input.api_token_id,
-                first_output_timeout,
-                CANCEL_AWAIT_BUDGET,
-            )
-            .await?;
-        return Ok(match outcome {
-            AgyCancelOutcome::Finalized {
-                event,
-                tool_delivery_event,
-                search_result_emitted,
-            } => (
-                StatusCode::OK,
-                Json(json!({
-                    "state": "finalized",
-                    "event": event,
-                    "tool_delivery_event": tool_delivery_event,
-                    "search_result_emitted": search_result_emitted,
-                })),
-            )
-                .into_response(),
-            AgyCancelOutcome::Closing => {
-                (StatusCode::ACCEPTED, Json(json!({"state": "closing"}))).into_response()
-            }
-            AgyCancelOutcome::Closed => {
-                (StatusCode::OK, Json(json!({"state": "closed"}))).into_response()
-            }
-            AgyCancelOutcome::Unknown => {
-                (StatusCode::OK, Json(json!({"state": "unknown"}))).into_response()
-            }
-        });
-    }
-    state
-        .agy_pool
-        .cancel(&input.request_id, input.api_token_id, first_output_timeout)
-        .await?;
-    Ok(StatusCode::NO_CONTENT.into_response())
-}
-
-/// 受信配置生效时核对当前环境与期望的上限。
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AgyCapacityControl {
-    account_id: i64,
-    environment_id: String,
-    generation: u64,
-    max_workers: usize,
-}
-
-/// 将当前文件的容量应用到此发送器的原监督器。@param state 发送器。@param headers 服务证明。@param input 已冻结的归属与上限。@return 实际生效回执。
-async fn agy_capacity(
-    State(state): State<SenderState>,
-    headers: HeaderMap,
-    Json(input): Json<AgyCapacityControl>,
-) -> Result<Json<Value>, AppError> {
-    let max_workers = state
-        .agy_pool
-        .apply_capacity(&state.config_path, |config| {
-            authenticate(&headers, config)?;
-            if input.account_id != config.binding.account_id
-                || input.environment_id != config.binding.environment_id
-                || input.generation != config.binding.generation
-                || config.agy.as_ref().map(|agy| agy.max_workers) != Some(input.max_workers)
-            {
-                return Err(AppError::BadRequest("AGY容量配置或发送器代次已变化".into()));
-            }
-            Ok(())
-        })
-        .await?;
-    Ok(Json(
-        json!({"account_id":input.account_id,"environment_id":input.environment_id,
-        "generation":input.generation,"max_workers":max_workers}),
-    ))
-}
-
-async fn native_forward(
-    State(state): State<SenderState>,
-    headers: HeaderMap,
-    Json(submission): Json<NativeSubmission>,
-) -> Response {
-    let mut submitted = false;
-    let operation = async {
-        let transition = state.native_transition.clone().read_owned().await;
-        let config = read_config(&state.config_path)?;
-        authenticate(&headers, &config)?;
-        submission.source_version.require_executable()?;
-        let pool = &state.native_pool;
-        let deadline = validate_request(&submission.request, &config)?;
-        let target = reqwest::Url::parse(&submission.request.target_url)
-            .map_err(|_| AppError::BadRequest("原生目标无效".into()))?;
-        if submission.request.method != "POST"
-            || target.path() != "/v1/messages"
-            || target.query().is_some()
-        {
-            return Err(AppError::BadRequest("原生方式只支持 Messages".into()));
-        }
-        if state.evidence_error.load(Ordering::SeqCst) {
-            return Err(AppError::ServiceUnavailable("账号证据写入异常".into()));
-        }
-        pool.verify(
-            config
-                .native
-                .as_ref()
-                .ok_or_else(|| AppError::ServiceUnavailable("未配置原生运行时".into()))?,
-        )?;
-        state.active.fetch_add(1, Ordering::SeqCst);
-        let guard = ActiveRequest(state.active.clone());
-        submitted = true;
-        let response = pool
-            .submit_validated(config.clone(), submission.clone(), deadline)
-            .await?;
-        // 共用额度证据格式，进程池和响应流由同一活动许可覆盖。
-        {
-            let _lock = state.evidence_lock.lock().unwrap();
-            if record_response_headers(
-                &config,
-                &submission.request,
-                response.status().as_u16(),
-                response.headers(),
-            )
-            .is_err()
-            {
-                state.evidence_error.store(true, Ordering::SeqCst);
-            }
-        }
-        let (parts, body) = response.into_parts();
-        let stream = unfold(
-            (body.into_data_stream(), guard, transition),
-            |(mut stream, guard, transition)| async move {
-                stream
-                    .next()
-                    .await
-                    .map(|item| (item, (stream, guard, transition)))
-            },
-        );
-        Ok::<Response, AppError>(Response::from_parts(parts, Body::from_stream(stream)))
-    };
-    operation.await.unwrap_or_else(|error| {
-        // 准备类错误在写入业务指令前产生；活动计数已经覆盖启动阶段。
-        let before_send = !submitted
-            || matches!(
-                &error,
-                AppError::ServiceUnavailable(_) | AppError::BadRequest(_) | AppError::Unauthorized
-            );
-        let mut response = error.into_response();
-        response.headers_mut().insert(
-            ERROR_HEADER,
-            if before_send {
-                "before-send"
-            } else {
-                "uncertain"
-            }
-            .parse()
-            .unwrap(),
-        );
-        response
-    })
-}
-
-/// 构建只服务单个账号环境的内部发送器路由。
-///
-/// @param config_path root 所有的账号配置文件路径。
-/// @return 包含发送与活动状态接口的 Router。
-/// 组装独立账号发送器路由。@param config_path 私有绑定文件。@return 发送器路由。
-pub fn sender_router(config_path: String) -> Router {
-    sender_components(config_path).0
-}
-
-/// 供跨模块单测取得发送器路由及底层 AGY 监督池，在临时目录预置状态而不触碰宿主机 `/native`。
-/// @param config_path 临时配置文件路径。@return `(发送器 Router, 关联的 AgyPool)`。
-#[cfg(test)]
-pub(crate) fn sender_components_for_test(config_path: String) -> (Router, Arc<AgyPool>) {
-    sender_components(config_path)
-}
-
-/// 提供账号发送服务，正常停止时让原监督器写入真实退出回执。
-/// @param listener 已绑定的账号内部端口。@param config_path 私有绑定文件。
-/// @return HTTP 服务的退出结果。
-pub async fn serve_sender(listener: TcpListener, config_path: String) -> std::io::Result<()> {
-    let (router, agy_pool) = sender_components(config_path);
-    #[cfg(unix)]
-    let mut terminate = signal(SignalKind::terminate())?;
-    let result = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            #[cfg(unix)]
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
-            #[cfg(not(unix))]
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await;
-    agy_pool.shutdown_idle().await;
-    result
-}
-
-fn sender_components(config_path: String) -> (Router, Arc<AgyPool>) {
-    let agy_pool = Arc::new(AgyPool::default());
-    let state = SenderState {
-        #[cfg(target_os = "linux")]
-        tui: Arc::new(TuiSender::new(Path::new(&config_path))),
-        config_path,
-        native_pool: Arc::new(NativePool::default()),
-        agy_pool: agy_pool.clone(),
-        native_transition: Arc::new(RwLock::new(())),
-        active: Arc::new(AtomicU64::new(0)),
-        evidence_error: Arc::new(AtomicBool::new(false)),
-        evidence_lock: Arc::new(Mutex::new(())),
-    };
-    let router = Router::new()
-        .route("/internal/send", post(forward))
-        .route("/internal/agy/prepare", post(agy_prepare))
-        .route("/internal/agy/warm", post(agy_warm))
-        .route("/internal/agy/generate", post(agy_generate))
-        .route("/internal/agy/search", post(agy_search))
-        .route("/internal/agy/tools", post(agy_tools))
-        .route("/internal/agy/cancel", post(agy_cancel))
-        .route("/internal/agy/capacity", post(agy_capacity))
-        .route("/internal/native/prepare", post(native_prepare))
-        .route("/internal/native/readiness", post(native_readiness))
-        .route("/internal/native/idle-policy", post(native_idle_policy))
-        .route(
-            "/internal/native/prepare/cancel",
-            post(native_prepare_cancel),
-        )
-        .route("/internal/native/messages", post(native_forward));
-    #[cfg(target_os = "linux")]
-    let router = router
-        .route("/internal/tui-v2/prepare", post(tui_prepare))
-        .route("/internal/tui-v2/send", post(tui_send))
-        .route("/internal/tui-v2/repair", post(tui_repair))
-        .route("/internal/tui-v2/cancel", post(tui_cancel));
-    let router = router
-        // 先经过最外层的 Bearer 鉴权，再按需有界解压内部 Zstd 正文，避免未鉴权流量触发解压消耗。
-        .route_layer(from_fn(decompress_sender_post))
-        .route_layer(from_fn_with_state(state.clone(), authenticate_sender_post))
-        .route("/internal/native/status", get(native_status))
-        .route("/internal/status", get(status))
-        .layer(DefaultBodyLimit::max(SENDER_BODY_LIMIT))
-        .with_state(state);
-    (router, agy_pool)
 }
 
 #[cfg(test)]
@@ -7537,7 +5227,7 @@ mod tests {
         fs::write(&path, document.to_string()).unwrap();
         let retired = read_config(path.to_str().unwrap()).unwrap().native.unwrap();
         assert_eq!(retired.source_version, NativeSourceVersion::Cc280);
-        assert!(retired.verify().is_err());
+        assert!(account_sender::native_runtime::verify_distribution(&retired).is_err());
         document["native"]["runtimes"] = json!({
             "2.1.280":{"binary_path":"/unused-old-worker"},
             "2.1.293":{"binary_path":"/registered-293"}
@@ -9691,5 +7381,108 @@ mod tests {
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 核对远端节点预热/滚动期 `remote_rollout_matches` 严格校验部署、双版本、节点、环境、账号与代次。@return 无。
+    #[test]
+    fn remote_rollout_matches_accepts_authorized_remote_env_and_rejects_mismatched_fields() {
+        let node_key = "a".repeat(32);
+        let env_id = "e".repeat(32);
+        let binding: TransportBinding = serde_json::from_value(json!({
+            "account_id": 29,
+            "environment_id": env_id,
+            "generation": 5,
+            "endpoint": format!(
+                "http://orchestrator:8000/cluster-transports/v2/0123456789ab/{node_key}/{env_id}/3"
+            ),
+            "secret": "synthetic-service-secret-at-least-32-bytes",
+            "release_id": "ci-old-1",
+        }))
+        .unwrap();
+        let record = json!({
+            "schema_version": 1,
+            "deployment": "dep-1",
+            "control_release": "ci-new-2",
+            "account_release": "ci-new-2",
+            "remote_nodes": {
+                &node_key: {
+                    "previous_control_release": "ci-old-1",
+                    "previous_account_release": "ci-old-1",
+                    "environments": {
+                        &env_id: {
+                            "gateway_account_id": 29,
+                            "kind": "agy",
+                            "generation": 5,
+                            "release_id": "ci-old-1"
+                        }
+                    }
+                }
+            }
+        });
+        assert!(remote_rollout_matches(
+            &record,
+            &binding,
+            &node_key,
+            "dep-1",
+            "ci-new-2",
+            "ci-new-2"
+        ));
+        assert!(!remote_rollout_matches(
+            &record,
+            &binding,
+            &"b".repeat(32),
+            "dep-1",
+            "ci-new-2",
+            "ci-new-2"
+        ));
+        let mut bad_gen = binding.clone();
+        bad_gen.generation = 6;
+        assert!(!remote_rollout_matches(
+            &record,
+            &bad_gen,
+            &node_key,
+            "dep-1",
+            "ci-new-2",
+            "ci-new-2"
+        ));
+        let mut bad_release = binding.clone();
+        bad_release.release_id = "ci-rogue-9".into();
+        assert!(!remote_rollout_matches(
+            &record,
+            &bad_release,
+            &node_key,
+            "dep-1",
+            "ci-new-2",
+            "ci-new-2"
+        ));
+    }
+
+    /// 核对 A-02：蓝绿切流后 V3_RUNTIME_URL 在 orchestrator / orchestrator-blue / orchestrator-green 间切换时，
+    /// 远端 CC V2 绑定的 tui_binding_key 与 tui_sender_key 保持 100% 字节一致。@return 无。
+    #[test]
+    fn remote_cc_v2_binding_digest_is_slot_agnostic_across_blue_and_green() {
+        let node_key = "a".repeat(32);
+        let env_id = "e".repeat(32);
+        let mk = |host: &str| -> TransportBinding {
+            serde_json::from_value(json!({
+                "account_id": 12,
+                "environment_id": env_id,
+                "generation": 9,
+                "endpoint": format!("http://{host}:8000/cluster-transports/v2/0123456789ab/{node_key}/{env_id}/3"),
+                "secret": "synthetic-service-secret-at-least-32-bytes",
+                "release_id": "ci-100-1",
+            }))
+            .unwrap()
+        };
+        let legacy = mk("orchestrator");
+        let blue = mk("orchestrator-blue");
+        let green = mk("orchestrator-green");
+        let other = mk("orchestrator-custom");
+
+        assert_eq!(tui_binding_key(&legacy, false), tui_binding_key(&blue, false));
+        assert_eq!(tui_binding_key(&legacy, false), tui_binding_key(&green, false));
+        assert_eq!(tui_sender_key(&legacy, false), tui_sender_key(&blue, false));
+        assert_eq!(tui_sender_key(&legacy, false), tui_sender_key(&green, false));
+        assert_ne!(tui_binding_key(&legacy, false), tui_binding_key(&other, false));
     }
 }

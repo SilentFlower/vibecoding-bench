@@ -39,7 +39,10 @@ from system_update_host import ControlHealthTimeout, HostDeployment
 from system_update_image_records import (CONFIG_SHA, IMAGE_RETAINED_RETRY_SECONDS, IMAGE_RETENTION_PATH,
     IMAGE_WRITE_RETRY_SECONDS, NODE_KEY, PAGE_SIZE, canonical_uuid, image_record, image_retention_lock,
     image_write_grace, protection_keys)
-from system_update_gate import CONTROL_HEALTH_TIMEOUT_SECONDS
+from system_update_bluegreen import (DEFAULT_BLUE_DRAIN_HOLD_MS, DEFAULT_INGRESS_HOLD_MS,
+    FallbackToOfflinePath, opposite_slot)
+from system_update_gate import CONTROL_HEALTH_TIMEOUT_SECONDS, read_ingress_upstream
+from system_update_rollout import REMOTE_NODE_COMPLETED_PATH
 
 DONE = TERMINAL | {'prepared'}
 STATE_LIMIT = 8 * 1024 * 1024
@@ -138,6 +141,9 @@ class SystemUpdater:
         self.cleanup_worker = None
         self.rollout_worker = None
         self.rollout_retry = None
+        self.blue_drain_worker = None
+        self.blue_drain_stop = threading.Event()
+        self.draining_active_accounts: set[int] = set()
         self.activating_tui_kernel = False
         self.checking = False
         self._verified = {}
@@ -477,7 +483,10 @@ class SystemUpdater:
     def _retry_account_rollout(self, identifier: str) -> None:
         """按当前原操作重排临时等待，保持已完成账号及其他维护归属。@param identifier 原操作。@return 无。"""
         with self.lock:
+            timer = self.rollout_retry
             self.rollout_retry = None
+            if timer is not None:
+                timer.cancel()
             operation = self._current_rollout()
             if (not self.state.get('active_operation') and operation and operation['operation_id'] == identifier
                     and operation.get('admission_reopened_at')):
@@ -513,18 +522,28 @@ class SystemUpdater:
                     completed = True
                     return
                 wait_reason = None
-                try:
-                    result = self.backend.rollout_environment(operation, item)
-                    state = result.get('state')
-                    if result.get('environment_id') != item['environment_id'] or state not in ('updated', 'stopped', 'waiting', 'needs_check'):
-                        raise ValueError('账号更新回执无效')
-                    error = {'waiting': '账号仍有活动或维护占用', 'needs_check': '账号归属或重建结果待核对'}.get(state)
-                    if state == 'needs_check' and isinstance(result.get('error'), str) and result['error'].strip():
-                        error = result['error'].strip()[:160]
-                    if state == 'waiting' and 'tui_receipt' in (result.get('wait_reason'), item.get('wait_reason')):
-                        wait_reason, error = 'tui_receipt', '等待原 V2 工具轮或账号活动收口，随后自动续办'
-                except Exception:
-                    state, error = 'needs_check', '账号更新结果待核对，可重试'
+                gateway_account_id = item.get('gateway_account_id')
+                with self.lock:
+                    blue_active = (
+                        isinstance(gateway_account_id, int)
+                        and gateway_account_id in self.draining_active_accounts
+                    )
+                if blue_active:
+                    # 蓝组仍有该账号在途请求时延后滚动，避免绿组抢占排他租约打断蓝组长流。
+                    state, error = 'waiting', '等待原控制槽位在途请求收口，随后自动续办'
+                else:
+                    try:
+                        result = self.backend.rollout_environment(operation, item)
+                        state = result.get('state')
+                        if result.get('environment_id') != item['environment_id'] or state not in ('updated', 'stopped', 'waiting', 'needs_check'):
+                            raise ValueError('账号更新回执无效')
+                        error = {'waiting': '账号仍有活动或维护占用', 'needs_check': '账号归属或重建结果待核对'}.get(state)
+                        if state == 'needs_check' and isinstance(result.get('error'), str) and result['error'].strip():
+                            error = result['error'].strip()[:160]
+                        if state == 'waiting' and 'tui_receipt' in (result.get('wait_reason'), item.get('wait_reason')):
+                            wait_reason, error = 'tui_receipt', '等待原 V2 工具轮或账号活动收口，随后自动续办'
+                    except Exception:
+                        state, error = 'needs_check', '账号更新结果待核对，可重试'
                 with self.lock:
                     current = self._current_rollout()
                     if current and current['operation_id'] == operation['operation_id']:
@@ -870,6 +889,291 @@ class SystemUpdater:
             operation['completion_revision'] = self.state['revision']
             self._phase(operation, phase, **fields)
 
+    def _start_blue_drain(self, source_slot: str, target_slot: str) -> None:
+        """启动后台蓝组排空观测线程：追踪旧槽活跃账号并在连接归零或宽限到期后优雅退场。
+
+        :param source_slot: 退居排空的旧槽位名。
+        :param target_slot: 当前活跃的新槽位名。
+        :return: None。
+        """
+        drain_fn = getattr(self.backend, 'drain_retired_slot', None)
+        if drain_fn is None:
+            return
+        with self.lock:
+            if self.blue_drain_worker is not None and self.blue_drain_worker.is_alive():
+                return
+
+            def on_active_accounts(accounts: set[int]) -> None:
+                freed = False
+                rollout_id = None
+                with self.lock:
+                    prev = set(self.draining_active_accounts)
+                    self.draining_active_accounts = set(accounts)
+                    freed = bool(prev - self.draining_active_accounts)
+                    if freed:
+                        current = self._current_rollout()
+                        rollout_id = current['operation_id'] if current else None
+                if freed and rollout_id:
+                    self._retry_account_rollout(rollout_id)
+
+            def run() -> None:
+                try:
+                    drain_fn(
+                        source_slot,
+                        target_slot,
+                        on_active_accounts=on_active_accounts,
+                        stop_event=self.blue_drain_stop,
+                    )
+                except Exception as error:
+                    _LOG.warning('后台旧槽排空退场观测异常 slot=%s error_type=%s', source_slot, type(error).__name__)
+                finally:
+                    with self.lock:
+                        self.draining_active_accounts.clear()
+                        self.blue_drain_worker = None
+                    self._start_rollout()
+
+            self.blue_drain_worker = threading.Thread(target=run, daemon=True, name='v3-update-blue-drain')
+            self.blue_drain_worker.start()
+
+    def _try_execute_bluegreen(self, operation: dict, selected: dict, inherited_kernel: dict | None) -> bool:
+        """在满足零迁移蓝绿全部前置条件时执行路径 1（无停服蓝绿切流）。
+
+        不满足条件或在线热备后检测到迁移台账漂移时返回 False，交由调用方无缝转入路径 2（既有离线路径）。
+        :param operation: 当前更新操作记录。
+        :param selected: 目标安装选择。
+        :param inherited_kernel: 遗留待激活 V2 内核（如有）。
+        :return: True 表示已由蓝绿路径完整接管终态（成功/失败/取消/对账）；False 表示转离线路径。
+        """
+        if operation.get('action') != 'install' or operation.get('rolling_accounts') is not True:
+            return False
+        can_fn = getattr(self.backend, 'can_bluegreen_cutover', None)
+        if not callable(can_fn):
+            return False
+        plan = (
+            self._migration_assets(operation['target'])['plan']
+            if self.policy['schema_version'] == 2 and operation['target'].get('schema_version') == 2
+            else None
+        )
+        verdict = can_fn(operation, selected, plan)
+        if not isinstance(verdict, tuple) or len(verdict) != 2:
+            return False
+        eligible, source_slot = verdict
+        if eligible is not True or source_slot not in ('blue', 'green'):
+            return False
+        target_slot = opposite_slot(source_slot)
+        operation['bluegreen'] = {'source_slot': source_slot, 'target_slot': target_slot, 'phase': 'online_backup'}
+        nodes = operation['before'].get('nodes', [])
+        if nodes:
+            operation['cluster_nodes'] = {'phase': 'background', 'nodes': [
+                {'node_id': row['id'], 'name': row['name'], 'phase': 'background', 'running': False} for row in nodes]}
+        self._record(operation)
+
+        # 1. 在线 WAL 备份（蓝组全程 100% 在线），落盘独立 online-backup 目录不碰 database-snapshot。
+        try:
+            self._phase(operation, 'snapshotting')
+            backup = self.backend.online_backup_databases(operation)
+            operation['online_backup'] = {'state': 'verified', 'completed_at': backup['completed_at']}
+            self._record(operation)
+            backup_dir = self.root / 'operations' / operation['operation_id'] / 'online-backup'
+            if not self.backend.zero_ddl_migrations_ok(operation, selected, plan, database_dir=backup_dir):
+                raise FallbackToOfflinePath('在线热备期间数据库迁移台账变化，转入离线迁移路径')
+        except FallbackToOfflinePath:
+            operation.pop('bluegreen', None)
+            self._record(operation)
+            return False
+        except Exception as error:
+            reason = str(error) if isinstance(error, (ValueError, TimeoutError)) else '在线热备失败，蓝组保持在线运行'
+            self._finish(operation, 'failed', error=reason[:300])
+            return True
+
+        if self._cancelled(operation):
+            self._finish(operation, 'cancelled')
+            return True
+
+        # 2. 绿组 standby 预热 + 防火墙并集授权 + TUI 内核预入库（蓝组全程 100% 在线）。
+        standby_started = False
+        firewall_expanded = False
+        holding = False
+        blue_drained = False
+        stage_thread = None
+        stage_result: dict = {}
+        try:
+            operation['bluegreen']['phase'] = 'standby_warmup'
+            self._phase(operation, 'switching')
+            candidate = self.backend.prepare_standby_slot(operation, selected, source_slot, target_slot)
+            standby_started = True
+            kernel = self.backend.plan_tui_kernel(operation) or inherited_kernel
+            if kernel:
+                operation['tui_kernel'] = kernel
+                self._record(operation)
+                if not kernel.get('inherited'):
+                    def run_kernel_stage() -> None:
+                        try:
+                            stage_result['selection'] = self.backend.update_tui_kernel(kernel, 'stage')['selection']
+                        except BaseException as err:
+                            stage_result['error'] = err
+
+                    stage_thread = threading.Thread(target=run_kernel_stage, daemon=True, name='v3-tui-kernel-stage')
+                    stage_thread.start()
+            try:
+                self.backend.wait_standby_ready(target_slot, time.monotonic() + CONTROL_HEALTH_TIMEOUT_SECONDS)
+            finally:
+                if stage_thread is not None:
+                    stage_thread.join(timeout=125)
+            if stage_thread is not None:
+                if stage_thread.is_alive():
+                    raise TimeoutError('中央 V2 内核入库超时，请核对更新状态')
+                if 'error' in stage_result:
+                    raise stage_result['error']
+                kernel['staged'] = stage_result['selection']
+                self._record(operation)
+
+            union_containers = (
+                list(self.backend.slot_controls(source_slot, require_both=False).values())
+                + list(self.backend.slot_controls(target_slot, require_both=False).values())
+            )
+            self.backend.refresh_account_firewall(union_containers)
+            firewall_expanded = True
+
+            with self.lock:
+                cancelled = self._cancelled(operation)
+            if cancelled:
+                self.backend.destroy_slot(target_slot, graceful_seconds=5)
+                self.backend.refresh_account_firewall(list(self.backend.slot_controls(source_slot, require_both=False).values()))
+                self._finish(operation, 'cancelled')
+                return True
+
+            # 3. 有界暂存热切（典型 200~800ms，上限 5s）：切前失败零副作用回退蓝组。
+            operation['bluegreen']['phase'] = 'holding'
+            self._phase(operation, 'verifying')
+            self.backend.ingress_request('/_ingress/hold', {'hold_timeout_ms': DEFAULT_INGRESS_HOLD_MS})
+            holding = True
+            self.backend.slot_request(
+                source_slot, 'gateway', '/admin/runtime/system-update/slot-drain',
+                {'drain_hold_ms': DEFAULT_BLUE_DRAIN_HOLD_MS, 'persistent': False},
+            )
+            self.backend.slot_request(
+                source_slot, 'orchestrator', '/internal/slot-drain',
+                {'drain_hold_ms': DEFAULT_BLUE_DRAIN_HOLD_MS, 'persistent': False},
+            )
+            blue_drained = True
+            self.backend.slot_request(target_slot, 'gateway', '/internal/standby/activate-serving', {})
+            self.backend.slot_request(target_slot, 'orchestrator', '/internal/standby/activate-serving', {})
+            self.backend.verify_slot_health(target_slot, operation, selected, plan)
+            operation['account_rollout'] = self.backend.stage_local_rollout(operation, selected)
+            if kernel and 'applied' not in kernel and not operation['account_rollout']:
+                if self.backend.tui_kernel_rollout_blockers(kernel):
+                    raise ValueError('仍有原 sender 运行，待停止或换版后重试系统更新')
+                kernel['applied'] = self.backend.update_tui_kernel(kernel, 'apply')['selection']
+            self._record(operation)
+
+            # 不可逆提交点：在同一原子持久化锁内同步落盘 current 与 release_started=True，绝不再回滚。
+            self._phase(operation, 'committing')
+            with self._retention_change():
+                selected['installed_at'] = utc_now()
+                if operation.get('after'):
+                    selected['data_versions'] = operation['after']
+                self.state['history'] = [operation['original'], *[item for item in self.state['history']
+                    if item['release']['release'] != selected['release']['release']]][:64]
+                self.state['current'] = selected
+                operation['previous_rollout'] = self.state.get('account_rollout_operation')
+                self.state['account_rollout_operation'] = operation['operation_id']
+                operation['release_started'] = True
+                operation['bluegreen']['phase'] = 'switching'
+                self._record(operation)
+            self.backend.commit_bluegreen_env_and_upstream(candidate, source_slot=source_slot, target_slot=target_slot)
+            # 先完成入口切流再升级蓝组为持久排空：若切流前进程崩溃，蓝组 4000ms 短租期会先于 5000ms hold 超时自愈，
+            # 绝不会把暂存请求放回永久排空的蓝组造成持续 503。
+            self.backend.ingress_request('/_ingress/switch', {'upstream': f'http://gateway-{target_slot}:5674'})
+            holding = False
+            self.backend.slot_request(
+                source_slot, 'gateway', '/admin/runtime/system-update/slot-drain',
+                {'drain_hold_ms': DEFAULT_BLUE_DRAIN_HOLD_MS, 'persistent': True},
+            )
+            self.backend.slot_request(
+                source_slot, 'orchestrator', '/internal/slot-drain',
+                {'drain_hold_ms': DEFAULT_BLUE_DRAIN_HOLD_MS, 'persistent': True},
+            )
+
+            # 4. 取得蓝组编排静止实证后再交接后台循环所有权给绿组（未确认静止则抛错进入前向对账）。
+            quiesce_fn = getattr(self.backend, 'wait_source_orchestrator_quiesced', None)
+            if callable(quiesce_fn):
+                quiesce_fn(source_slot, timeout=5.0)
+            else:
+                quiesce_deadline = time.monotonic() + 5.0
+                quiesced = False
+                while time.monotonic() < quiesce_deadline:
+                    try:
+                        blue_orch = self.backend.slot_request(source_slot, 'orchestrator', '/internal/standby/ready', timeout=2.0)
+                        if int(blue_orch.get('control_active') or 0) == 0:
+                            quiesced = True
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.1)
+                if not quiesced:
+                    raise RuntimeError('原槽位编排后台调度尚未确认静止，进入前向对账')
+            self.backend.slot_request(target_slot, 'gateway', '/internal/standby/activate-background', {})
+            self.backend.slot_request(target_slot, 'orchestrator', '/internal/standby/activate-background', {})
+            reopened = utc_now()
+            with self._retention_change():
+                previous_active = self.state.get('active_operation')
+                previous_pending = self.state.get('pending_cleanup_operation')
+                snapshot_op = copy.deepcopy(operation)
+                snapshot_op['bluegreen']['phase'] = 'draining_old'
+                snapshot_op.update(
+                    phase='succeeded',
+                    admission_reopened_at=reopened,
+                    error=None,
+                    completion_revision=self.state['revision'],
+                    updated_at=reopened,
+                )
+                self.state['pending_cleanup_operation'] = operation['operation_id']
+                self.state['active_operation'] = None
+                try:
+                    self._record(snapshot_op)
+                except Exception:
+                    self.state['active_operation'] = previous_active
+                    self.state['pending_cleanup_operation'] = previous_pending
+                    raise
+                operation.clear()
+                operation.update(snapshot_op)
+            self._start_blue_drain(source_slot, target_slot)
+            return True
+        except Exception as error:
+            reason = str(error) if isinstance(error, (ValueError, TimeoutError)) else '蓝绿切流失败，需要核对运行状态'
+            if operation.get('release_started'):
+                # 已跨过提交边界绝不回滚或恢复快照，仅置 reconcile 对账。
+                try:
+                    self._phase(operation, 'reconcile', error='蓝绿新槽已开放接流，后续状态待对账')
+                except Exception:
+                    operation['phase'] = 'reconcile'
+                return True
+            # 切前失败零副作用回退：销毁绿组 -> 恢复蓝组接单 -> 取消暂存 -> 收敛防火墙。
+            if standby_started:
+                try:
+                    self.backend.destroy_slot(target_slot, graceful_seconds=5)
+                except Exception:
+                    pass
+            if blue_drained:
+                for role, path in (('gateway', '/admin/runtime/system-update/slot-resume'), ('orchestrator', '/internal/slot-resume')):
+                    try:
+                        self.backend.slot_request(source_slot, role, path, {})
+                    except Exception:
+                        pass
+            if holding:
+                try:
+                    self.backend.ingress_request('/_ingress/abort-hold', {})
+                except Exception:
+                    pass
+            if firewall_expanded:
+                try:
+                    self.backend.refresh_account_firewall(list(self.backend.slot_controls(source_slot, require_both=False).values()))
+                except Exception:
+                    pass
+            self._finish(operation, 'failed', error=reason[:300])
+            return True
+
     def _execute(self, operation: dict, previous_operation: str | None = None) -> None:
         descriptor = None
         start_prefetch = False
@@ -996,6 +1300,8 @@ class SystemUpdater:
             if self._cancelled(operation):
                 self._finish(operation, 'cancelled')
                 return
+            if self._try_execute_bluegreen(operation, selected, inherited_kernel):
+                return
             self._phase(operation, 'draining')
             self.backend.block(operation)
             operation['admission_blocked_at'] = utc_now()
@@ -1112,6 +1418,11 @@ class SystemUpdater:
                 self._record(operation)
             else:
                 self.backend.update_environments(operation, selected, lambda: self._record(operation))
+                if (operation.get('action') == 'install'
+                        and any((n.get('preparation') or {}).get('release') != selected['selection']['control']['release']
+                                for n in operation['before'].get('nodes', []))
+                        and hasattr(self.backend, 'stage_local_rollout')):
+                    self.backend.stage_local_rollout(operation, selected)
             self.backend.health(operation, selected)
             self._phase(operation, 'committing')
             with self._retention_change():
@@ -1507,6 +1818,14 @@ class SystemUpdater:
                 _LOG.debug('节点历史镜像延期核对 operation=%s error_type=%s', identifier, type(error).__name__)
         return result
 
+    def complete_remote_node_rollout(self, body: dict) -> dict:
+        """由中央编排经 updater.sock 报送远端节点滚动完成回执，在引擎锁内原子移除 remote_nodes 项。
+        @param body 包含 deployment、node_key 与 control_release 的回执体。
+        @return 移除摘要。
+        """
+        with self.lock:
+            return self.backend.complete_remote_node_rollout(body)
+
     def _clean(self, operation: dict) -> None:
         try:
             result = self._cleanup_images(self._retired_host_images(None), prune_history=True)
@@ -1573,6 +1892,71 @@ class SystemUpdater:
                 return
             self.load_release(operation['original']['release']['release'])
             self.load_release(operation['target_release'], operation['request']['target_manifest_sha256'])
+            if operation.get('bluegreen'):
+                bg = operation['bluegreen']
+                source_slot = bg.get('source_slot')
+                target_slot = bg.get('target_slot')
+                if operation.get('release_started') is True:
+                    # 蓝绿已跨过不可逆提交点：沿持久槽位记录做幂等前向收口（绝不回滚或调离线门禁）。
+                    reconcile_fn = getattr(self.backend, 'reconcile_bluegreen_commit', None)
+                    if not callable(reconcile_fn):
+                        raise RuntimeError('当前后端不支持蓝绿前向对账')
+                    source_slot, target_slot = reconcile_fn(operation, operation['selected'])
+                    reopened = operation.get('admission_reopened_at') or utc_now()
+                    with self._retention_change():
+                        snapshot_op = copy.deepcopy(operation)
+                        snapshot_op['bluegreen']['phase'] = 'draining_old'
+                        snapshot_op.update(
+                            phase='succeeded',
+                            admission_reopened_at=reopened,
+                            error=None,
+                            completion_revision=self.state['revision'],
+                            updated_at=reopened,
+                        )
+                        self.state['pending_cleanup_operation'] = operation['operation_id']
+                        self.state['active_operation'] = None
+                        self._record(snapshot_op)
+                        operation.clear()
+                        operation.update(snapshot_op)
+                    self._start_blue_drain(source_slot, target_slot)
+                    self._start_post_install_cleanup()
+                    return
+                # 蓝绿切前中断：销毁待机绿槽、恢复蓝槽接单、撤回暂存并收敛防火墙，不触碰离线门禁或快照恢复。
+                if target_slot in ('blue', 'green'):
+                    try:
+                        self.backend.destroy_slot(target_slot, graceful_seconds=5)
+                    except Exception:
+                        pass
+                if source_slot in ('blue', 'green'):
+                    for role, path in (
+                        ('gateway', '/admin/runtime/system-update/slot-resume'),
+                        ('orchestrator', '/internal/slot-resume'),
+                    ):
+                        try:
+                            self.backend.slot_request(source_slot, role, path, {})
+                        except Exception:
+                            pass
+                    try:
+                        self.backend.refresh_account_firewall(
+                            list(self.backend.slot_controls(source_slot, require_both=False).values())
+                        )
+                    except Exception:
+                        pass
+                try:
+                    self.backend.ingress_request('/_ingress/abort-hold', {})
+                except Exception:
+                    pass
+                with self._retention_change():
+                    if self.state['current'] != operation['original']:
+                        self.state['current'] = operation['original']
+                    if 'previous_rollout' in operation:
+                        self.state['account_rollout_operation'] = operation['previous_rollout']
+                    self.state['history'] = [
+                        item for item in self.state['history']
+                        if item['release']['release'] != operation['original']['release']['release']
+                    ]
+                self._finish(operation, 'failed', error='蓝绿切换前中断，原控制槽已保持在线')
+                return
             folder = self.root / 'operations' / operation['operation_id']
             if 'before' not in operation:
                 self._finish(operation, 'failed', error='执行在准备阶段中断')
@@ -1639,6 +2023,19 @@ class SystemUpdater:
                     self.worker.start()
         if start_cleanup:
             self._start_post_install_cleanup()
+        # 仅当不存在未完成恢复操作时才启动旧槽排空线程；若存在 active_operation，
+        # 由 _recover 独占前向恢复并在确认入口切流后再启动旧槽排空，避免竞态误删仍承接流量的旧槽。
+        has_active_recovery = False
+        with self.lock:
+            has_active_recovery = bool(self.state.get('active_operation'))
+        gate_dir = self.root / 'gate'
+        if not has_active_recovery and gate_dir.is_dir():
+            try:
+                upstream = read_ingress_upstream(gate_dir)
+            except (OSError, ValueError):
+                upstream = None
+            if upstream and upstream.get('draining_slot'):
+                self._start_blue_drain(upstream['draining_slot'], upstream['active_slot'])
 
 
 class UpdateHTTPHandler(BaseHTTPRequestHandler):
@@ -1733,6 +2130,9 @@ class UpdateHTTPHandler(BaseHTTPRequestHandler):
                 result = engine.releases()
             elif self.command == 'POST' and self.path == IMAGE_RETENTION_PATH:
                 self._reply(200, engine.node_image_retention(body))
+                return
+            elif self.command == 'POST' and self.path == REMOTE_NODE_COMPLETED_PATH:
+                self._reply(200, engine.complete_remote_node_rollout(body))
                 return
             elif self.command == 'POST' and self.path == '/maintenance/stopped-environment':
                 from system_update_stopped_host import stopped_evidence

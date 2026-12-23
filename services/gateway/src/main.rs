@@ -47,14 +47,34 @@ async fn main() {
     // 注册 sqlx Any 驱动
     sqlx::any::install_default_drivers();
 
-    // 初始化数据库
+    // 初始化数据库：待机槽（Standby）仅只读核验 schema，零 DB 写入，避免预热期与活跃槽争写 SQLite。
+    let initial_stage = service::slot_lifecycle::init_from_environment();
     let driver = cfg.database.driver();
     let dsn = cfg.database.dsn();
-    info!("database: {} ({})", driver, dsn);
+    info!(
+        "database: {} ({}) slot={:?} stage={}",
+        driver,
+        dsn,
+        service::slot_lifecycle::current_slot(),
+        initial_stage.as_str()
+    );
 
-    let pool = store::db::init_startup_db(&driver, &dsn)
-        .await
-        .expect("init db failed");
+    let pool = if initial_stage == service::slot_lifecycle::SlotStage::Standby {
+        let pool = store::db::init_db(&driver, &dsn)
+            .await
+            .expect("init standby db failed");
+        let plan = store::database_migrations::plan(&pool, None)
+            .await
+            .expect("verify standby db schema failed");
+        if let Err(reason) = store::database_migrations::verify_standby_schema_plan(&plan) {
+            panic!("{reason}: {plan}");
+        }
+        pool
+    } else {
+        store::db::init_startup_db(&driver, &dsn)
+            .await
+            .expect("init db failed")
+    };
 
     // 缓存：优先 Redis，回退内存
     let cache: Arc<dyn store::cache::CacheStore> = match &cfg.redis {
@@ -95,18 +115,20 @@ async fn main() {
         pool.clone(),
         driver.clone(),
     ));
-    settings_store
-        .ensure_scheduling_defaults()
-        .await
-        .expect("补齐调度默认配置失败");
-    settings_store
-        .ensure_native_message_cache_defaults()
-        .await
-        .expect("初始化原生消息缓存默认配置失败");
-    settings_store
-        .ensure_subagent_cache_ttl()
-        .await
-        .expect("初始化子代理缓存时长失败");
+    if initial_stage != service::slot_lifecycle::SlotStage::Standby {
+        settings_store
+            .ensure_scheduling_defaults()
+            .await
+            .expect("补齐调度默认配置失败");
+        settings_store
+            .ensure_native_message_cache_defaults()
+            .await
+            .expect("初始化原生消息缓存默认配置失败");
+        settings_store
+            .ensure_subagent_cache_ttl()
+            .await
+            .expect("初始化子代理缓存时长失败");
+    }
     let prime_log_store = Arc::new(store::prime_log_store::PrimeLogStore::new(pool.clone()));
     let usage_store = Arc::new(store::usage_store::UsageStore::new(pool.clone()));
     let capture_root = if driver == "sqlite" {
@@ -142,6 +164,7 @@ async fn main() {
         cache.clone(),
         settings_store.clone(),
     );
+    let mut v3_scheduler_for_bg: Option<Arc<V3Scheduler>> = None;
     if ["V3_RUNTIME_URL", "V3_DEPLOYMENT_ID"]
         .iter()
         .any(|key| env::var(key).is_ok_and(|value| !value.is_empty()))
@@ -153,16 +176,10 @@ async fn main() {
             .reload(&settings_store)
             .await
             .expect("加载 v3 调度设置失败");
-        scheduler.start_cleanup();
+        v3_scheduler_for_bg = Some(scheduler.clone());
         account_service = account_service.with_scheduler(scheduler);
     }
     let account_svc = Arc::new(account_service);
-    if service::runtime_transport::tui_runtime_configured() {
-        account_svc.start_agy_reconciliation();
-    }
-    if service::runtime_transport::tui_runtime_configured() {
-        account_svc.start_tui_backend_reconciliation();
-    }
     // 启动时为全部选号入口加载同一智能配置
     account_svc
         .reload_scheduling_config()
@@ -256,10 +273,6 @@ async fn main() {
             UsagePollerService::for_resets(account_svc.clone())
         },
     );
-    tokio::spawn({
-        let poller = usage_poller.clone();
-        async move { poller.run().await }
-    });
 
     // 峰值 5h 窗口预热调度器:每天 HH:10 对活跃账号发小型 Haiku 请求,
     // 主动启动 Anthropic 侧的 5h 窗口,使其重置点落在下午用户高峰附近。
@@ -268,15 +281,11 @@ async fn main() {
         settings_store.clone(),
         prime_log_store.clone(),
     ));
-    tokio::spawn({
-        let poller = prime_poller.clone();
-        async move { poller.run().await }
-    });
 
     let app = handler::router::build_router(
         &cfg,
         gateway_svc.clone(),
-        account_svc,
+        account_svc.clone(),
         token_tester,
         token_store,
         settings_store,
@@ -292,11 +301,56 @@ async fn main() {
     }
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    // AGY 登记读取本网关配置，启动巡检前先完成设置加载并绑定监听端口。
-    gateway_svc.start_native_prewarm();
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if matches!(env::var("V3_ROLE").as_deref(), Ok("gateway")) {
-        tokio::spawn(heap_reclaim::run());
-    }
-    axum::serve(listener, app).await.unwrap();
+    // 仅当进入 Active 阶段后才启动所有后台调度与对账循环，防止蓝绿双活并发调度。
+    let bg_scheduler = v3_scheduler_for_bg;
+    let bg_account_svc = account_svc.clone();
+    let bg_gateway_svc = gateway_svc.clone();
+    let bg_usage_poller = usage_poller;
+    let bg_prime_poller = prime_poller;
+    tokio::spawn(async move {
+        service::slot_lifecycle::wait_until_active().await;
+        info!("gateway 进入 Active 阶段，启动全部后台调度与对账循环");
+        if let Some(scheduler) = bg_scheduler {
+            scheduler.start_cleanup();
+        }
+        if service::runtime_transport::tui_runtime_configured() {
+            bg_account_svc.start_agy_reconciliation();
+            bg_account_svc.start_tui_backend_reconciliation();
+        }
+        tokio::spawn({
+            let poller = bg_usage_poller.clone();
+            async move { poller.run().await }
+        });
+        tokio::spawn({
+            let poller = bg_prime_poller.clone();
+            async move { poller.run().await }
+        });
+        bg_gateway_svc.start_native_prewarm();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if matches!(env::var("V3_ROLE").as_deref(), Ok("gateway")) {
+            tokio::spawn(heap_reclaim::run());
+        }
+    });
+
+    // 优雅处理 SIGTERM/SIGINT：停 accept 并等待在途响应流排空后安全退出。
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            #[cfg(unix)]
+            {
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .expect("register SIGTERM");
+                tokio::select! {
+                    _ = sigterm.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+            info!("gateway 收到退出信号，开始优雅排空在途请求");
+        })
+        .await
+        .unwrap();
 }

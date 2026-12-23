@@ -1,0 +1,609 @@
+"""Wave 4 控制面蓝绿切流、在线热备隔离、活跃账号延后滚动与 schema 2 同协议刷新真实测试。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+from install_system_updater import REPO, SOURCE_FILES
+from runtime_files import atomic_json, atomic_text
+from source_layout import source_path
+from system_update_bluegreen import (
+    FallbackToOfflinePath,
+    drain_retired_slot,
+    online_backup_databases,
+    orchestrator_has_long_tasks,
+    reconcile_bluegreen_commit,
+    supports_bluegreen_images,
+    wait_source_orchestrator_quiesced,
+    write_ingress_upstream,
+    zero_ddl_migrations_required,
+)
+from system_update_database import restore_snapshot, verify_snapshot
+from system_update_gate import INGRESS_UPSTREAM_FILE, read_ingress_upstream
+from system_update_host import HostDeployment
+from system_update_image_records import _managed_control
+from system_updater import SystemUpdater
+from upgrade_system_updater import adopt_bluegreen, recover_upgrade, upgrade
+import test_system_updater as updater_tests
+import test_system_upgrade as upgrade_tests
+
+
+def _init_migrated_sqlite(path: Path, steps: list[tuple[str, int, str]]) -> None:
+    """在临时目录建立带 `system_schema_migrations` 台账的真实 WAL SQLite 文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute(
+            'CREATE TABLE system_schema_migrations (migration_id TEXT PRIMARY KEY, version INTEGER NOT NULL, checksum TEXT NOT NULL)'
+        )
+        conn.executemany(
+            'INSERT INTO system_schema_migrations(migration_id, version, checksum) VALUES(?, ?, ?)',
+            steps,
+        )
+        conn.execute('CREATE TABLE sample_data (id INTEGER PRIMARY KEY, val TEXT)')
+        conn.execute("INSERT INTO sample_data(id, val) VALUES(1, 'live-row')")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class BlueGreenDeploymentStub(updater_tests.FakeDeployment):
+    """覆盖完整控制面蓝绿生命周期的受控宿主测试桩，精确记录每一次调用顺序与失败注入点。"""
+
+    def __init__(self, root: Path, data: Path, *, fail_at: str | None = None,
+                 fallback_after_backup: bool = False, blue_active_accounts: list[int] | None = None,
+                 local_account_id: int = 27) -> None:
+        super().__init__()
+        self.root = root
+        self.data = data
+        self.gate = root / 'gate'
+        self.fail_at = fail_at
+        self.fallback_after_backup = fallback_after_backup
+        self.local_account_id = local_account_id
+        self.blue_active_accounts = list(blue_active_accounts or [])
+        self.blue_drain_polls = 0
+        self.events: list[tuple] = []
+        self.rollout_calls: list[str] = []
+        self.firewall_updates: list[list[str]] = []
+        self.env_committed = False
+        self.blue_released = threading.Event()
+
+    def supports_local_rollout(self, original, selected) -> bool:
+        return True
+
+    def fast_transition(self, original, selected) -> bool:
+        return True
+
+    def capture(self, *args, **kwargs):
+        return {'controls': {}, 'environments': [], 'metadata': {}, 'env_sha256': 'a' * 64}
+
+    def cancel_inference(self, *args):
+        return True
+
+    def can_bluegreen_cutover(self, operation, selected, plan):
+        self.events.append(('can_bluegreen_cutover',))
+        return True, 'blue'
+
+    def online_backup_databases(self, operation):
+        self.events.append(('online_backup_databases',))
+        return online_backup_databases(self, operation)
+
+    def zero_ddl_migrations_ok(self, operation, selected, plan, *, database_dir=None):
+        self.events.append(('zero_ddl_migrations_ok', database_dir.name if database_dir else None))
+        if self.fallback_after_backup:
+            return False
+        return True
+
+    def prepare_standby_slot(self, operation, selected, source_slot, target_slot):
+        self.events.append(('prepare_standby_slot', source_slot, target_slot))
+        if self.fail_at == 'prepare_standby':
+            raise ValueError('合成待机启动失败')
+        return 'V3_RELEASE=ci-124-1\n'
+
+    def wait_standby_ready(self, slot, deadline):
+        self.events.append(('wait_standby_ready', slot))
+        if self.fail_at == 'standby_ready':
+            raise TimeoutError('合成待机就绪超时')
+        return {'gateway': {'ready': True, 'stage': 'standby'}, 'orchestrator': {'ready': True, 'stage': 'standby'}}
+
+    def slot_controls(self, slot=None, *, require_both=True):
+        ip_prefix = '10.88.0.' if slot == 'blue' else '10.88.1.'
+        return {
+            'gateway': {'Id': f'gw-{slot}', 'State': {'Running': True, 'Status': 'running'},
+                        'NetworkSettings': {'Networks': {'flower2api-test': {'IPAddress': ip_prefix + '2'}}}},
+            'orchestrator': {'Id': f'orch-{slot}', 'State': {'Running': True, 'Status': 'running'},
+                             'NetworkSettings': {'Networks': {'flower2api-test': {'IPAddress': ip_prefix + '3'}}}},
+        }
+
+    def refresh_account_firewall(self, control_containers, *, timeout=10):
+        ids = sorted(item['Id'] for item in control_containers)
+        self.firewall_updates.append(ids)
+        self.events.append(('refresh_account_firewall', ids))
+        return set(ids)
+
+    def ingress_request(self, path, body=None, timeout=10.0):
+        self.events.append(('ingress_request', path, body))
+        if path == '/_ingress/switch' and self.fail_at == 'after_release_switch':
+            raise RuntimeError('合成提交后切流网络异常')
+        if path == '/_ingress/status':
+            busy = 1 if (self.blue_active_accounts and not self.blue_released.is_set()) else 0
+            return {'upstreams': {'http://gateway-blue:5674': {'http_active': 0, 'sse_active': busy, 'ws_active': 0}}}
+        return {'ok': True}
+
+    def slot_request(self, slot, service, path, body=None, timeout=15.0):
+        self.events.append(('slot_request', slot, service, path, body))
+        if path == '/internal/standby/activate-serving' and self.fail_at == 'activate_serving':
+            raise ValueError('合成绿组 serving 激活失败')
+        if path == '/internal/standby/ready':
+            return {'ready': True, 'stage': 'active', 'control_active': 0, 'draining': True}
+        if path == '/admin/runtime/system-update/status':
+            self.blue_drain_polls += 1
+            if self.blue_active_accounts and not self.blue_released.is_set():
+                return {'sse_active': 1, 'ws_active': 0, 'active': 1, 'active_accounts': list(self.blue_active_accounts)}
+            return {'sse_active': 0, 'ws_active': 0, 'active': 0, 'active_accounts': []}
+        return {'ok': True}
+
+    def verify_slot_health(self, slot, operation, selected, plan=None):
+        self.events.append(('verify_slot_health', slot))
+        if self.fail_at == 'verify_slot_health':
+            raise ValueError('合成绿组槽位健康验收失败')
+        return {'gateway': {'ready': True, 'stage': 'serving'}, 'orchestrator': {'ready': True, 'stage': 'serving'}}
+
+    def stage_local_rollout(self, operation, selected, *, rebuilt=None):
+        self.events.append(('stage_local_rollout',))
+        if self.local_account_id:
+            return {
+                'a' * 32: {
+                    'environment_id': 'a' * 32,
+                    'name': 'acct-27',
+                    'generation': 1,
+                    'gateway_account_id': self.local_account_id,
+                    'state': 'queued',
+                }
+            }
+        return {}
+
+    def rollout_environment(self, operation, item):
+        self.rollout_calls.append(item['environment_id'])
+        self.events.append(('rollout_environment', item['environment_id']))
+        return {'environment_id': item['environment_id'], 'state': 'updated'}
+
+    def commit_bluegreen_env_and_upstream(self, candidate, *, source_slot, target_slot):
+        self.env_committed = True
+        self.events.append(('commit_bluegreen_env_and_upstream', source_slot, target_slot))
+        return write_ingress_upstream(
+            self.gate,
+            active_slot=target_slot,
+            draining_slot=source_slot,
+            draining_gateway_url='http://10.88.0.2:5674',
+            activation_epoch=2,
+        )
+
+    def destroy_slot(self, slot, *, graceful_seconds=15):
+        self.events.append(('destroy_slot', slot, graceful_seconds))
+
+    def drain_retired_slot(self, source_slot, target_slot, *, on_active_accounts=None, stop_event=None):
+        self.events.append(('drain_retired_slot_start', source_slot, target_slot))
+        return drain_retired_slot(
+            self,
+            source_slot,
+            target_slot,
+            grace_seconds=5.0,
+            poll_interval=0.05,
+            on_active_accounts=on_active_accounts,
+            stop_event=stop_event,
+        )
+
+    def restore(self, operation, save):
+        self.events.append(('offline_restore_called',))
+        super().restore(operation, save)
+
+
+class BlueGreenUpgradeTests(unittest.TestCase):
+    """验证 Wave 4 蓝绿热切主链路、失败隔离、在线热备与 schema 2 底座同协议刷新。"""
+
+    def _new_updater_base(self, **stub_kwargs):
+        base = updater_tests.SystemUpdaterTests()
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        data = Path(base.policy['data_root'])
+        _init_migrated_sqlite(data / 'bench/db.sqlite', [('0001_init', 1, 'a' * 64)])
+        _init_migrated_sqlite(data / 'gateway/gateway.sqlite', [('0001_gw', 1, 'b' * 64)])
+        stub = BlueGreenDeploymentStub(base.root, data, **stub_kwargs)
+        stub.policy = base.policy
+        engine = base.new_engine(base.policy, stub)
+        self.addCleanup(lambda: (engine.blue_drain_stop.set(), engine.blue_drain_worker.join(5) if engine.blue_drain_worker else None))
+        return base, engine, stub
+
+    def _wait_terminal(self, engine: SystemUpdater, operation_id: str, timeout: float = 10.0) -> dict:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            op = engine.operation(operation_id)
+            if op['phase'] in ('succeeded', 'failed', 'restored', 'reconcile', 'cancelled'):
+                return op
+            time.sleep(0.05)
+        raise AssertionError('操作未在超时内到达终态: ' + str(engine.operation(operation_id)))
+
+    def test_online_backup_isolated_and_rejected_by_restore_snapshot(self) -> None:
+        """WAL 在线热备落盘独立 `online-backup` 目录（不触碰 `database-snapshot`），且 `restore_snapshot` 严格拒绝。"""
+        base, _, stub = self._new_updater_base()
+        op = {
+            'operation_id': str(uuid.uuid4()),
+            'epoch': str(uuid.uuid4()),
+            'original': {'release': base.old},
+            'release_started': False,
+        }
+        (base.root / 'operations' / op['operation_id']).mkdir(parents=True, exist_ok=True)
+        # 模拟蓝组并发开启 WAL 读事务期间执行在线热备。
+        live_conn = sqlite3.connect(Path(base.policy['data_root']) / 'bench/db.sqlite')
+        try:
+            live_conn.execute('BEGIN')
+            live_conn.execute('SELECT COUNT(*) FROM sample_data').fetchone()
+            manifest = online_backup_databases(stub, op)
+        finally:
+            live_conn.close()
+        backup_dir = base.root / 'operations' / op['operation_id'] / 'online-backup'
+        self.assertTrue((backup_dir / 'manifest.json').is_file())
+        self.assertFalse((base.root / 'operations' / op['operation_id'] / 'database-snapshot').exists())
+        verified = verify_snapshot(backup_dir, base.policy['deployment'], op)
+        self.assertEqual(verified['databases']['bench']['sha256'], manifest['databases']['bench']['sha256'])
+        with self.assertRaisesRegex(ValueError, '在线热备目录'):
+            restore_snapshot(Path(base.policy['data_root']), backup_dir, base.policy['deployment'], op, lambda: None)
+
+    def test_bluegreen_happy_path_defers_blue_active_account_then_retires_blue(self) -> None:
+        """零迁移蓝绿完整闭环：防火墙并集→暂存热切→活跃账号延后滚动→蓝组退场清空 draining_gateway_url→收敛防火墙→续滚完成。"""
+        base, engine, stub = self._new_updater_base(blue_active_accounts=[27], local_account_id=27)
+        submitted = engine.submit('install', base.request())
+        result = self._wait_terminal(engine, submitted['operation_id'])
+        self.assertEqual(result['phase'], 'succeeded')
+        self.assertTrue(stub.env_committed)
+
+        # 确认切流时序：先 firewall 并集，再 hold → 非持久 drain → activate-serving → verify_slot_health → commit → switch → 持久 drain → activate-background！
+        names = [e[0] for e in stub.events]
+        self.assertIn('online_backup_databases', names)
+        self.assertIn('verify_slot_health', names)
+        self.assertNotIn('offline_restore_called', names)
+        self.assertEqual(stub.firewall_updates[0], ['gw-blue', 'gw-green', 'orch-blue', 'orch-green'])
+        switch_idx = stub.events.index(('ingress_request', '/_ingress/switch', {'upstream': 'http://gateway-green:5674'}))
+        persistent_drain_idx = stub.events.index(
+            ('slot_request', 'blue', 'gateway', '/admin/runtime/system-update/slot-drain', {'drain_hold_ms': 4000, 'persistent': True})
+        )
+        self.assertLess(switch_idx, persistent_drain_idx, 'P0-03：必须先完成 /_ingress/switch 切流，再将蓝组置为持久排空')
+
+        # 切流后蓝组仍活跃持有账号 27，持久化记录带 draining_gateway_url，且账号 27 被延后滚动。
+        time.sleep(0.25)
+        self.assertEqual(stub.rollout_calls, [], '蓝组仍在途的账号 27 必须延后滚动，绝不能在绿组抢锁')
+        upstream_mid = read_ingress_upstream(base.root / 'gate')
+        self.assertEqual(upstream_mid['active_slot'], 'green')
+        self.assertEqual(upstream_mid['draining_slot'], 'blue')
+        self.assertEqual(upstream_mid['draining_gateway_url'], 'http://10.88.0.2:5674')
+
+        # 释放蓝组长连接 → 蓝组优雅退场、draining_slot 清空、防火墙收敛为绿组、账号 27 自动续滚完成！
+        stub.blue_released.set()
+        if engine.blue_drain_worker:
+            engine.blue_drain_worker.join(5)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not stub.rollout_calls:
+            time.sleep(0.05)
+        self.assertEqual(stub.rollout_calls, ['a' * 32])
+        upstream_after = read_ingress_upstream(base.root / 'gate')
+        self.assertEqual(upstream_after['active_slot'], 'green')
+        self.assertIsNone(upstream_after['draining_slot'])
+        self.assertIsNone(upstream_after['draining_gateway_url'])
+        self.assertEqual(stub.firewall_updates[-1], ['gw-green', 'orch-green'])
+        self.assertIn(('destroy_slot', 'blue', 30), stub.events)
+
+    def test_pre_commit_green_verify_failure_rolls_back_zero_side_effects(self) -> None:
+        """绿组 serving/健康验收失败：销毁绿组、slot-resume 蓝组、abort-hold 入口、收敛防火墙，绝不触发离线 restore。"""
+        base, engine, stub = self._new_updater_base(fail_at='verify_slot_health')
+        submitted = engine.submit('install', base.request())
+        result = self._wait_terminal(engine, submitted['operation_id'])
+        self.assertEqual(result['phase'], 'failed')
+        self.assertFalse(stub.env_committed)
+        self.assertNotIn('offline_restore_called', [e[0] for e in stub.events])
+        self.assertIn(('destroy_slot', 'green', 5), stub.events)
+        self.assertIn(('slot_request', 'blue', 'gateway', '/admin/runtime/system-update/slot-resume', {}), stub.events)
+        self.assertIn(('slot_request', 'blue', 'orchestrator', '/internal/slot-resume', {}), stub.events)
+        self.assertIn(('ingress_request', '/_ingress/abort-hold', {}), stub.events)
+        self.assertEqual(stub.firewall_updates[-1], ['gw-blue', 'orch-blue'])
+
+    def test_post_release_started_failure_never_rolls_back_and_marks_reconcile(self) -> None:
+        """跨过 `release_started=True` 提交点后异常：严禁回滚或恢复快照，必须进入 `reconcile`。"""
+        base, engine, stub = self._new_updater_base(fail_at='after_release_switch')
+        submitted = engine.submit('install', base.request())
+        result = self._wait_terminal(engine, submitted['operation_id'])
+        self.assertEqual(result['phase'], 'reconcile')
+        self.assertTrue(stub.env_committed)
+        self.assertNotIn('offline_restore_called', [e[0] for e in stub.events])
+
+    def test_ledger_drift_after_online_backup_falls_back_to_offline_path(self) -> None:
+        """在线热备后检测到迁移台账变化时，无缝转入既有离线路径并完成升级。"""
+        base, engine, stub = self._new_updater_base(fallback_after_backup=True, local_account_id=0)
+        submitted = engine.submit('install', base.request())
+        result = self._wait_terminal(engine, submitted['operation_id'])
+        self.assertEqual(result['phase'], 'succeeded')
+        self.assertIn(('zero_ddl_migrations_ok', 'online-backup'), stub.events)
+        self.assertNotIn('prepare_standby_slot', [e[0] for e in stub.events])
+
+    def test_zero_ddl_and_long_task_predicates_and_ingress_protection(self) -> None:
+        """核验零 DDL 判定、编排长任务拦截（不拦网关 API）、镜像标签校验与 `ingress` 镜像保护。"""
+        self.assertTrue(supports_bluegreen_images(
+            {'vibebench.control-bluegreen': '1'}, {'vibebench.control-bluegreen': '1'}
+        ))
+        self.assertFalse(supports_bluegreen_images({}, {'vibebench.control-bluegreen': '1'}))
+        self.assertFalse(orchestrator_has_long_tasks({'gate': {'control_active': 0, 'activities': []}, 'environments': []}))
+        self.assertTrue(orchestrator_has_long_tasks({'gate': {'control_active': 1, 'activities': ['job:cli:1']}, 'environments': []}))
+        self.assertTrue(_managed_control({'vibebench.product': 'v3', 'vibebench.role': 'ingress'}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            _init_migrated_sqlite(data / 'bench/db.sqlite', [('0001_init', 1, 'a' * 64)])
+            _init_migrated_sqlite(data / 'gateway/gateway.sqlite', [('0001_gw', 1, 'b' * 64)])
+            rel = {
+                'schema_version': 2,
+                'data_compatibility': {'bench': {'contract': 6}, 'gateway': {'contract': 32}},
+            }
+            op = {'action': 'install', 'original': {'release': rel}}
+            sel = {'release': rel}
+            matching_plan = {
+                'databases': {
+                    'bench': {'steps': [{'id': '0001_init', 'version': 1, 'checksum': 'a' * 64}]},
+                    'gateway': {'steps': [{'id': '0001_gw', 'version': 1, 'checksum': 'b' * 64}]},
+                }
+            }
+            extra_ddl_plan = {
+                'databases': {
+                    'bench': {'steps': [
+                        {'id': '0001_init', 'version': 1, 'checksum': 'a' * 64},
+                        {'id': '0002_new_col', 'version': 2, 'checksum': 'c' * 64},
+                    ]},
+                    'gateway': {'steps': [{'id': '0001_gw', 'version': 1, 'checksum': 'b' * 64}]},
+                }
+            }
+            self.assertTrue(zero_ddl_migrations_required(data, op, sel, matching_plan))
+            self.assertFalse(zero_ddl_migrations_required(data, op, sel, extra_ddl_plan))
+
+    def test_schema2_same_protocol_refresh_updates_templates_and_supports_recover(self) -> None:
+        """`upgrade_system_updater.py` 支持 schema 2 同协议源码/模板/`policy.json` 摘要原子刷新与 `--recover` 回滚。"""
+        base = upgrade_tests.UpdaterUpgradeTests()
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        # 将底座策略指向 source/ 内的真实 compose 模板并置于 schema_version == 2。
+        compose_src = base.root / 'source/deploy/v3/compose.yml'
+        override_src = base.root / 'source/deploy/v3/compose-updates.yml'
+        original_override = override_src.read_bytes()
+        policy_v2 = {
+            **base.policy,
+            'schema_version': 2,
+            'compose_file': str(compose_src),
+            'compose_file_sha256': hashlib.sha256(compose_src.read_bytes()).hexdigest(),
+            'override_file': str(override_src),
+            'override_file_sha256': hashlib.sha256(original_override).hexdigest(),
+        }
+        atomic_json(base.root / 'policy.json', policy_v2)
+
+        # 修改候选源码中的 compose-updates.yml 与 system_update_bluegreen.py，验证同协议刷新生效且保留 catalog。
+        cand_override = base.source_root / 'deploy/v3/compose-updates.yml'
+        new_override_text = cand_override.read_text() + '\n# 合成蓝绿模板同协议刷新标记\n'
+        atomic_text(cand_override, new_override_text)
+        expected_override_sha = hashlib.sha256(new_override_text.encode()).hexdigest()
+
+        preview = base.apply(False)
+        self.assertEqual(preview['status'], 'planned')
+        self.assertEqual(preview['from_protocol'], 2)
+        self.assertEqual(preview['to_protocol'], 2)
+
+        upgraded = base.apply(True)
+        self.assertEqual(upgraded['status'], 'upgraded')
+        refreshed_policy = json.loads((base.root / 'policy.json').read_text())
+        self.assertEqual(refreshed_policy['schema_version'], 2)
+        self.assertEqual(refreshed_policy['override_file_sha256'], expected_override_sha)
+        refreshed_state = json.loads((base.root / 'state.json').read_text())
+        self.assertEqual(refreshed_state['catalog'], base.state['catalog'])
+
+        # 再次运行无差异时返回 already-current。
+        self.assertEqual(base.apply(False)['status'], 'already-current')
+
+        # 模拟中断/待核验后的 --recover：能够精确还原 schema 2 原模板与原 policy 摘要。
+        op_id = upgraded['operation_id']
+        journal_path = base.root / 'updater-upgrades' / op_id / 'upgrade.json'
+        journal = json.loads(journal_path.read_text())
+        journal['state'] = 'needs-verification'
+        atomic_json(journal_path, journal)
+        recovered = recover_upgrade(
+            base.root / 'policy.json',
+            'synthetic-updater.service',
+            op_id,
+            apply=True,
+            control=base.control,
+            probe=base.probe,
+        )
+        self.assertEqual(recovered['status'], 'recovered')
+        self.assertEqual(json.loads((base.root / 'policy.json').read_text()), policy_v2)
+        self.assertEqual(override_src.read_bytes(), original_override)
+
+    def test_isolated_source_files_import_bluegreen_module(self) -> None:
+        """固定 `SOURCE_FILES` 独立目录经 `python -I` 可冷加载 `system_update_bluegreen` 零缺漏。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            isolated = Path(tmp) / 'source'
+            for name in SOURCE_FILES:
+                target = isolated / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(source_path(REPO, name).read_bytes())
+            script = (
+                "import importlib, sys; from pathlib import Path; "
+                "src = Path(sys.argv[1]); sys.path.insert(0, str(src / 'deploy/v3')); "
+                "assert sys.flags.isolated; "
+                "mod = importlib.import_module('system_update_bluegreen'); "
+                "assert Path(mod.__file__).is_relative_to(src)"
+            )
+            res = subprocess.run([sys.executable, '-I', '-c', script, str(isolated)],
+                                 capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_p0_03_post_commit_crash_recovers_forward_idempotently(self) -> None:
+        """P0-03 回归：提交点后切流异常落入 reconcile，使用真实 `reconcile_bluegreen_commit` 幂等前向收口，
+        且 `resume()` 在存在未完成恢复操作时绝不并发启动旧槽排空线程。"""
+        base, engine, stub = self._new_updater_base(fail_at='after_release_switch', local_account_id=0)
+        submitted = engine.submit('install', base.request())
+        reconcile_op = self._wait_terminal(engine, submitted['operation_id'])
+        self.assertEqual(reconcile_op['phase'], 'reconcile')
+
+        # 模拟重启前 ingress 尚未切向绿槽、门禁记录已登记 draining_slot='blue'，验证 resume() 不并发启动蓝组排空。
+        self.assertIsNone(engine.blue_drain_worker)
+        restarted = base.new_engine(base.policy, stub)
+        self.addCleanup(lambda: (restarted.blue_drain_stop.set(), restarted.blue_drain_worker.join(5) if restarted.blue_drain_worker else None))
+        stub.fail_at = None
+        target_img_id = 'sha256:' + '9' * 64
+        stub.verify_images = lambda sel: {'control': {'Id': target_img_id}}
+        orig_slot_controls = stub.slot_controls
+
+        def controls_with_image(slot=None, *, require_both=True):
+            res = orig_slot_controls(slot, require_both=require_both)
+            for item in res.values():
+                item['Image'] = target_img_id
+            return res
+
+        stub.slot_controls = controls_with_image
+        stub.reconcile_bluegreen_commit = lambda op, sel: reconcile_bluegreen_commit(stub, op, sel)
+        with patch.object(restarted, '_recover') as mock_recover:
+            restarted.resume()
+            if restarted.worker:
+                restarted.worker.join(5)
+            mock_recover.assert_called_once()
+        self.assertIsNone(restarted.blue_drain_worker, '存在未完成恢复操作时 resume() 严禁并发启动旧槽排空线程')
+
+        # 真实调用 reconcile_bluegreen_commit 完成前向切流、持久排空、后台激活及旧槽退场！
+        engine._recover(engine._operation(submitted['operation_id']))
+        done = engine.operation(submitted['operation_id'])
+        self.assertEqual(done['phase'], 'succeeded')
+        self.assertNotIn('offline_restore_called', [e[0] for e in stub.events])
+        if engine.blue_drain_worker:
+            engine.blue_drain_worker.join(5)
+        self.assertIn(('destroy_slot', 'blue', 30), stub.events)
+
+    def test_p1_07_top_level_long_task_snapshot_and_strict_quiesce_proof(self) -> None:
+        """P1-07 回归：识别顶层 `control_active`/`activities`（与 `runtime_snapshot` 实际结构一致），且未确认静止时绝不静默放行后台激活。"""
+        self.assertFalse(orchestrator_has_long_tasks({'control_active': 0, 'activities': [], 'environments': []}))
+        self.assertTrue(orchestrator_has_long_tasks({'control_active': 1, 'activities': [], 'environments': []}))
+        self.assertTrue(orchestrator_has_long_tasks({'control_active': 0, 'activities': ['job:cli:abc'], 'environments': []}))
+
+        class _BusyBlueBackend:
+            def slot_controls(self, slot, require_both=False):
+                return {'orchestrator': {'Id': 'orch-blue', 'State': {'Running': True}}}
+
+            def slot_request(self, slot, role, path, body=None, timeout=2.0):
+                return {'ready': True, 'stage': 'active', 'control_active': 2, 'draining': True}
+
+        with self.assertRaisesRegex(RuntimeError, '尚未确认静止'):
+            wait_source_orchestrator_quiesced(_BusyBlueBackend(), 'blue', timeout=0.25, poll_interval=0.05)
+
+    def test_p1_01_adopt_bluegreen_and_topology_aware_offline_startup(self) -> None:
+        """P1-01 回归：`adopt_bluegreen` 完成首次单槽到 `ingress + blue` 接管，且已接管部署走离线切换/恢复时不启动冲突的旧 `gateway`。"""
+        base = upgrade_tests.UpdaterUpgradeTests()
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        policy_v2 = {**base.policy, 'schema_version': 2}
+        atomic_json(base.root / 'policy.json', policy_v2)
+        calls: list[tuple] = []
+
+        class _AdoptBackend:
+            fail_wait = False
+
+            def __init__(self, policy):
+                self.policy = policy
+                self.gate = Path(policy['state_root']) / 'gate'
+
+            def active_slot(self):
+                return None
+
+            def ingress_container(self):
+                return None
+
+            def controls(self, require_both=False):
+                return {
+                    'gateway': {'Id': 'legacy-gw', 'Config': {'Labels': {'vibebench.role': 'gateway'}}},
+                    'orchestrator': {'Id': 'legacy-orch', 'Config': {'Labels': {'vibebench.role': 'orchestrator'}}},
+                }
+
+            def verify_images(self, selection):
+                return {'control': {'Config': {'Labels': {'vibebench.control-bluegreen': '1'}}}}
+
+            def _stop_controls(self):
+                calls.append(('stop_legacy',))
+
+            def _compose(self, *args):
+                calls.append(('compose', args))
+
+            def wait_standby_ready(self, slot, deadline):
+                calls.append(('wait_ready', slot))
+                if self.fail_wait:
+                    raise TimeoutError('合成首次接管启动超时')
+
+            def ingress_request(self, path, body=None, timeout=10.0):
+                calls.append(('ingress', path, body))
+                return {'active_upstream': 'http://gateway-blue:5674'}
+
+            def slot_controls(self, slot, require_both=True):
+                return {'gateway': {'Id': 'gw-blue'}, 'orchestrator': {'Id': 'orch-blue'}}
+
+            def refresh_account_firewall(self, containers):
+                calls.append(('firewall', sorted(c['Id'] for c in containers)))
+
+            def destroy_slot(self, slot, *, graceful_seconds=5):
+                calls.append(('destroy_slot', slot))
+
+            def remove_containers(self, ids):
+                calls.append(('remove_containers', sorted(ids)))
+
+            def start_containers(self, ids):
+                calls.append(('start_containers', sorted(ids)))
+
+        preview = adopt_bluegreen(base.root / 'policy.json', apply=False, backend_type=_AdoptBackend)
+        self.assertEqual(preview['status'], 'adopt-planned')
+        self.assertEqual(calls, [])
+
+        # 失败回滚路径：移除半拉起蓝槽、删去新路由并重新拉起原单槽控制容器。
+        _AdoptBackend.fail_wait = True
+        with self.assertRaises(TimeoutError):
+            adopt_bluegreen(base.root / 'policy.json', apply=True, backend_type=_AdoptBackend)
+        self.assertIsNone(read_ingress_upstream(base.root / 'gate'))
+        self.assertIn(('destroy_slot', 'blue'), calls)
+        self.assertIn(('start_containers', ['legacy-gw', 'legacy-orch']), calls)
+        calls.clear()
+        _AdoptBackend.fail_wait = False
+
+        # 成功接管路径：验收通过后精确清理已停机的旧单槽容器。
+        adopted = adopt_bluegreen(base.root / 'policy.json', apply=True, backend_type=_AdoptBackend)
+        self.assertEqual(adopted['status'], 'adopted')
+        self.assertEqual(read_ingress_upstream(base.root / 'gate')['active_slot'], 'blue')
+        self.assertIn(('compose', ('--profile', 'bluegreen', 'up', '-d', '--no-deps', 'ingress', 'gateway-blue', 'orchestrator-blue')), calls)
+        self.assertIn(('firewall', ['gw-blue', 'orch-blue']), calls)
+        self.assertIn(('remove_containers', ['legacy-gw', 'legacy-orch']), calls)
+
+        # 验证已接管部署的 HostDeployment._start_controls_for_topology() 绝不拉起冲突的旧 gateway。
+        host = HostDeployment(policy_v2)
+        compose_invocations: list[tuple] = []
+        with patch.object(host, 'active_slot', return_value='green'), \
+             patch.object(host, '_compose', side_effect=lambda *a: compose_invocations.append(a)):
+            host._start_controls_for_topology()
+        self.assertEqual(
+            compose_invocations,
+            [('--profile', 'bluegreen', 'up', '-d', '--no-deps', 'ingress', 'gateway-green', 'orchestrator-green')],
+        )
+
+
+if __name__ == '__main__':
+    unittest.main()

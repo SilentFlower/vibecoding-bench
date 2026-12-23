@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sender-protocol",
+    "crates/account-sender",
+]
+
+[patch.crates-io]
+rustls = { path = "../gateway/craftls/rustls" }
+hyper = { path = "../gateway/vendor/hyper-1.9.0" }
+reqwest = { path = "../gateway/vendor/reqwest-0.12.4" }

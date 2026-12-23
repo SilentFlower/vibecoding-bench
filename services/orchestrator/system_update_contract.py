@@ -18,6 +18,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from runtime_files import directory_fd
 from runtime_names import matches_image_reference
+from tui_kernel_json import MANIFEST_LIMIT, strict_json
 
 REPOSITORY = 'SilentFlower/vibecoding-bench'
 DOWNLOAD_ROOT = f'https://github.com/{REPOSITORY}/releases/download'
@@ -29,7 +30,6 @@ ASSET_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 DEPLOYMENT_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,35}')
 ROLES = ('control', 'account')
 PROTOCOL = 1
-MANIFEST_LIMIT = 131072
 INDEX_LIMIT = 262144
 MAX_BUNDLE_BYTES = 16 * 1024 ** 3
 TERMINAL = {'succeeded', 'succeeded_cleanup_pending', 'failed', 'restored', 'cancelled'}
@@ -38,33 +38,6 @@ PROJECT_LIBRARY_FINGERPRINT = 'vibebench.project-library-fingerprint'
 PROJECT_LIBRARY_RECEIPT_LIMIT = 128 * 1024
 _PROJECT_LIBRARY_DOCUMENT_LIMIT = 4 * 1024 * 1024
 _PROJECT_LIBRARY_KEY = re.compile(r'[a-z][a-z0-9-]{0,79}')
-
-
-def strict_json(raw: bytes, limit: int = MANIFEST_LIMIT) -> dict:
-    """解码完整、有界且字段唯一的 JSON 对象。
-
-    :param raw: 完整原字节。
-    :param limit: 原字节上限。
-    :return: 对象；重复字段、非法数值或类型抛出 ValueError。
-    """
-    def unique(items):
-        value = dict(items)
-        if len(value) != len(items):
-            raise ValueError('更新合同包含重复字段')
-        return value
-
-    def invalid_number(value):
-        raise ValueError('更新合同包含非法数值')
-
-    if not isinstance(raw, bytes) or len(raw) > limit:
-        raise ValueError('更新合同超过大小限制')
-    try:
-        value = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_number)
-    except (UnicodeError, RecursionError, json.JSONDecodeError) as error:
-        raise ValueError('更新合同不是完整 JSON') from error
-    if not isinstance(value, dict):
-        raise ValueError('更新合同必须为对象')
-    return value
 
 
 def safe_read(path: Path, limit: int = MANIFEST_LIMIT, *, private: bool = False) -> bytes:

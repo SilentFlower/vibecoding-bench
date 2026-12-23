@@ -1049,6 +1049,189 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.apply(17, '1.6.1-v2')
         self.assert_preset(17, '1.6.1-v2')
 
+    def _seed_running_161_v2(self, account: int, tag: str) -> tuple[str, Mock]:
+        """在当前账号落盘一个自定义修订的 1.6.1-v2 候选与运行中发送器配置，供双监督器热切测试。"""
+        row = self.rows[account]
+        root = self.runtime._root(row)
+        sender_dir = root / 'runtime/sender'
+        pkg = self.root / f'pkg-161-{account}-{tag}'
+        pkg.mkdir(parents=True, exist_ok=True)
+        for name, content in {
+            '__init__.py': b'',
+            'adapter.py': f'TAG = {tag!r}\n'.encode(),
+            'interactive.py': b'SOURCE = "1.6.1"\n',
+            'storage.py': b'STORAGE = 2\n',
+            'tui_catalog.py': b'CATALOG = 2\n',
+            'tui_supervisor.py': b'SUPERVISOR = 2\n',
+            'adapter.json': b'{"backend":"agy_tui","source_version":"1.6.1"}\n',
+        }.items():
+            (pkg / name).write_bytes(content)
+        sender_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+        identifier = stage(pkg, sender_dir)
+        metadata = candidate_receipt(root, identifier, verify=True)
+        options = configured_paths({'max_workers': 2, 'memory_mib': 768}, identifier, metadata, self.labels)
+        self.runtime._write_sender_config(row, {
+            'binding': {
+                'account_id': account,
+                'environment_id': row['environment_id'],
+                'generation': row['generation'],
+                'release_id': self.labels['vibebench.release'],
+                'endpoint': 'http://127.0.0.1:8091',
+                'secret': 'synthetic-service-secret-32-bytes',
+            },
+            'proxy_url': 'http://127.0.0.1:9',
+            'allowed_origin': 'https://cloudcode-pa.googleapis.com',
+            'agy': options,
+        })
+        self.runtime._update(row, sender_container_id=f'sender-cid-{account}')
+        self.rows[account] = lookup_environment(self.runtime, row['environment_id'])
+        sender_container = Mock()
+        sender_container.status = 'running'
+        sender_container.image = self.docker.images.get.return_value
+        sender_container.exec_run.return_value = SimpleNamespace(exit_code=0, output=b'')
+        return identifier, sender_container
+
+    def test_hot_switch_busy_v2_account_skips_lease_and_restart_and_rolls_back_on_reload_failure(self) -> None:
+        """双监督器热切核实测：忙碌账号零租约/零重启热切成功；reload 失败时 CAS 还原配置并保留待切；满容保留待切；旧发送器自动回退。@return 无。"""
+        if self.image_name:
+            self.skipTest('使用合成发送器状态响应验证双监督器热切协议')
+        base_rev, sender_container = self._seed_running_161_v2(17, 'old-v2')
+        target_rev = PRESET_KERNELS['1.6.1-v2']
+        self.active[17] = 2  # 账号处于忙碌态
+
+        # 1. agy_hot_switch_protocol == 1：忙碌态热切零租约、零 sender.restart，显式经 /internal/agy/reload 完成切换。
+        live_status = {
+            'environment_id': self.rows[17]['environment_id'],
+            'generation': self.rows[17]['generation'],
+            'active': 2,
+            'evidence_ok': True,
+            'agy': {
+                'state': 'ready',
+                'agy_hot_switch_protocol': 1,
+                'loaded_adapter_revision': base_rev,
+                'selected_adapter_revision': base_rev,
+                'draining_controllers': 0,
+                'draining_active': 0,
+                'draining_revisions': [],
+                'max_draining_controllers': 2,
+                'active': 2,
+            },
+        }
+        reload_calls: list[str] = []
+
+        def fake_reload(row, rev, *, timeout=20):
+            reload_calls.append(rev)
+            return {'reloaded': True, 'loaded_adapter_revision': rev, 'draining_controllers': 1, 'draining_active': 2}
+
+        self.gateway._request.reset_mock()
+        with (patch('account_isolation.role_container', return_value=sender_container),
+              patch.object(self.runtime, '_sender_status', return_value=live_status),
+              patch.object(self.runtime, '_sender_agy_reload', side_effect=fake_reload)):
+            read_before = self.read(17)
+            self.assertTrue(read_before['hot_switch_supported'])
+            selected = self.apply(17, '1.6.1-v2')
+        self.assertEqual([target_rev], reload_calls)
+        self.assertIsNone(selected['pending'])
+        self.assertIsNone(selected['error'])
+        self.assertEqual('1.6.1-v2', selected['current']['preset'])
+        self.assertEqual(target_rev, self.runtime.read_sender_configuration(self.rows[17])['agy']['adapter_revision'])
+        # 严格零网关租约、零 sender.restart。
+        self.gateway._request.assert_not_called()
+        sender_container.restart.assert_not_called()
+
+        # 2. reload 握手失败时必须按原配置 CAS 写回并确认原控制器保活，且绝不删除待切记录。
+        rev_c, sender_c = self._seed_running_161_v2(18, 'old-v2-18')
+        self.active[18] = 1
+        status_18 = {
+            'environment_id': self.rows[18]['environment_id'],
+            'generation': self.rows[18]['generation'],
+            'active': 1,
+            'evidence_ok': True,
+            'agy': {
+                'state': 'ready',
+                'agy_hot_switch_protocol': 1,
+                'loaded_adapter_revision': rev_c,
+                'selected_adapter_revision': rev_c,
+                'draining_controllers': 0,
+                'draining_active': 0,
+                'draining_revisions': [],
+                'max_draining_controllers': 2,
+                'active': 1,
+            },
+        }
+        reload_18_calls: list[str] = []
+
+        def failing_reload(row, rev, *, timeout=20):
+            reload_18_calls.append(rev)
+            if rev == target_rev:
+                raise ValueError('AGY 内核热加载被拒绝 (503): supervisor_ready 超时')
+            return {'reloaded': True, 'loaded_adapter_revision': rev}
+
+        self.gateway._request.reset_mock()
+        with (patch('account_isolation.role_container', return_value=sender_c),
+              patch.object(self.runtime, '_sender_status', return_value=status_18),
+              patch.object(self.runtime, '_sender_agy_reload', side_effect=failing_reload)):
+            resp_fail = self.submit(18, '1.6.1-v2')
+            res = self.read(18)['selection']
+        self.assertEqual(409, resp_fail.status_code)
+        self.assertIn('supervisor_ready 超时', resp_fail.json()['detail'])
+        # 第一次调用目标修订失败后，立即回滚配置并确认原修订 rev_c 仍在运行。
+        self.assertEqual([target_rev, rev_c], reload_18_calls)
+        self.assertEqual(rev_c, self.runtime.read_sender_configuration(self.rows[18])['agy']['adapter_revision'])
+        self.assertIn('supervisor_ready 超时', res['error'])
+        self.assertEqual(rev_c, res['current']['kernel'])
+        self.assertIsNotNone(res['revision'], 'reload 失败后绝不能删除待切记录')
+        self.gateway._request.assert_not_called()
+
+        # 3. 排空监督器达到上限（draining_controllers == 2 且 active > draining_active）时保留待切不碰 sender.json。
+        rev_full, sender_full = self._seed_running_161_v2(18, 'full-drain-18')
+        # 清除上一步的错误记录以重新发起干净选择。
+        (self.runtime.data / 'agy-kernel-selections' / f"{self.rows[18]['environment_id']}.json").unlink(missing_ok=True)
+        full_status = {
+            **status_18,
+            'active': 3,
+            'agy': {
+                **status_18['agy'],
+                'loaded_adapter_revision': rev_full,
+                'selected_adapter_revision': rev_full,
+                'draining_controllers': 2,
+                'draining_active': 2,
+                'draining_revisions': ['1' * 64, '2' * 64],
+                'max_draining_controllers': 2,
+                'active': 3,
+            },
+        }
+        with (patch('account_isolation.role_container', return_value=sender_full),
+              patch.object(self.runtime, '_sender_status', return_value=full_status),
+              patch.object(self.runtime, '_sender_agy_reload') as reload_mock):
+            res_full = self.apply(18, '1.6.1-v2')
+        reload_mock.assert_not_called()
+        self.assertEqual('1.6.1-v2', res_full['pending'])
+        self.assertIsNone(res_full['error'])
+        self.assertEqual(rev_full, self.runtime.read_sender_configuration(self.rows[18])['agy']['adapter_revision'])
+
+        # 4. 旧发送器未声明 agy_hot_switch_protocol == 1 时自动退回既有 switch_lease 路径。
+        (self.runtime.data / 'agy-kernel-selections' / f"{self.rows[18]['environment_id']}.json").unlink(missing_ok=True)
+        legacy_status = {
+            **status_18,
+            'active': 0,
+            'agy': {'state': 'ready', 'active': 0},
+        }
+        self.active[18] = 0
+        self.gateway._request.reset_mock()
+        with (patch('account_isolation.role_container', return_value=sender_full),
+              patch.object(self.runtime, '_sender_status', return_value=legacy_status),
+              patch.object(self.runtime, '_running_sender_active', return_value=0)):
+            self.assertFalse(self.read(18)['hot_switch_supported'])
+            res_legacy = self.apply(18, '1.6.1-v2')
+        self.assertIsNone(res_legacy['pending'])
+        self.assertEqual('1.6.1-v2', res_legacy['current']['preset'])
+        # 确认确实走了网关排他租约路径。
+        lease_ops = [call.args[2]['operation'] for call in self.gateway._request.call_args_list if len(call.args) == 3]
+        self.assertIn('prepare', lease_ops)
+        self.assertIn('claim', lease_ops)
+        self.assertIn('release', lease_ops)
+
     def test_registration_outer_tar_keeps_padding_and_bounds_excess(self) -> None:
         """文件靠近 tar 记录末端时接受正常补齐，多余整条记录仍拒绝。@return 无。"""
         raw = b'x' * (tarfile.RECORDSIZE - tarfile.BLOCKSIZE)
@@ -1378,3 +1561,123 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.assertEqual(CANDIDATE_161_BINARY, paths['binary_path'])
         self.assertEqual(CANDIDATE_161_SHA256, paths['source_sha256'])
         self.assertEqual(422, self.submit(17, '1.5.20-v2').status_code)
+
+    def test_hot_switch_rollback_failure_is_not_swallowed_and_keeps_pending_when_loaded_kernel_mismatches(self) -> None:
+        """P1-05 回归：热切握手失败且回滚写回失败时严禁静默吞错；若 loaded_kernel != target 绝不能仅凭残留 sender.json 删除待切记录。"""
+        row = self.rows[17]
+        self.labels[CANDIDATE_161_LABEL] = 'agy_tui'
+        # 先确保账号处于 1.6.1-v2 并注册第二组模拟内核候选（模拟 A -> B 失败场景）。
+        target_a = PRESET_KERNELS['1.6.1-v2']
+        self.apply(17, '1.6.1-v2')
+        target_b = 'd' * 64
+        container = SimpleNamespace(id='cid-sender-p105', status='running')
+        self.runtime._update(row, sender_container_id=container.id)
+        self.runtime._write_sender_config(row, {
+            'binding': {
+                'account_id': row['gateway_account_id'],
+                'environment_id': row['environment_id'],
+                'generation': row['generation'],
+                'release_id': self.labels['vibebench.release'],
+            },
+            'agy': {
+                'backend': 'agy_tui',
+                'work_root': '/native/agy/kernels/' + target_a,
+                'module_root': '/run/v3/kernels/' + target_a,
+                'source_sha256': CANDIDATE_161_SHA256,
+                'binary_path': CANDIDATE_161_BINARY,
+            },
+        })
+        write_calls = {'n': 0}
+        orig_write = self.runtime._write_sender_config
+
+        def failing_rollback_write(r, cfg):
+            write_calls['n'] += 1
+            if write_calls['n'] == 2:
+                raise OSError('合成回滚写盘失败')
+            return orig_write(r, cfg)
+
+        from agy_kernel import activate as agy_activate
+        with patch.object(self.runtime, '_sender_status', return_value={
+                'agy_hot_switch_protocol': 1,
+                'agy': {'agy_hot_switch_protocol': 1, 'loaded_adapter_revision': target_a, 'draining_controllers': 0, 'max_draining_controllers': 2},
+            }), \
+             patch.object(self.runtime, '_sender_agy_reload', side_effect=RuntimeError('目标监督器握手超时')), \
+             patch.object(self.runtime, '_write_sender_config', side_effect=failing_rollback_write), \
+             patch('agy_kernel._probe_running', return_value=None), \
+             patch('agy_kernel._image_labels', return_value=self.labels), \
+             patch('agy_kernel._is_active_kernel', return_value=True), \
+             patch('agy_kernel.candidate_receipt', return_value={'backend': 'agy_tui', 'source_sha256': CANDIDATE_161_SHA256}), \
+             patch('agy_kernel.configured_paths', return_value={'backend': 'agy_tui', 'work_root': '/native/agy/kernels/' + target_b, 'module_root': '/run/v3/kernels/' + target_b, 'source_sha256': CANDIDATE_161_SHA256, 'binary_path': CANDIDATE_161_BINARY}), \
+             patch('agy_kernel.kernel_id', return_value=target_a):
+            with self.assertRaisesRegex(RuntimeError, '回滚未确认'):
+                agy_activate(
+                    self.runtime,
+                    row,
+                    {'expected_generation': row['generation'], 'expected_kernel': target_a, 'kernel': target_b},
+                    container,
+                    startup=True,
+                    hot=True,
+                )
+
+        # 验证 selection.reconcile：即使残留 sender.json 指向 target_161，只要 loaded_kernel != target_161 就绝不删除待切文件。
+        from agy_kernel_selection import reconcile as selection_reconcile, _path as pending_path
+        from account_update_identity import configured_release
+        p = pending_path(self.runtime, row)
+        old_kernel = 'c' * 64
+        target_161 = PRESET_KERNELS['1.6.1-v2']
+        atomic_json(p, {
+            'account_id': row['gateway_account_id'],
+            'generation': row['generation'],
+            'assignment_revision': 0,
+            'release': configured_release(self.runtime),
+            'expected_kernel': old_kernel,
+            'preset': '1.6.1-v2',
+            'revision': 'f' * 32,
+            'error': None,
+        })
+
+        def fake_dispatch(_r, action, payload):
+            if action == 'kernel-stage':
+                return {'ok': True}
+            if action == 'kernel-apply':
+                return {'error': 'AGY 内核热切失败且回滚未确认'}
+            raise AssertionError(action)
+
+        read_count = {'n': 0}
+
+        def counted_dispatch(_r, action, payload):
+            if action == 'kernel-read':
+                read_count['n'] += 1
+                # 第 2 次 kernel-read 模拟残留的 sender.json 仍指向 target_161，但 sender 实际 loaded_kernel 仍是 old_kernel！
+                return {
+                    'generation': row['generation'],
+                    'kernel': target_161 if read_count['n'] >= 2 else old_kernel,
+                    'hot_switch_supported': True,
+                    'loaded_kernel': old_kernel,
+                    'sender_running': True,
+                }
+            return fake_dispatch(_r, action, payload)
+
+        selection_reconcile(self.runtime, None, counted_dispatch)
+        self.assertTrue(p.exists(), 'loaded_kernel != target 时严禁删除待切记录把失败误判为成功')
+        saved = json.loads(p.read_text())
+        self.assertIn('回滚未确认', saved.get('error') or '')
+
+        # 第 2 轮后台重入（P1-05 残留回归）：清掉 error 模拟后台续办且残留 sender.json 已为 target_161，
+        # 无论 loaded_kernel 仍为 old_kernel 还是状态探测失败（sender_running=None），current==target 提前分支均不得误删待切文件！
+        for case_label, obs in (
+            ('loaded_mismatch', {'generation': row['generation'], 'kernel': target_161, 'hot_switch_supported': True, 'loaded_kernel': old_kernel, 'sender_running': True}),
+            ('probe_failed', {'generation': row['generation'], 'kernel': target_161, 'hot_switch_supported': True, 'loaded_kernel': None, 'sender_running': None}),
+        ):
+            atomic_json(p, {
+                'account_id': row['gateway_account_id'],
+                'generation': row['generation'],
+                'assignment_revision': 0,
+                'release': configured_release(self.runtime),
+                'expected_kernel': old_kernel,
+                'preset': '1.6.1-v2',
+                'revision': 'f' * 32,
+                'error': None,
+            })
+            selection_reconcile(self.runtime, None, lambda _r, act, _p, _obs=obs: _obs if act == 'kernel-read' else {'ok': True})
+            self.assertTrue(p.exists(), f'{case_label} 场景下后台重入绝不可误删待切记录')

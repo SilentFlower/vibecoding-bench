@@ -7,6 +7,7 @@ SOURCE_ROOTS = (
     ('deploy/v3', 'deploy/flower2api'),
     ('cc2api/web', 'apps/web'),
     ('cc2api', 'services/gateway'),
+    ('sender', 'services/sender'),
     ('orchestrator', 'services/orchestrator'),
     ('webui', 'apps/legacy-web'),
     ('project_library', 'resources/project-library'),

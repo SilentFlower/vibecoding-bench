@@ -258,7 +258,7 @@ pub(super) fn validate_hot_tui_snapshot_pair(
         return Ok(());
     }
     if !uses_credential_relay {
-        return snapshot.validate(now_ms);
+        return snapshot.validate(now_ms).map_err(AppError::from);
     }
     validate_tui_snapshot_structure(snapshot)?;
     if credential_relay.is_some_and(|relayed| {
@@ -897,9 +897,45 @@ pub(super) struct ToolRegistry {
     pub(super) turns: HashMap<String, ToolTurn>,
     pub(super) parked_side_queries: HashMap<String, ParkedSideQuery>,
     pub(super) replays: HashMap<String, Arc<ToolReplay>>,
+    /// 跨请求记忆：排空蓝组执行中的原 attempt 集合（有界 1024 条 / 600s TTL），
+    /// 确保绿组连续收到多次同文 503 重试时，对已在蓝组 `sending -> success` 成功的同一尝试始终禁止派生后继键双发。
+    pub(super) draining_watched_attempts: HashMap<String, Instant>,
 }
 
 impl ToolRegistry {
+    /// 登记排空蓝组正在处理的尝试 ID，并清理过期条目控制内存上限。
+    /// @param attempt 原回执 `attempt` 标识。@return 无。
+    pub(super) fn record_draining_attempt(&mut self, attempt: &str) {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(600);
+        self.draining_watched_attempts
+            .retain(|_, recorded| now.saturating_duration_since(*recorded) < ttl);
+        if self.draining_watched_attempts.len() >= 1024
+            && !self.draining_watched_attempts.contains_key(attempt)
+        {
+            if let Some(oldest) = self
+                .draining_watched_attempts
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(k, _)| k.clone())
+            {
+                self.draining_watched_attempts.remove(&oldest);
+            }
+        }
+        self.draining_watched_attempts
+            .insert(attempt.to_owned(), now);
+    }
+
+    /// 核验该 `attempt` 是否曾在排空蓝组观测过（有效期内返回 true）。
+    /// @param attempt 回执 `attempt` 标识。@return 是否命中跨请求防重记录。
+    pub(super) fn is_draining_attempt(&mut self, attempt: &str) -> bool {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(600);
+        self.draining_watched_attempts
+            .retain(|_, recorded| now.saturating_duration_since(*recorded) < ttl);
+        self.draining_watched_attempts.contains_key(attempt)
+    }
+
     pub(super) fn remove_replay(&mut self, key: &str, replay: &Arc<ToolReplay>) {
         if self
             .replays

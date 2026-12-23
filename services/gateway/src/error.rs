@@ -1,7 +1,5 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde_json::json;
-use tracing::error;
 
 /// 应用统一错误类型及其 HTTP 响应映射。
 #[derive(Clone, Debug, thiserror::Error)]
@@ -126,93 +124,88 @@ impl From<sqlx::Error> for AppError {
     }
 }
 
+impl From<sender_protocol::error::AppError> for AppError {
+    fn from(error: sender_protocol::error::AppError) -> Self {
+        use sender_protocol::error::AppError as P;
+        match error {
+            P::NotFound => Self::NotFound,
+            P::BadRequest(v) => Self::BadRequest(v),
+            P::TuiReceiptCompleted(v) => Self::TuiReceiptCompleted(v),
+            P::TuiReceiptChanged(v) => Self::TuiReceiptChanged(v),
+            P::TuiInputUnsupported => Self::TuiInputUnsupported,
+            P::TuiInput { status, code, message, detail } => Self::TuiInput { status, code, message, detail },
+            P::TuiSubagentCapacity => Self::TuiSubagentCapacity,
+            P::TuiSubagentAmbiguous => Self::TuiSubagentAmbiguous,
+            P::AgyInput { reason, message, field } => Self::AgyInput { reason, message, field },
+            P::AgyTuiSession { reason, message } => Self::AgyTuiSession { reason, message },
+            P::Conflict(v) => Self::Conflict(v),
+            P::Unauthorized => Self::Unauthorized,
+            P::TooManyRequests(v) => Self::TooManyRequests(v),
+            P::AgyUpstreamQuota => Self::AgyUpstreamQuota,
+            P::AgyProvider { status, canonical, message } => Self::AgyProvider { status, canonical, message },
+            P::AgyControl(s) => Self::AgyControl(s),
+            P::AgyCredentialRefreshFailed => Self::AgyCredentialRefreshFailed,
+            P::AgyCredentialRefreshTimeout => Self::AgyCredentialRefreshTimeout,
+            P::AgyAttachmentStalled => Self::AgyAttachmentStalled,
+            P::AgyToolTurnFailed => Self::AgyToolTurnFailed,
+            P::AgyToolTurnMissing => Self::AgyToolTurnMissing,
+            P::AgyToolReplayUnavailable => Self::AgyToolReplayUnavailable,
+            P::AgyToolResponseExpired => Self::AgyToolResponseExpired,
+            P::AgyToolContinuationTerminal { request_id, reason } => Self::AgyToolContinuationTerminal { request_id, reason },
+            P::AdmissionLimited { retry_after } => Self::AdmissionLimited { retry_after },
+            P::TuiProviderBackoff { retry_after } => Self::TuiProviderBackoff { retry_after },
+            P::SchedulingConflict => Self::SchedulingConflict,
+            P::BadGateway(v) => Self::BadGateway(v),
+            P::ServiceUnavailable(v) => Self::ServiceUnavailable(v),
+            P::TuiSenderUnavailable(v) => Self::TuiSenderUnavailable(v),
+            P::PermanentCredential(v) => Self::PermanentCredential(v),
+            P::Internal(v) => Self::Internal(v),
+        }
+    }
+}
+
+impl From<AppError> for sender_protocol::error::AppError {
+    fn from(error: AppError) -> Self {
+        use sender_protocol::error::AppError as P;
+        match error {
+            AppError::NotFound => P::NotFound,
+            AppError::BadRequest(v) => P::BadRequest(v),
+            AppError::TuiReceiptCompleted(v) => P::TuiReceiptCompleted(v),
+            AppError::TuiReceiptChanged(v) => P::TuiReceiptChanged(v),
+            AppError::TuiInputUnsupported => P::TuiInputUnsupported,
+            AppError::TuiInput { status, code, message, detail } => P::TuiInput { status, code, message, detail },
+            AppError::TuiSubagentCapacity => P::TuiSubagentCapacity,
+            AppError::TuiSubagentAmbiguous => P::TuiSubagentAmbiguous,
+            AppError::AgyInput { reason, message, field } => P::AgyInput { reason, message, field },
+            AppError::AgyTuiSession { reason, message } => P::AgyTuiSession { reason, message },
+            AppError::Conflict(v) => P::Conflict(v),
+            AppError::Unauthorized => P::Unauthorized,
+            AppError::TooManyRequests(v) => P::TooManyRequests(v),
+            AppError::AgyUpstreamQuota => P::AgyUpstreamQuota,
+            AppError::AgyProvider { status, canonical, message } => P::AgyProvider { status, canonical, message },
+            AppError::AgyControl(s) => P::AgyControl(s),
+            AppError::AgyCredentialRefreshFailed => P::AgyCredentialRefreshFailed,
+            AppError::AgyCredentialRefreshTimeout => P::AgyCredentialRefreshTimeout,
+            AppError::AgyAttachmentStalled => P::AgyAttachmentStalled,
+            AppError::AgyToolTurnFailed => P::AgyToolTurnFailed,
+            AppError::AgyToolTurnMissing => P::AgyToolTurnMissing,
+            AppError::AgyToolReplayUnavailable => P::AgyToolReplayUnavailable,
+            AppError::AgyToolResponseExpired => P::AgyToolResponseExpired,
+            AppError::AgyToolContinuationTerminal { request_id, reason } => P::AgyToolContinuationTerminal { request_id, reason },
+            AppError::AdmissionLimited { retry_after } => P::AdmissionLimited { retry_after },
+            AppError::TuiProviderBackoff { retry_after } => P::TuiProviderBackoff { retry_after },
+            AppError::SchedulingConflict => P::SchedulingConflict,
+            AppError::BadGateway(v) => P::BadGateway(v),
+            AppError::ServiceUnavailable(v) => P::ServiceUnavailable(v),
+            AppError::TuiSenderUnavailable(v) => P::TuiSenderUnavailable(v),
+            AppError::PermanentCredential(v) => P::PermanentCredential(v),
+            AppError::Internal(v) => P::Internal(v),
+        }
+    }
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        if let Self::TuiInput {
-            status,
-            code,
-            message,
-            ..
-        } = self
-        {
-            return (
-                status,
-                axum::Json(json!({"type":"error","error":{
-                    "type":"invalid_request_error","code":code,"message":message
-                }})),
-            )
-                .into_response();
-        }
-        if let Self::TuiProviderBackoff { retry_after } = &self {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                [("retry-after", retry_after.to_string())],
-                axum::Json(json!({"type":"error","error":{"type":"rate_limit_error","message":self.to_string()}})),
-            ).into_response();
-        }
-        if let AppError::AdmissionLimited { retry_after } = &self {
-            return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", retry_after.to_string())], axum::Json(json!({"type":"error","error":{"type":"rate_limit_error","message":"本地准入容量不足或等待超时，请稍后重试"}}))).into_response();
-        }
-        if matches!(&self, AppError::TuiSubagentCapacity) {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [("retry-after", "1")],
-                axum::Json(json!({"type":"error","error":{
-                    "type":"api_error", "code":"tui_subagent_capacity", "message":self.to_string()
-                }})),
-            )
-                .into_response();
-        }
-        if matches!(&self, AppError::TuiSubagentAmbiguous) {
-            return (
-                StatusCode::CONFLICT,
-                axum::Json(json!({"type":"error","error":{
-                    "type":"invalid_request_error", "code":"tui_subagent_ambiguous", "message":self.to_string()
-                }})),
-            ).into_response();
-        }
-
-        let (status, msg) = match &self {
-            AppError::NotFound => (StatusCode::NOT_FOUND, "not found"),
-            AppError::BadRequest(_) | AppError::AgyInput { .. } => (StatusCode::BAD_REQUEST, ""),
-            AppError::TuiInputUnsupported => (StatusCode::UNPROCESSABLE_ENTITY, ""),
-            AppError::TuiInput { .. }
-            | AppError::TuiSubagentCapacity
-            | AppError::TuiSubagentAmbiguous => unreachable!(),
-            AppError::Conflict(_)
-            | AppError::TuiReceiptCompleted(_)
-            | AppError::TuiReceiptChanged(_)
-            | AppError::AgyTuiSession { .. } => (StatusCode::CONFLICT, ""),
-            AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
-            AppError::AdmissionLimited { .. } | AppError::TuiProviderBackoff { .. } => {
-                unreachable!()
-            }
-            AppError::SchedulingConflict => {
-                (StatusCode::SERVICE_UNAVAILABLE, "会话绑定已更新，请重试")
-            }
-            AppError::TooManyRequests(_) | AppError::AgyUpstreamQuota => {
-                (StatusCode::TOO_MANY_REQUESTS, "")
-            }
-            AppError::BadGateway(_)
-            | AppError::AgyToolTurnFailed
-            | AppError::AgyAttachmentStalled => (StatusCode::BAD_GATEWAY, ""),
-            AppError::AgyControl(status) | AppError::AgyProvider { status, .. } => (*status, ""),
-            AppError::AgyToolResponseExpired => (StatusCode::GONE, ""),
-            AppError::AgyToolContinuationTerminal { .. } => (StatusCode::CONFLICT, ""),
-            AppError::ServiceUnavailable(_)
-            | AppError::TuiSenderUnavailable(_)
-            | AppError::AgyToolTurnMissing
-            | AppError::AgyToolReplayUnavailable
-            | AppError::AgyCredentialRefreshFailed
-            | AppError::AgyCredentialRefreshTimeout => (StatusCode::SERVICE_UNAVAILABLE, ""),
-            AppError::PermanentCredential(_) => (StatusCode::SERVICE_UNAVAILABLE, ""),
-            AppError::Internal(detail) => {
-                error!("internal error: {}", detail);
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal error")
-            }
-        };
-        let body =
-            json!({"error": if msg.is_empty() { self.to_string() } else { msg.to_string() }});
-        (status, axum::Json(body)).into_response()
+        sender_protocol::error::AppError::from(self).into_response()
     }
 }

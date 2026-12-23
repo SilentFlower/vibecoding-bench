@@ -134,6 +134,12 @@ impl PrimePollerService {
 
     /// 单次扫描:判断当前本地时间是否命中触发点,命中则执行一轮预热。
     async fn check_once(&self, last_fired: &mut Option<(NaiveDate, u32)>) {
+        if crate::service::slot_lifecycle::is_slot_draining()
+            || crate::service::slot_lifecycle::current_stage()
+                != crate::service::slot_lifecycle::SlotStage::Active
+        {
+            return;
+        }
         // 使用服务器本地时间(chrono::Local)。部署时需要确保容器 TZ 正确,
         // 否则 4/5/6 点会错位到 UTC 对应小时。
         let now = chrono::Local::now();
@@ -443,9 +449,9 @@ impl PrimePollerService {
         model: &str,
         ) -> PrimeOutcome {
         let mut cutover = system_update::InferenceCutover::subscribe();
-        let _update_activity = match system_update::admission() {
-            Ok(activity) => activity,
-            Err(_) => {
+        let _update_activity = match system_update::background_admission() {
+            Ok(Some(activity)) => activity,
+            _ => {
                 return PrimeOutcome {
                     success: false,
                     error_message: "平台维护中，预热等待下次计划".into(),

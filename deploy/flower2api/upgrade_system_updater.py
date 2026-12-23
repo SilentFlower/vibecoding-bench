@@ -19,8 +19,10 @@ from install_system_updater import REPO, SOURCE_FILES
 from source_layout import source_path
 from runtime_files import atomic_json, atomic_text, directory_fd
 from storage_maintenance import acquire_storage_lock
+from system_update_bluegreen import CONTROL_BLUEGREEN_LABEL, write_ingress_upstream
 from system_update_contract import MANIFEST_LIMIT, safe_read, strict_json
-from system_update_gate import read_gate
+from system_update_gate import read_gate, read_ingress_upstream
+from system_update_host import HostDeployment
 from system_update_connection import UnixUpdateConnection
 from system_updater import STATE_LIMIT, SystemUpdater, validate_policy
 
@@ -96,10 +98,33 @@ def _service_owner(root: Path, service: str, control) -> None:
         raise ValueError('systemd 服务与本部署固定执行器归属不符')
 
 
-def _target_state(state: dict) -> dict:
+def _target_policy_from_digests(policy: dict, root: Path, digests: dict[str, str]) -> dict:
+    """按最新固定源码模板摘要生成目标策略；仅更新指向本底座 `source/` 的模板摘要。
+
+    :param policy: 原策略对象。
+    :param root: 固定底座安装根。
+    :param digests: `SOURCE_FILES` 对应的目标 SHA256 映射。
+    :return: 升级或同协议刷新后的目标策略对象。
+    """
+    target = {**policy, 'schema_version': 2}
+    if target.get('compose_file') == str(root / 'source/deploy/v3/compose.yml') and 'deploy/v3/compose.yml' in digests:
+        target['compose_file_sha256'] = digests['deploy/v3/compose.yml']
+    if target.get('override_file') == str(root / 'source/deploy/v3/compose-updates.yml') and 'deploy/v3/compose-updates.yml' in digests:
+        target['override_file_sha256'] = digests['deploy/v3/compose-updates.yml']
+    return target
+
+
+def _target_state(state: dict, *, from_protocol: int = 1) -> dict:
+    """生成目标状态：v1→v2 迁移重设目录缓存，v2→v2 同协议刷新完整保留原状态。
+
+    :param state: 原状态对象。
+    :param from_protocol: 升级前协议版本。
+    :return: 目标状态对象。
+    """
     target = copy.deepcopy(state)
-    target['legacy_catalog'] = target.get('catalog', {})
-    target.update(catalog={}, checked_at=None, check_error='底座已接入自动迁移，请检查更新')
+    if from_protocol == 1:
+        target['legacy_catalog'] = target.get('catalog', {})
+        target.update(catalog={}, checked_at=None, check_error='底座已接入自动迁移，请检查更新')
     return target
 
 
@@ -139,20 +164,23 @@ def _upgrade(policy_path: Path, source_root: Path, service: str, *, apply: bool,
     if pending:
         raise ValueError('底座存在未完成接入，请按原 UUID 执行 --recover：' + ','.join(sorted(pending)))
     SystemUpdater(policy)
-    if policy['schema_version'] == 2:
-        return {'status': 'already-current', 'deployment': policy['deployment']}
+    from_protocol = policy['schema_version']
     _service_owner(root, service, control)
     before, after = {}, {}
     for name in SOURCE_FILES:
         target = root / 'source' / name
         before[name] = _read_fixed_source(target) if target.exists() or target.is_symlink() else None
         after[name] = _read_fixed_source(source_path(source_root, name))
+    after_digests = {name: hashlib.sha256(after[name]).hexdigest() for name in SOURCE_FILES}
+    target_policy = _target_policy_from_digests(policy, root, after_digests)
+    if from_protocol == 2 and all(before[name] == after[name] for name in SOURCE_FILES) and target_policy == policy:
+        return {'status': 'already-current', 'deployment': policy['deployment']}
     plan = {'status': 'planned', 'deployment': policy['deployment'], 'service': service,
-        'from_protocol': 1, 'to_protocol': 2, 'previous_upgrades': sorted(journals),
+        'from_protocol': from_protocol, 'to_protocol': 2, 'previous_upgrades': sorted(journals),
         'before_policy_sha256': hashlib.sha256(original_policy).hexdigest(),
         'before_state_sha256': hashlib.sha256(original_state).hexdigest(), 'files': [{'path': name,
             'before_sha256': hashlib.sha256(before[name]).hexdigest() if before[name] is not None else None,
-            'after_sha256': hashlib.sha256(after[name]).hexdigest()} for name in SOURCE_FILES]}
+            'after_sha256': after_digests[name]} for name in SOURCE_FILES]}
     if not apply:
         return plan
     if control('is-active', service) != 'active':
@@ -196,9 +224,9 @@ def _upgrade(policy_path: Path, source_root: Path, service: str, *, apply: bool,
             # 意图先记录；文件替换中断时保留精确的原、新 SHA 和恢复副本。
             changed.append(name)
             atomic_json(folder / 'upgrade.json', {**plan, 'state': 'replacing', 'changed': changed})
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             atomic_text(target, after[name].decode())
-        target_policy = {**policy, 'schema_version': 2}
-        target_state = _target_state(state)
+        target_state = _target_state(state, from_protocol=from_protocol)
         atomic_json(policy_path, target_policy)
         atomic_json(state_path, target_state)
         SystemUpdater(target_policy)
@@ -293,9 +321,10 @@ def recover_upgrade(policy_path: Path, service: str, identifier: str, *, apply: 
         journal = journals[identifier]
         if (journal.get('operation_id') != identifier or journal.get('service') != service
                 or journal.get('state') not in ('prepared', 'replacing', 'needs-verification', 'recovering', 'restored')
-                or journal.get('from_protocol') != 1 or journal.get('to_protocol') != 2
+                or journal.get('from_protocol') not in (1, 2) or journal.get('to_protocol') != 2
                 or set(journals) != set(journal['previous_upgrades']) | {identifier}):
             raise ValueError('底座恢复归属或后续接入记录发生变化')
+        from_protocol = journal['from_protocol']
         files = journal['files']
         if [entry['path'] for entry in files] != list(SOURCE_FILES):
             raise ValueError('底座恢复源码清单无效')
@@ -307,11 +336,13 @@ def recover_upgrade(policy_path: Path, service: str, identifier: str, *, apply: 
             raise ValueError('底座恢复副本摘要不符')
         policy = validate_policy(strict_json(original_policy))
         state = strict_json(original_state, STATE_LIMIT)
-        if (policy['state_root'] != str(root) or policy['schema_version'] != 1
+        if (policy['state_root'] != str(root) or policy['schema_version'] != from_protocol
                 or policy['deployment'] != journal['deployment'] or state['deployment'] != policy['deployment']
                 or state.get('active_operation')):
             raise ValueError('底座恢复副本部署或操作归属无效')
-        target_policy, target_state = {**policy, 'schema_version': 2}, _target_state(state)
+        after_digests = {entry['path']: entry['after_sha256'] for entry in files}
+        target_policy = _target_policy_from_digests(policy, root, after_digests)
+        target_state = _target_state(state, from_protocol=from_protocol)
         before = {}
         for entry in files:
             raw = None if entry['before_sha256'] is None else _read_fixed_source(folder / 'before' / entry['path'], private=True)
@@ -374,7 +405,8 @@ def recover_upgrade(policy_path: Path, service: str, identifier: str, *, apply: 
             while True:
                 try:
                     observed = probe(root)
-                    if (observed.get('migration_capability', False) is not False
+                    expected_migration = (from_protocol == 2)
+                    if (bool(observed.get('migration_capability', False)) is not expected_migration
                             or observed.get('deployment') != policy['deployment']
                             or observed.get('revision') != state['revision']
                             or observed.get('current_release') != state['current']['release']['release']):
@@ -395,17 +427,124 @@ def recover_upgrade(policy_path: Path, service: str, identifier: str, *, apply: 
                 os.close(storage_lock)
 
 
+def adopt_bluegreen(
+    policy_path: Path,
+    *,
+    apply: bool = False,
+    backend_type=HostDeployment,
+) -> dict:
+    """一次性将既有单槽部署平滑接管为 `ingress + blue` 蓝绿拓扑（仅首次接管发生 ~1~2s 端口交接）。
+
+    :param policy_path: 当前部署固定策略路径（须已处于 `schema_version == 2`）。
+    :param apply: 默认仅预览；显式开启才执行停旧单槽与拉起 `ingress + blue` 槽。
+    :param backend_type: 测试可注入宿主边界。
+    :return: 脱敏计划或接管完成结果。
+    """
+    root = policy_path.parent
+    if root != root.resolve() or policy_path.name != 'policy.json':
+        raise ValueError('蓝绿接管策略路径需要真实绝对目录')
+    with _upgrade_lock(root):
+        policy = validate_policy(strict_json(safe_read(policy_path, private=True)))
+        if policy['schema_version'] != 2:
+            raise ValueError('蓝绿接管前需先完成底座升级至 schema_version == 2')
+        state = strict_json(safe_read(root / 'state.json', STATE_LIMIT, private=True), STATE_LIMIT)
+        if state.get('active_operation') or read_gate(root / 'gate', policy['deployment'])['phase'] != 'idle':
+            raise ValueError('蓝绿接管前需完成原更新并保持维护门禁空闲')
+        backend = backend_type(policy)
+        existing_slot = backend.active_slot()
+        if existing_slot in ('blue', 'green') and backend.ingress_container() is not None:
+            return {'status': 'already-bluegreen', 'deployment': policy['deployment'], 'active_slot': existing_slot}
+        current_sel = state['current']['selection']
+        images = backend.verify_images(current_sel)
+        labels = (images['control'].get('Config') or {}).get('Labels') or {}
+        if labels.get(CONTROL_BLUEGREEN_LABEL) != '1':
+            raise ValueError('当前控制镜像缺少蓝绿切流能力（vibebench.control-bluegreen=1），请先升级至支持版本')
+        plan = {
+            'status': 'adopt-planned',
+            'deployment': policy['deployment'],
+            'target_slot': 'blue',
+            'control_release': current_sel['control']['release'],
+            'next': '显式传入 --apply 执行一次性端口交接，拉起 ingress + gateway-blue + orchestrator-blue',
+        }
+        if not apply:
+            return plan
+        storage_lock = acquire_storage_lock(Path(policy['data_root']))
+        try:
+            legacy_controls = backend.controls(require_both=False)
+            legacy_ids = [
+                item['Id'] for item in legacy_controls.values()
+                if ((item.get('Config') or {}).get('Labels') or {}).get('vibebench.slot') not in ('blue', 'green')
+            ]
+            upstream_path = root / 'gate/ingress-upstream.json'
+            previous_upstream = read_ingress_upstream(root / 'gate')
+            next_epoch = int((previous_upstream or {}).get('activation_epoch') or 0) + 1
+            stopped_legacy = False
+            try:
+                write_ingress_upstream(
+                    root / 'gate',
+                    active_slot='blue',
+                    draining_slot=None,
+                    draining_gateway_url=None,
+                    activation_epoch=next_epoch,
+                )
+                # 停止原单槽 gateway/orchestrator 释放 18080 端口，并由 bluegreen profile 接管。
+                backend._stop_controls()
+                stopped_legacy = True
+                backend._compose(
+                    '--profile', 'bluegreen', 'up', '-d', '--no-deps',
+                    'ingress', 'gateway-blue', 'orchestrator-blue',
+                )
+                deadline = time.monotonic() + 60.0
+                backend.wait_standby_ready('blue', deadline)
+                ingress_status = backend.ingress_request('/_ingress/status', timeout=10.0)
+                if ingress_status.get('active_upstream') != 'http://gateway-blue:5674':
+                    backend.ingress_request('/_ingress/switch', {'upstream': 'http://gateway-blue:5674'})
+                blue_controls = list(backend.slot_controls('blue', require_both=True).values())
+                backend.refresh_account_firewall(blue_controls)
+            except Exception:
+                # 首次接管任一步失败：销毁新建蓝槽与 ingress，恢复原路由文件并拉起原单槽控制容器。
+                try:
+                    backend.destroy_slot('blue', graceful_seconds=5)
+                except Exception:
+                    pass
+                try:
+                    ing = backend.ingress_container()
+                    if ing is not None:
+                        backend.remove_containers([ing['Id']])
+                except Exception:
+                    pass
+                if previous_upstream is None:
+                    upstream_path.unlink(missing_ok=True)
+                else:
+                    atomic_json(upstream_path, previous_upstream)
+                if stopped_legacy and legacy_ids:
+                    backend.start_containers(legacy_ids)
+                raise
+            # 验收通过后移除已停机的旧单槽容器，避免后续升级被 `docker ps -a` 枚举出重复控制角色。
+            if legacy_ids:
+                backend.remove_containers(legacy_ids)
+            return {**plan, 'status': 'adopted', 'active_slot': 'blue'}
+        finally:
+            os.close(storage_lock)
+
+
 def main() -> None:
-    """预览或显式应用一次底座升级。@return None。"""
-    parser = argparse.ArgumentParser(description='固定更新底座迁移能力接入')
+    """预览或显式应用一次底座升级、恢复或首次蓝绿拓扑接管。@return None。"""
+    parser = argparse.ArgumentParser(description='固定更新底座迁移能力接入与蓝绿拓扑接管')
     parser.add_argument('--policy', type=Path, required=True)
     parser.add_argument('--source-root', type=Path, default=REPO)
-    parser.add_argument('--service', required=True)
+    parser.add_argument('--service', required=False)
     parser.add_argument('--apply', action='store_true')
     parser.add_argument('--recover', metavar='UUID', help='按未完成接入的原 UUID 预览恢复；与 --apply 合用时执行')
+    parser.add_argument('--adopt-bluegreen', action='store_true', help='将单槽部署一次性接管为 ingress + blue 蓝绿拓扑')
     args = parser.parse_args()
-    value = (recover_upgrade(args.policy, args.service, args.recover, apply=args.apply) if args.recover
-        else upgrade(args.policy, args.source_root, args.service, apply=args.apply))
+    if args.adopt_bluegreen:
+        value = adopt_bluegreen(args.policy, apply=args.apply)
+    else:
+        if not args.service:
+            parser.error('升级或恢复模式必须提供 --service')
+        value = (recover_upgrade(args.policy, args.service, args.recover, apply=args.apply) if args.recover
+            else upgrade(args.policy, args.source_root, args.service, apply=args.apply))
     print(json.dumps(value, ensure_ascii=False))
 
 

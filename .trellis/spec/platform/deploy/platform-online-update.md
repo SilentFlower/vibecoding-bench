@@ -9,6 +9,7 @@
 - 准备/切换耗时与候选项目库验收：[update-timing-and-rollout.md](./update-timing-and-rollout.md)
 - 分步下载、账号后台更新与镜像回收：[update-staged-download-and-gc.md](./update-staged-download-and-gc.md)
 - containerd 兼容、节点回退与停用账号保留：[update-node-resilience.md](./update-node-resilience.md)
+- 全链路无感升级与 AGY V2 热切核：[update-zero-downtime-and-hot-switch.md](./update-zero-downtime-and-hot-switch.md)
 
 ## 1. 范围与触发
 

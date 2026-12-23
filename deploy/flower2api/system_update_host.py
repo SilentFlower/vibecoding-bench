@@ -45,11 +45,35 @@ from cli_preload import (
 from manage import _check_local_reference, _local_image_matches, _container_image_matches, load_bundle, load_environment
 from runtime_files import atomic_json, atomic_text, directory_fd, private_directory
 from runtime_names import account_container_prefix, account_rebuild_required, deployment_network_names, image_reference
-from system_update_contract import (DOWNLOAD_ROOT, PROJECT_LIBRARY_FINGERPRINT, PROJECT_LIBRARY_PREPARATION,
+from system_update_contract import (BUILD_RE, DOWNLOAD_ROOT, PROJECT_LIBRARY_FINGERPRINT, PROJECT_LIBRARY_PREPARATION,
     PROJECT_LIBRARY_RECEIPT_LIMIT, ROLES, SHA_RE, ReleaseRedirect, compatible_scratchpad, fetch_bytes, project_library_receipt_name, safe_read,
     strict_json, validate_migration_plan, verify_prepared_metadata)
 from system_update_download import pull_image
-from system_update_gate import CONTROL_HEALTH_TIMEOUT_SECONDS, ORCHESTRATOR_GATEWAY_WAIT_LABEL, STARTUP_DATABASE_RECORD, read_gate
+from system_update_gate import (CONTROL_HEALTH_TIMEOUT_SECONDS, INGRESS_UPSTREAM_FILE, ORCHESTRATOR_GATEWAY_WAIT_LABEL,
+    STARTUP_DATABASE_RECORD, read_gate, read_ingress_upstream)
+from system_update_bluegreen import (
+    BLUE_DRAIN_GRACE_SECONDS,
+    DEFAULT_BLUE_DRAIN_HOLD_MS,
+    DEFAULT_INGRESS_HOLD_MS,
+    FallbackToOfflinePath,
+    container_bridge_ip,
+    drain_retired_slot as _drain_retired_slot,
+    ingress_container as _find_ingress_container,
+    ingress_request as _send_ingress_request,
+    online_backup_databases as _online_backup_databases,
+    opposite_slot,
+    orchestrator_has_long_tasks,
+    reconcile_bluegreen_commit as _reconcile_bluegreen_commit,
+    refresh_local_account_firewall,
+    slot_controls as _find_slot_controls,
+    slot_request as _send_slot_request,
+    supports_bluegreen_images,
+    verify_slot_health as _verify_slot_health,
+    wait_slot_standby_ready,
+    wait_source_orchestrator_quiesced as _wait_source_orchestrator_quiesced,
+    write_ingress_upstream,
+    zero_ddl_migrations_required,
+)
 from system_update_image_records import (ContainerInventoryUnavailable, PREFETCH_RECORD_LABEL, PREFETCH_RECORD_MOUNT,
     container_image_keys, container_inventory, container_labels, image_aliases, peer_node_image_keys, pinned_reference,
     protection_keys, shares_managed_daemon)
@@ -181,11 +205,21 @@ class HostDeployment:
         return values
 
     def controls(self, require_both: bool = True) -> dict:
-        """按精确标签和挂载读取两项控制服务。
+        """按精确标签和挂载读取两项控制服务；蓝绿排空双槽并存期自动限定为当前活跃槽。
 
         :param require_both: 普通操作要求双端完整，恢复允许部分创建。
         :return: gateway/orchestrator 的实际 inspect 对象。
         """
+        if self.gate.is_dir():
+            try:
+                upstream = read_ingress_upstream(self.gate)
+            except (OSError, ValueError):
+                upstream = None
+            if upstream:
+                return _find_slot_controls(
+                    docker, self.policy['deployment'], self.data,
+                    slot=upstream['active_slot'], require_both=require_both,
+                )
         records = docker('ps', '-a', '--no-trunc', '--filter', 'label=vibebench.product=v3',
             '--filter', 'label=vibebench.deployment=' + self.policy['deployment'],
             '--format', '{{.ID}} {{.Label "vibebench.role"}}')
@@ -1463,12 +1497,341 @@ class HostDeployment:
             time.sleep(1)
 
     def _compose(self, *arguments: str) -> None:
+        self._compose_with_env(self.env, *arguments)
+
+    def _compose_with_env(self, env_file: Path, *arguments: str) -> None:
+        """核对受信模板摘要后按指定 env 文件执行 Docker Compose 命令。
+
+        :param env_file: 本次使用的环境文件路径（蓝绿待机预热传 `candidate.env` 不触碰原 `self.env`）。
+        :param arguments: 透传给 `docker compose` 的固定子命令参数。
+        :return: None。
+        """
         for name in ('compose_file', 'override_file'):
             path = Path(self.policy[name])
             if hashlib.sha256(safe_read(path)).hexdigest() != self.policy[name + '_sha256']:
                 raise ValueError('受信 Compose 模板已经变化')
-        docker('compose', '--env-file', str(self.env), '-f', self.policy['compose_file'],
+        docker('compose', '--env-file', str(env_file), '-f', self.policy['compose_file'],
             '-f', self.policy['override_file'], *arguments, timeout=240)
+
+    def slot_controls(self, slot: str | None = None, *, require_both: bool = True) -> dict:
+        """按部署与可选槽位标签定位双控制容器。
+
+        :param slot: `'blue'` / `'green'` 或 `None`。
+        :param require_both: 是否要求双容器齐全。
+        :return: `{'gateway': ..., 'orchestrator': ...}`。
+        """
+        return _find_slot_controls(docker, self.policy['deployment'], self.data, slot=slot, require_both=require_both)
+
+    def ingress_container(self) -> dict | None:
+        """查找本部署运行中的内置 `v3-ingress` 容器。:return: inspect 对象或 None。"""
+        return _find_ingress_container(docker, self.policy['deployment'])
+
+    def active_slot(self) -> str | None:
+        """读取当前活跃蓝绿槽位名（`blue` / `green`）；单槽部署返回 None。:return: 槽位名或 None。"""
+        if self.gate.is_dir():
+            try:
+                upstream = read_ingress_upstream(self.gate)
+            except (OSError, ValueError):
+                upstream = None
+            if upstream:
+                return upstream['active_slot']
+        try:
+            controls = self.controls(require_both=True)
+        except Exception:
+            return None
+        slots = {((item.get('Config') or {}).get('Labels') or {}).get('vibebench.slot') for item in controls.values()}
+        if len(slots) == 1:
+            slot = next(iter(slots))
+            if slot in ('blue', 'green'):
+                return slot
+        return None
+
+    def slot_request(self, slot: str, service: str, path: str, body: dict | None = None, timeout: float = 15.0) -> dict:
+        """直连指定槽位容器网桥 IP 发送内部控制请求。
+
+        :param slot: `'blue'` 或 `'green'`。
+        :param service: `'gateway'` 或 `'orchestrator'`。
+        :param path: 内部端点路径。
+        :param body: 可选 JSON 载荷。
+        :param timeout: 超时秒数。
+        :return: 响应 JSON 对象。
+        """
+        container = self.slot_controls(slot, require_both=False).get(service)
+        if not container or not (container.get('State') or {}).get('Running'):
+            raise RuntimeError(f'槽位 {slot} 的 {service} 容器未运行')
+        return _send_slot_request(
+            self.opener, self.root, self.values(), container,
+            self.policy['deployment'], service, path, body=body, timeout=timeout,
+        )
+
+    def ingress_request(self, path: str, body: dict | None = None, timeout: float = 10.0) -> dict:
+        """直连 `v3-ingress` 内部管理端口（`:5675`）。
+
+        :param path: 管理路径（如 `/_ingress/status`）。
+        :param body: 可选 JSON 载荷。
+        :param timeout: 超时秒数。
+        :return: 响应 JSON 对象。
+        """
+        ingress = self.ingress_container()
+        if ingress is None:
+            raise RuntimeError('内置 v3-ingress 容器未运行')
+        return _send_ingress_request(
+            self.opener, self.root, self.values(), ingress,
+            self.policy['deployment'], path, body=body, timeout=timeout,
+        )
+
+    def refresh_account_firewall(self, control_containers: list[dict], *, timeout: int = 10) -> set[str]:
+        """刷新本机运行中 `account-network` 容器的 `v3-network-guard` 管理白名单。
+
+        :param control_containers: 需要放行的控制容器 inspect 列表。
+        :param timeout: 单容器执行超时秒数。
+        :return: 已生效的管理 IP 集合。
+        """
+        return refresh_local_account_firewall(
+            docker, self.policy['deployment'], self.data, control_containers, timeout=timeout,
+        )
+
+    def can_bluegreen_cutover(self, operation: dict, selected: dict, plan: dict | None) -> tuple[bool, str | None]:
+        """切前只读判定是否满足控制面零停机蓝绿切流全部前置条件。
+
+        不满足任一条件（镜像缺能力标签、需执行 DDL 迁移、ingress 未上线、或蓝组编排存在活跃长任务）时
+        返回 `(False, None)`，调用方无缝走既有离线迁移路径。
+        :param operation: 当前更新操作。
+        :param selected: 目标选择记录。
+        :param plan: schema 2 迁移计划或 None。
+        :return: `(是否可行, 当前活跃槽位)`。
+        """
+        if operation.get('action') != 'install' or operation.get('rolling_accounts') is not True:
+            return False, None
+        source_slot = self.active_slot()
+        if source_slot not in ('blue', 'green'):
+            return False, None
+        try:
+            images = self.verify_images(selected['selection'])
+            before_image = self._image_inspect(operation['original']['selection']['control']['reference'])
+            if not before_image:
+                return False, None
+            before_labels = (before_image.get('Config') or {}).get('Labels') or {}
+            after_labels = (images['control'].get('Config') or {}).get('Labels') or {}
+            if not supports_bluegreen_images(before_labels, after_labels):
+                return False, None
+            if not zero_ddl_migrations_required(self.data, operation, selected, plan):
+                return False, None
+            if self.ingress_container() is None:
+                return False, None
+            status = self.ingress_request('/_ingress/status', timeout=5.0)
+            if not isinstance(status, dict) or not status.get('active_upstream'):
+                return False, None
+            # 蓝组编排不得有正在执行的 CLI/project/migration/login 长任务；网关在途 API/SSE/WS 允许继续流动。
+            snapshot = self._runtime_snapshot(central_only=True, timeout=5.0, control_only=True)
+            if orchestrator_has_long_tasks(snapshot):
+                return False, None
+        except Exception:
+            return False, None
+        return True, source_slot
+
+    def online_backup_databases(self, operation: dict) -> dict:
+        """在蓝组全程在线状态下执行非冻结双库 WAL 热备并写入独立 `online-backup` 目录。
+
+        :param operation: 持久更新操作。
+        :return: 在线热备清单。
+        """
+        return _online_backup_databases(self, operation)
+
+    def zero_ddl_migrations_ok(self, operation: dict, selected: dict, plan: dict | None, *, database_dir: Path | None = None) -> bool:
+        """复核当前实时库或在线热备目录与迁移计划是否仍为零 DDL 差异。
+
+        :param operation: 持久更新操作。
+        :param selected: 目标选择记录。
+        :param plan: 迁移计划。
+        :param database_dir: 可选在线热备目录。
+        :return: 零 DDL 差异时为 True。
+        """
+        return zero_ddl_migrations_required(self.data, operation, selected, plan, database_dir=database_dir)
+
+    def prepare_standby_slot(self, operation: dict, selected: dict, source_slot: str, target_slot: str) -> str:
+        """校验目标镜像兼容性、生成独立 `candidate.env` 并以待机模式拉起候选槽双容器。
+
+        注意：此步骤绝不修改 `self.env`，确保切前任一步失败时蓝组配置零污染。
+        :param operation: 持久更新操作。
+        :param selected: 目标选择记录。
+        :param source_slot: 当前活跃蓝组槽位。
+        :param target_slot: 待预热绿组槽位。
+        :return: 候选配置文本（仅在提交点才原子写入 `self.env`）。
+        """
+        image = json.loads(docker('image', 'inspect', selected['selection']['control']['reference']))[0]
+        assert_gateway_platform_support(self.data, image['Config'].get('Labels') or {})
+        self._require_remote_agy_target_support(selected, image=image)
+        verified_envs = operation.get('agy_161_verified_environments')
+        if verified_envs is None:
+            verified_envs = (operation.get('before') or {}).get('environments')
+        self._require_agy_161_target_support(
+            selected, inspect_local=True, environments=verified_envs, control_image=image,
+        )
+        candidate = self._stage_selection(operation, selected, image, freeze=False)
+        if read_ingress_upstream(self.gate) is None:
+            write_ingress_upstream(
+                self.gate,
+                active_slot=source_slot,
+                draining_slot=None,
+                draining_gateway_url=None,
+                activation_epoch=1,
+            )
+        candidate_env = self.root / 'operations' / operation['operation_id'] / 'candidate.env'
+        self._compose_with_env(
+            candidate_env, '--profile', 'bluegreen', 'up', '-d', '--no-deps',
+            f'gateway-{target_slot}', f'orchestrator-{target_slot}',
+        )
+        return candidate
+
+    def wait_standby_ready(self, slot: str, deadline: float) -> dict:
+        """轮询目标候选槽双容器直至进入待机就绪态。
+
+        :param slot: 候选槽位名。
+        :param deadline: 单调时钟截止时刻。
+        :return: 双端就绪回执。
+        """
+        return wait_slot_standby_ready(self, slot, deadline)
+
+    def verify_slot_health(self, slot: str, operation: dict, selected: dict, plan: dict | None = None) -> dict:
+        """执行独立蓝绿槽位健康验收（校验镜像、只读身份/库结构、迁移台账及 serving 就绪）。
+
+        :param slot: 待验收槽位名。
+        :param operation: 持久更新操作。
+        :param selected: 目标选择记录。
+        :param plan: 已验签迁移计划。
+        :return: 双端槽位状态回执。
+        """
+        return _verify_slot_health(self, slot, operation, selected, plan)
+
+    def destroy_slot(self, slot: str, *, graceful_seconds: int = 15) -> None:
+        """优雅停止并移除指定槽位的双控制容器，绝不波及对偶槽与账号容器。
+
+        :param slot: 待销毁槽位名。
+        :param graceful_seconds: 发送 SIGTERM 后的优雅等待秒数。
+        :return: None。
+        """
+        controls = self.slot_controls(slot, require_both=False)
+        running = [item['Id'] for item in controls.values() if (item.get('State') or {}).get('Running')]
+        if running:
+            with ThreadPoolExecutor(max_workers=len(running)) as executor:
+                futures = [executor.submit(docker, 'stop', '-t', str(int(graceful_seconds)), cid) for cid in running]
+                for future in futures:
+                    try:
+                        future.result()
+                    except Exception:
+                        pass
+        for item in controls.values():
+            try:
+                docker('rm', '-f', item['Id'])
+            except Exception:
+                pass
+
+    def remove_containers(self, container_ids: list[str]) -> None:
+        """按精确容器 ID 移除已停机的旧控制容器。:param container_ids: 容器 ID 列表。:return: None。"""
+        for cid in container_ids:
+            try:
+                docker('rm', '-f', cid)
+            except Exception:
+                pass
+
+    def start_containers(self, container_ids: list[str]) -> None:
+        """按精确容器 ID 重新拉起原控制容器（用于首次蓝绿接管失败回滚）。:param container_ids: 容器 ID 列表。:return: None。"""
+        for cid in container_ids:
+            docker('start', cid)
+
+    def commit_bluegreen_env_and_upstream(self, candidate: str, *, source_slot: str, target_slot: str) -> dict:
+        """在提交点原子落盘 `self.env` 与 `gate/ingress-upstream.json`（登记 `draining_gateway_url` 防跨网关双发）。
+
+        :param candidate: 已验收的候选 env 文本。
+        :param source_slot: 退居排空的原活跃槽。
+        :param target_slot: 晋升活跃的新槽。
+        :return: 写入后的 `ingress-upstream.json` 对象。
+        """
+        source_gw = self.slot_controls(source_slot, require_both=False).get('gateway')
+        draining_url = (
+            f'http://{container_bridge_ip(source_gw, self.policy["deployment"])}:5674'
+            if source_gw and (source_gw.get('State') or {}).get('Running')
+            else None
+        )
+        current = read_ingress_upstream(self.gate)
+        next_epoch = int((current or {}).get('activation_epoch') or 0) + 1
+        atomic_text(self.env, candidate)
+        return write_ingress_upstream(
+            self.gate,
+            active_slot=target_slot,
+            draining_slot=source_slot,
+            draining_gateway_url=draining_url,
+            activation_epoch=next_epoch,
+        )
+
+    def _start_controls_for_topology(self) -> None:
+        """按当前实际拓扑拉起控制服务：已接管蓝绿时拉起 `ingress` 与对应活跃槽，避免与旧 `gateway` 争抢宿主端口。
+
+        :return: None。
+        """
+        slot = self.active_slot()
+        has_bluegreen = slot in ('blue', 'green') or self.ingress_container() is not None
+        if not has_bluegreen:
+            self._compose('up', '-d', '--no-deps', 'gateway', 'orchestrator')
+            return
+        target_slot = slot if slot in ('blue', 'green') else 'blue'
+        current = read_ingress_upstream(self.gate) if self.gate.is_dir() else None
+        next_epoch = int((current or {}).get('activation_epoch') or 0) + 1
+        write_ingress_upstream(
+            self.gate,
+            active_slot=target_slot,
+            draining_slot=None,
+            draining_gateway_url=None,
+            activation_epoch=next_epoch,
+        )
+        self._compose(
+            '--profile', 'bluegreen', 'up', '-d', '--no-deps',
+            'ingress', f'gateway-{target_slot}', f'orchestrator-{target_slot}',
+        )
+
+    def wait_source_orchestrator_quiesced(self, source_slot: str, *, timeout: float = 5.0) -> None:
+        """实证等待原槽位编排新调度完全静止。:param source_slot: 原槽位名。:param timeout: 最长等待秒数。"""
+        _wait_source_orchestrator_quiesced(self, source_slot, timeout=timeout)
+
+    def reconcile_bluegreen_commit(self, operation: dict, selected: dict) -> tuple[str, str]:
+        """对跨过提交边界中断的蓝绿升级执行幂等前向恢复。
+
+        :param operation: 持久蓝绿操作记录。
+        :param selected: 目标选择记录。
+        :return: `(source_slot, target_slot)`。
+        """
+        return _reconcile_bluegreen_commit(self, operation, selected)
+
+    def drain_retired_slot(
+        self,
+        source_slot: str,
+        target_slot: str,
+        *,
+        grace_seconds: float = BLUE_DRAIN_GRACE_SECONDS,
+        poll_interval: float = 1.0,
+        on_active_accounts=None,
+        stop_event=None,
+    ) -> dict:
+        """后台观测排空中的旧槽位并在连接归零或超时后优雅退场。
+
+        :param source_slot: 旧槽位名。
+        :param target_slot: 新活跃槽位名。
+        :param grace_seconds: 宽限上限秒数。
+        :param poll_interval: 轮询间隔秒数。
+        :param on_active_accounts: 活跃账号集合更新回调。
+        :param stop_event: 可选停止事件。
+        :return: 排空收敛摘要。
+        """
+        return _drain_retired_slot(
+            self,
+            source_slot,
+            target_slot,
+            grace_seconds=grace_seconds,
+            poll_interval=poll_interval,
+            on_active_accounts=on_active_accounts,
+            stop_event=stop_event,
+        )
 
     def _settled(self, operation: dict) -> dict:
         """有界等待切换后的完整排空证明，兼容历史更新页的短暂只读占锁。
@@ -2054,7 +2417,7 @@ class HostDeployment:
         self._stop_controls()
         self._retire_legacy_controls(operation)
         atomic_text(self.env, candidate)
-        self._compose('up', '-d', '--no-deps', 'gateway', 'orchestrator')
+        self._start_controls_for_topology()
         self._connect_legacy_environments(operation)
 
     def wait_controls(self, deadline: float, central_only: bool = False, *, control_only: bool = False) -> dict:
@@ -2536,8 +2899,136 @@ class HostDeployment:
                                 nodes[str(node_id)]['environments'][environment] = {'account_id': account_id,
                                     'gateway_account_id': gateway_id, 'generation': generation}
                 record['tui_install_nodes'] = nodes
+        # 宿主更新器作为中央门禁目录唯一写入者，登记跨版本远端节点预热/滚动放行范围，供编排与网关只读核验。
+        remote_nodes = {}
+        node_by_id = {}
+        for node in operation['before'].get('nodes', []):
+            prepared = node.get('preparation') or {}
+            prev_control = prepared.get('current_release') or prepared.get('release')
+            prev_account = prepared.get('account_release') or prev_control
+            node_key = node.get('node_key')
+            if (prev_control and isinstance(node_key, str) and re.fullmatch(r'[a-f0-9]{32}', node_key)
+                    and (prev_control != record['control_release'] or prev_account != record['account_release'])):
+                remote_nodes[node_key] = {
+                    'node_id': node['id'],
+                    'node_key': node_key,
+                    'revision': node['revision'],
+                    'previous_control_release': prev_control,
+                    'previous_account_release': prev_account,
+                    'environments': {},
+                }
+                node_by_id[node['id']] = node_key
+        if remote_nodes:
+            for item in operation['before'].get('environments', []):
+                if item.get('node_kind') != 'ssh':
+                    continue
+                node_key = node_by_id.get(item.get('node_id'))
+                if not node_key:
+                    continue
+                identifier = item.get('environment_id')
+                generation = item.get('generation')
+                gateway_id = item.get('gateway_account_id')
+                if (not isinstance(identifier, str) or type(generation) is not int or generation < 1
+                        or type(gateway_id) is not int or item.get('state') == 'retired'):
+                    continue
+                origin = item.get('origin') if isinstance(item.get('origin'), dict) else {}
+                roles = {
+                    role: val['id']
+                    for role, val in (item.get('roles') or {}).items()
+                    if isinstance(val, dict) and isinstance(val.get('id'), str) and val['id']
+                }
+                rel_id = origin.get('release') or remote_nodes[node_key]['previous_account_release']
+                remote_nodes[node_key]['environments'][identifier] = {
+                    'account_id': item.get('account_id'),
+                    'gateway_account_id': gateway_id,
+                    'kind': 'agy' if item.get('platform') == 'antigravity' else 'claude',
+                    'generation': generation,
+                    'release_id': rel_id,
+                    'image_id': origin.get('image_id') or '',
+                    'roles': roles,
+                    'origin': origin,
+                }
+            # 若快照缺少个别 SSH 账号，从只读 bench 库补齐未停机远程环境元数据（CC 与 AGY 均覆盖）。
+            bench_db = self.data / 'bench/db.sqlite'
+            if bench_db.is_file():
+                with closing(sqlite3.connect(bench_db.as_uri() + '?mode=ro', uri=True)) as db:
+                    for node_id, env_id, account_id, gateway_id, generation in db.execute(
+                            'SELECT b.node_id,e.environment_id,a.id,a.cc2api_account_id,e.generation '
+                            'FROM account_node_assignments b JOIN accounts a ON a.id=b.account_id '
+                            'JOIN account_environments e ON e.account_id=a.id WHERE b.phase=? '
+                            'AND a.deleted_at IS NULL AND a.cc2api_account_id IS NOT NULL AND e.generation>0',
+                            ('ready',)):
+                        node_key = node_by_id.get(node_id)
+                        if node_key and env_id not in remote_nodes[node_key]['environments']:
+                            remote_nodes[node_key]['environments'][env_id] = {
+                                'account_id': account_id,
+                                'gateway_account_id': gateway_id,
+                                'kind': 'claude',
+                                'generation': generation,
+                                'release_id': remote_nodes[node_key]['previous_account_release'],
+                                'image_id': '',
+                                'roles': {},
+                                'origin': {},
+                            }
+                    if db.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agy_node_assignments'"
+                    ).fetchone() is not None:
+                        for node_id, env_id, gateway_id, generation in db.execute(
+                                'SELECT b.node_id,e.environment_id,p.gateway_account_id,e.generation '
+                                'FROM agy_node_assignments b JOIN platform_api_environments p ON p.gateway_account_id=b.account_id '
+                                'JOIN account_environments e ON e.environment_id=p.environment_id WHERE b.phase=? '
+                                'AND e.generation>0',
+                                ('ready',)):
+                            node_key = node_by_id.get(node_id)
+                            if node_key and env_id not in remote_nodes[node_key]['environments']:
+                                remote_nodes[node_key]['environments'][env_id] = {
+                                    'account_id': None,
+                                    'gateway_account_id': gateway_id,
+                                    'kind': 'agy',
+                                    'generation': generation,
+                                    'release_id': remote_nodes[node_key]['previous_account_release'],
+                                    'image_id': '',
+                                    'roles': {},
+                                    'origin': {},
+                                }
+            record['remote_nodes'] = remote_nodes
         atomic_json(rollout_path(self.gate, record['control_release']), record)
         return accounts
+
+    def complete_remote_node_rollout(self, body: dict) -> dict:
+        """在远端节点滚动收口后由宿主更新器原子移除中央门禁目录中该节点的 remote_nodes 记录。
+        @param body 包含 deployment、node_key 与 control_release 的回执体。
+        @return 移除结果摘要。
+        """
+        if not isinstance(body, dict):
+            raise ValueError('远端节点完成回执格式无效')
+        deployment = body.get('deployment')
+        node_key = body.get('node_key')
+        control_release = body.get('control_release')
+        if (deployment != self.policy['deployment']
+                or not isinstance(node_key, str) or not re.fullmatch(r'[a-f0-9]{32}', node_key)
+                or not isinstance(control_release, str) or not BUILD_RE.fullmatch(control_release)):
+            raise ValueError('远端节点完成回执归属无效')
+        path = rollout_path(self.gate, control_release)
+        try:
+            record = strict_json(safe_read(path, 8 * 1024 * 1024, private=True), 8 * 1024 * 1024)
+        except FileNotFoundError:
+            return {'removed': False, 'node_key': node_key}
+        if record.get('deployment') != deployment or record.get('control_release') != control_release:
+            raise ValueError('远端节点完成回执与当前 rollout 不匹配')
+        removed = False
+        remote_nodes = record.get('remote_nodes')
+        if isinstance(remote_nodes, dict) and node_key in remote_nodes:
+            remote_nodes.pop(node_key, None)
+            removed = True
+        tui_nodes = record.get('tui_install_nodes')
+        if isinstance(tui_nodes, dict):
+            for key in [k for k, v in tui_nodes.items() if isinstance(v, dict) and v.get('node_key') == node_key]:
+                tui_nodes.pop(key, None)
+                removed = True
+        if removed:
+            atomic_json(path, record)
+        return {'removed': removed, 'node_key': node_key}
 
     def rollout_environment(self, operation: dict, item: dict) -> dict:
         """请求新编排服务更新一个本机账号。@param operation 控制切换凭证。@param item 账号及原代次。@return 实际更新回执。"""
@@ -2742,7 +3233,7 @@ class HostDeployment:
             self.restore_environment_bindings(operation, save)
         atomic_text(self.env, before.decode())
         self._retire_legacy_controls(operation)
-        self._compose('up', '-d', '--no-deps', 'gateway', 'orchestrator')
+        self._start_controls_for_topology()
         self._connect_legacy_environments(operation)
         try:
             probes = self.wait_controls(time.monotonic() + CONTROL_HEALTH_TIMEOUT_SECONDS, central_only)

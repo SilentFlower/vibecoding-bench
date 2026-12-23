@@ -721,18 +721,41 @@ _db_lock = threading.Lock()
 
 
 def get_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(_m().DB_PATH, check_same_thread=False)
+    """打开编排 SQLite 连接并配置 15 秒忙等待，兼容蓝绿双槽短并发读取。
+
+    :return: 带 Row 工厂与 `busy_timeout=15000` 的 SQLite 连接（`ClusterStore.get(wait_for_writer=False)` 可显式覆写 0ms）。
+    """
+    conn = sqlite3.connect(_m().DB_PATH, check_same_thread=False, timeout=15.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=15000")
     return conn
 
 
+def verify_db_readonly() -> None:
+    """待机槽零写入校验：若数据库已存在则仅以只读 URI 验证可读性，严禁写盘。
+
+    :return: None。
+    """
+    db_path = Path(_m().DB_PATH)
+    if not db_path.is_file():
+        return
+    conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=5.0)
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    finally:
+        conn.close()
+
+
 def init_db() -> None:
-    """初始化版本化数据库并沿原规则填充空题库。@return None。"""
+    """初始化版本化数据库、启用 WAL 模式并沿原规则填充空题库。@return None。"""
     _m().DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     verified = startup_database_verified(_m().DB_PATH, 'bench')
     conn = _m().get_db()
     try:
         apply_migrations(conn, verified_database=verified)
+        # 切换为 WAL 模式以支持蓝绿并发读写及无停服在线热备，不改变 sqlite_master 摘要。
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         with conn:
             _m()._seed_topics_if_empty(conn)
     finally:

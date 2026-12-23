@@ -77,6 +77,18 @@ class SystemUpdateAdmissionMiddleware:
     async def __call__(self, scope, receive, send) -> None:
         """直到响应结束才撤销活动。:param scope: 请求。:param receive: 输入。:param send: 输出。@return None。"""
         path = scope.get('path', '')
+        if scope['type'] == 'http':
+            slot_exempt = (
+                path.startswith('/internal/standby/')
+                or path in ('/internal/slot-drain', '/internal/slot-resume')
+            )
+            if not slot_exempt and UPDATE_GATE.slot_stage() == 'standby':
+                await JSONResponse(
+                    status_code=503,
+                    content={'detail': '控制面槽位待机中，请稍后重试', 'code': 'slot_draining'},
+                    headers={'Retry-After': '1'},
+                )(scope, receive, send)
+                return
         if (scope['type'] != 'http' or not os.environ.get('V3_UPDATE_GATE_DIR')
                 or scope['method'] in ('GET', 'HEAD', 'OPTIONS') or not path.startswith('/api/')
                 or path.startswith('/api/system-updates/')):
@@ -94,6 +106,13 @@ class SystemUpdateAdmissionMiddleware:
                     identifier = next((job.get('update_activity_id') for job in runtime.jobs.values()
                         if job.get('source') == 'login:' + original.group(1)), None)
             if not identifier:
+                if UPDATE_GATE.is_slot_draining():
+                    await JSONResponse(
+                        status_code=503,
+                        content={'detail': '控制面槽位正在切换，请重试', 'code': 'slot_draining'},
+                        headers={'Retry-After': '1'},
+                    )(scope, receive, send)
+                    return
                 await JSONResponse(status_code=503, content={'detail': '平台正在维护，请稍后重试', 'code': 'system_maintenance'},
                     headers={'Retry-After': '5'})(scope, receive, send)
                 return
@@ -888,6 +907,14 @@ def rollout_account(runtime, body: EnvironmentUpdate, record: dict) -> str:
         guard.release()
 
 
+class SlotDrainInput(BaseModel):
+    """蓝绿槽位排空入参（自愈租期与持久排空开关）。"""
+
+    model_config = ConfigDict(extra='forbid')
+    drain_hold_ms: StrictInt = 4000
+    persistent: StrictBool = False
+
+
 def system_updates_router(runtime_provider) -> APIRouter:
     """建立已鉴权管理桥的精确更新接口。
 
@@ -1093,6 +1120,86 @@ def system_updates_router(runtime_provider) -> APIRouter:
         if not secrets.compare_digest(request.headers.get('x-v3-update-token', ''), expected):
             raise HTTPException(403, '更新服务证明无效')
         return UPDATE_GATE.state()
+
+    def slot_proof(request: Request) -> None:
+        """核验蓝绿槽位控制请求身份：启用更新底座时验 `X-V3-Update-Token`，否则验 `V3_INTERNAL_TOKEN`。
+
+        :param request: 内部控制请求。
+        :return: None；鉴权失败抛 403。
+        """
+        if os.environ.get('V3_UPDATE_SOCKET_DIR'):
+            internal_proof(request)
+            return
+        expected = os.environ.get('V3_INTERNAL_TOKEN', '')
+        service_hdr = request.headers.get('x-v3-service-token', '')
+        bearer_hdr = request.headers.get('authorization', '').removeprefix('Bearer ')
+        if len(expected) < 32 or not (
+            secrets.compare_digest(service_hdr, expected)
+            or secrets.compare_digest(bearer_hdr, expected)
+        ):
+            raise HTTPException(403, '槽位控制服务证明无效')
+
+    @router.get('/internal/standby/ready')
+    def standby_ready(request: Request) -> dict:
+        """蓝绿待机槽就绪探针：零 DB 写入回报槽位阶段、排空状态与实时活动计数。
+
+        :param request: 内部控制请求。
+        :return: 就绪状态与槽位快照。
+        """
+        slot_proof(request)
+        return {'ready': True, **UPDATE_GATE.slot_status()}
+
+    @router.post('/internal/standby/activate-serving')
+    async def standby_activate_serving(request: Request) -> dict:
+        """推进绿组至 `serving` 阶段：初始化 SQLite 与运行对象，仍不启动后台循环。
+
+        :param request: 内部控制请求。
+        :return: 推进后的槽位快照。
+        """
+        slot_proof(request)
+        controller = getattr(request.app.state, 'slot_controller', None)
+        if controller is not None:
+            await asyncio.to_thread(controller.activate_serving)
+        elif UPDATE_GATE.slot_stage() == 'standby':
+            UPDATE_GATE.set_slot_stage('serving')
+        return {'ready': True, **UPDATE_GATE.slot_status()}
+
+    @router.post('/internal/standby/activate-background')
+    async def standby_activate_background(request: Request) -> dict:
+        """推进绿组至完整 `active` 阶段：仅在蓝组停新调度后接管后台调度所有权并唤醒远端同步。
+
+        :param request: 内部控制请求。
+        :return: 推进后的槽位快照。
+        """
+        slot_proof(request)
+        controller = getattr(request.app.state, 'slot_controller', None)
+        if controller is not None:
+            await controller.activate_background()
+        else:
+            UPDATE_GATE.set_slot_stage('active')
+        return {'ready': True, **UPDATE_GATE.slot_status()}
+
+    @router.post('/internal/slot-drain')
+    def slot_drain(request: Request, body: SlotDrainInput | None = None) -> dict:
+        """置入本槽位切流排空态：拒接新后台调度与新管理写操作，已有活动自然排空。
+
+        :param request: 内部控制请求。
+        :param body: 可选自愈租期与持久排空标志。
+        :return: 排空后的槽位快照。
+        """
+        slot_proof(request)
+        params = body or SlotDrainInput()
+        return UPDATE_GATE.enter_slot_drain(params.drain_hold_ms, persistent=params.persistent)
+
+    @router.post('/internal/slot-resume')
+    def slot_resume(request: Request) -> dict:
+        """切前校验失败时撤销排空态，恢复蓝组接单与后台调度。
+
+        :param request: 内部控制请求。
+        :return: 恢复后的槽位快照。
+        """
+        slot_proof(request)
+        return UPDATE_GATE.resume_slot()
 
     @router.post('/internal/v3/system-updates/stopped-activity')
     async def stopped_activity(request: Request, body: dict) -> dict:

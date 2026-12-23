@@ -54,11 +54,15 @@ from pydantic import StrictInt
 from pydantic import StrictStr
 from quota_protocol import quota_timestamp
 from sse_starlette.sse import EventSourceResponse
+from system_update_gate import initial_slot_stage
 from system_updates import wait_for_gateway_start
 from typing import Optional
+import asyncio
 import json
 import os
 import re
+import sqlite3
+import threading
 from main_sessions import ContinueManager
 from main_sessions import LoginManager
 from main_schedulers import OAuthRefreshScheduler
@@ -722,220 +726,302 @@ def _complete_remote_continue_recovery(operation_id: str) -> None:
         _m().continue_manager.cleanup(session.sid)
 
 
+class SlotLifecycleController:
+    """编排进程三阶段蓝绿生命周期控制器（`standby -> serving -> active`）。
+
+    - `standby`：零 DB 写、零 `reconcile`/`recover`、零后台循环，仅验证只读可读性；
+    - `serving`：初始化 SQLite（WAL）与运行时对象以承接代理/管理请求，仍不启动后台循环；
+    - `active`：仅在蓝组停止新调度后执行 `reconcile`/`recover`、启动全部后台循环并唤醒远端同步。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._serving_ready = False
+        self._background_sync_ready = False
+        self._background_ready = False
+        self.work_controllers: list = []
+        self.agy_tasks: list = []
+
+    def activate_serving(self) -> str:
+        """幂等推进至 `serving` 阶段：完成数据库初始化与运行时对象装配，不启动后台循环。
+
+        :return: 当前槽位阶段名称。
+        """
+        with self._lock:
+            if self._serving_ready:
+                return _m().UPDATE_GATE.slot_stage()
+            _m().init_db()
+            _m().PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+            _m().FLOWS_DIR.mkdir(parents=True, exist_ok=True)
+            _m().WORKSPACES_DIR.mkdir(parents=True, exist_ok=True)
+            _m().CA_DIR.mkdir(parents=True, exist_ok=True)
+            _m().runner = _m().Runner()
+            _m().cluster_service = (ClusterService(ClusterStore(_m().get_db, _m()._db_lock), _m().BENCH_DATA, _m().runner.client,
+                Path(os.environ.get('V3_CLUSTER_TRANSPORT_DIR', str(_m().BENCH_DATA / 'cluster-transport')))) if _m().V3_ENABLED else None)
+            _m().cluster_terminal_sessions = None
+            _m().cluster_runner = None
+            _m().cluster_logins = None
+            _m().cluster_bound_logins = None
+            _m().cluster_draft_logins = None
+            _m().cluster_continues = None
+            _m().migration_operations = None
+            _m().agy_migrations = _m().agy_placement = None
+            if _m().V3_ENABLED:
+                _m().account_runtime = AccountRuntime(_m().runner.client, _m().BENCH_DATA, _m().HOST_BENCH_DATA, _m().get_db, derive_v3_fingerprint, _m().cc2api_client,
+                    _m()._quota_identity, placement=_m().cluster_service.admit_local, locality=_m().cluster_service.owns_local)
+                _m().credential_ownership = CredentialOwnership(_m().account_runtime, _m().cc2api_client, _m().get_db, _m()._db_lock,
+                    read_profile=_m()._read_bench_profile_identity, mirror=_m()._sync_cc2api_credentials_to_profile,
+                    mirror_locked=_m()._sync_cc2api_credentials_to_profile_locked, profile_lock=_m()._profile_lock,
+                    identity=_m()._v3_cli_identity, read_identity=_m()._v3_cli_identity_readonly,
+                    validate=_m()._validate_cc2api_identity, find=_m()._find_cc2api_account_for_profile,
+                    idle=_m()._require_oauth_owner_transition_idle, available=_m()._require_cc2api_binding_available,
+                    creation_payload=_m()._cc2api_creation_payload, refresh=_m().runner.refresh_account_oauth_token,
+                    read_material=_m()._read_current_owner_material, read_bound_identity=_m()._read_remote_bound_identity,
+                    reauth_idle=_m()._remote_reauth_idle, reauth_publish=_m()._remote_reauth_publish,
+                    transition=_m()._account_owner_transition, sync_bound=_m()._sync_owner_credentials, matched_identity=_m()._v3_matched_cli_identity,
+                    prepare_initial=_m()._prepare_initial_remote_owner)
+                _m().account_runtime.credential_ownership = _m().credential_ownership
+                _m().account_runtime.cluster_service = _m().cluster_service
+                _m().migration_operations = MigrationOperations(MigrationCoordinator(_m().cluster_service, _m().account_runtime,
+                    _m().cc2api_client, _m()._quota_identity, _m()._node_migration_guard))
+                _m().agy_placement = AgyPlacement(_m().cluster_service, _m().account_runtime)
+                _m().agy_migrations = MigrationOperations(AgyMigrationCoordinator(_m().agy_placement))
+            _m().scheduler = _m().Scheduler(_m().runner)
+            _m().login_manager = _m().LoginManager(_m().runner.client)
+            _m().continue_manager = _m().ContinueManager(_m().runner)
+            _m().oauth_refresh_scheduler = _m().OAuthRefreshScheduler(_m().runner)
+            _m().warmup_scheduler = _m().WarmupScheduler(_m().scheduler)
+            _m().quota_guard = _m().QuotaGuard(_m().runner)
+            _m().project_iterations = None
+            _m().project_iteration_error = None
+            _m().projects_service = None
+            _m().warmup_pi_service = None
+            _m().pi_owners = AccountPiOwners()
+            _m().project_requester_settings = ProjectRequesterSettings(_m().BENCH_DATA / 'settings/project-requester.json')
+            library = None
+            if _m().account_runtime:
+                expects_prepared_library = bool(os.environ.get('V3_PREPARED_PROJECT_LIBRARY_IMAGE'))
+                try:
+                    if expects_prepared_library:
+                        library = load_prepared_library(_m().PROJECT_LIBRARY_DIR, _m().BENCH_DATA)
+                    else:
+                        library = ProjectLibrary(_m().PROJECT_LIBRARY_DIR).install(_m().BENCH_DATA)
+                except (ValueError, OSError) as error:
+                    if expects_prepared_library and _m().UPDATE_GATE.state()['phase'] == 'blocked':
+                        raise RuntimeError('候选项目库准备结果不可用') from error
+                    # 当前内容准入失败不能遮住已冻结的历史发布、实例与成果。
+                    _m().project_iteration_error = "项目内容库不可用：" + str(error)[:300]
+                try:
+                    _m().project_iterations = ProjectIterationManager(_m().BENCH_DATA, library, _m().get_db, _m()._db_lock,
+                        _m().scheduler.submit, _m()._project_execution_settings, _m()._quota_identity, _m()._stop_project_run,
+                        ProjectVerifier(_m().runner.client, _m().BENCH_DATA, _m().HOST_BENCH_DATA, _m().account_runtime.image), _m().scheduler.is_executing,
+                        admission=_m()._project_admission, execution_control=_m()._project_execution_control,
+                        schedule_admission=_m()._project_schedule_admission, concurrency_limit=_m().PER_ACCOUNT_CONCURRENCY,
+                        library_installed=True)
+                    _m().project_iterations.dialogue = _m().project_requester_settings.client()
+                    _m().account_runtime.set_project_iterations(_m().project_iterations)
+                    _m().project_iterations.review_admission = _m()._project_review_admission
+                    _m().project_iterations.review_refresh = _m()._project_review_refresh
+                except (ValueError, OSError) as error:
+                    # 新内容损坏只隔离新入口，原题库执行仍可使用。
+                    _m().project_iteration_error = "项目内容库不可用：" + str(error)[:300]
+            if _m().account_runtime and _m().cluster_service:
+                _m().cluster_terminal_sessions = TerminalSessions(NodeExecutions(_m().cluster_service.store, _m().account_runtime.release_id),
+                    _m().cluster_service, _m().account_runtime, _m().cc2api_client, _m()._remote_projects_quota_admit, _m()._projects_quota_release,
+                    run_quota_admit=_m()._remote_execution_quota_admit_locked, admission=_m()._remote_cli_admission)
+                remote_quota = RemoteTerminalQuota(_m().cluster_terminal_sessions, _m().quota_guard, _m()._quota_identity)
+                _m().cluster_terminal_sessions.quota_refresh = remote_quota.refresh
+                _m().cluster_terminal_sessions.quota_finalize = remote_quota.finalize
+                _m().cluster_runner = ClusterRunner(_m().cluster_terminal_sessions, _m()._quota_identity)
+                _m().cluster_runner.owners = RemoteOwnerTransitions(_m().cluster_terminal_sessions, _m().credential_ownership, _m()._read_bench_profile_identity)
+                _m().cluster_runner.credentials = RemoteCredentialRefresh(_m().cluster_terminal_sessions, _m().credential_ownership,
+                    _m()._oauth_owner_lock, _m()._quota_identity, lambda account: _m()._resolve_account_cli_version(account)[0])
+                _m().cluster_logins = ClusterAccountLogins(_m().cluster_terminal_sessions, _m().cluster_runner.credentials, _m()._oauth_owner_lock,
+                    _m()._save_remote_login_authorization, _m()._remote_login_admission)
+                _m().cluster_runner.logins = _m().cluster_logins
+                _m().cluster_bound_logins = ClusterBoundAccountLogins(_m().cluster_terminal_sessions, _m().cluster_runner.credentials, _m()._oauth_owner_lock,
+                    _m()._save_remote_bound_login_authorization, _m()._remote_login_admission)
+                _m().cluster_runner.bound_logins = _m().cluster_bound_logins
+                _m().cluster_draft_logins = ClusterDraftLogins(_m().cluster_terminal_sessions, _m()._oauth_owner_lock,
+                    _m()._save_remote_draft_profile, _m()._record_remote_draft_authorization,
+                    _m()._DEFAULT_FIVE_HOUR_USAGE_LIMIT_PERCENT, _m()._DEFAULT_SEVEN_DAY_USAGE_LIMIT_PERCENT, profile_lock=_m()._profile_lock,
+                    prepare_admission=_m()._mark_remote_draft_node_prepare)
+                _m().cluster_runner.draft_logins = _m().cluster_draft_logins
+                if _m().project_iterations:
+                    _m().cluster_runner.project_io = ClusterLegacyProjectIO(_m().cluster_runner, _m().project_iterations)
+                    _m().cluster_runner.project_io.programs = RemoteRunPrograms(_m().cluster_runner.project_io, _m()._oauth_owner_lock)
+                    _m().project_iterations.execution_io = _m().cluster_runner.project_io
+                    _m().cluster_terminal_sessions.run_prepare = _m().cluster_runner.project_io.prepare
+                _m().cluster_continues = ClusterContinues(_m().cluster_terminal_sessions, _m()._quota_identity)
+                _m().quota_guard.remote_api = RemoteApiQuota(_m().cluster_service, _m().account_runtime, _m()._quota_identity)
+            if _m().account_runtime and (_m().PROJECTS_AGENT_ENABLED or _m().WARMUP_PI_ENABLED):
+                research = Path(os.environ.get('PROJECTS_RESEARCH_DIR', str(Path(__file__).resolve().parent.parent.parent / 'resources/project-research')))
+                catalog = ProjectsCatalog(research, library)
+                pi = ProjectsPi()
+                if _m().PROJECTS_AGENT_ENABLED:
+                    terminal = ProjectsTerminal(_m().account_runtime, catalog, _m()._project_execution_settings, _m()._projects_quota_context,
+                        _m()._projects_quota_release, _m()._projects_credentials, quota_observation=_m()._projects_native_quota)
+                    terminal = ClusterProjectsTerminal(terminal, _m().cluster_terminal_sessions, _m()._quota_identity)
+                    verification = ProjectsVerification(catalog, terminal,
+                        ProjectVerifier(_m().runner.client, _m().BENCH_DATA, _m().HOST_BENCH_DATA, _m().account_runtime.image),
+                        pi, _m().project_requester_settings.agent_configuration, program=terminal.verify_program)
+                    _m().projects_service = ProjectsService(_m().BENCH_DATA, _m().get_db, _m()._db_lock, catalog, terminal, _m()._projects_account,
+                        _m()._projects_admission, _m().project_requester_settings.agent_configuration, verification, pi, _m()._quota_identity,
+                        owners=_m().pi_owners, view_admission=partial(_m()._projects_admission, snapshot_only=True))
+                    verification.event = _m().projects_service._event
+                    verification.accepted = _m().projects_service.accepted_work
+                if _m().WARMUP_PI_ENABLED:
+                    warmup_terminal = ProjectsTerminal(_m().account_runtime, catalog, _m()._project_execution_settings, _m()._projects_quota_context,
+                        _m()._projects_quota_release, _m()._projects_credentials, quota_observation=_m()._warmup_projects_native_quota, namespace='warmup')
+                    warmup_terminal = ClusterProjectsTerminal(warmup_terminal, _m().cluster_terminal_sessions, _m()._quota_identity)
+                    warmup_verification = ProjectsVerification(catalog, warmup_terminal,
+                        ProjectVerifier(_m().runner.client, _m().BENCH_DATA, _m().HOST_BENCH_DATA, _m().account_runtime.image),
+                        pi, _m().project_requester_settings.agent_configuration, program=warmup_terminal.verify_program)
+                    _m().warmup_pi_service = ProjectsService(_m().BENCH_DATA, _m().get_db, _m()._db_lock, catalog, warmup_terminal, _m()._projects_account,
+                        _m()._warmup_projects_admission, _m().project_requester_settings.agent_configuration, warmup_verification, pi, _m()._quota_identity,
+                        owners=_m().pi_owners, namespace='warmup', auto_cycle=True,
+                        view_admission=partial(_m()._warmup_projects_admission, snapshot_only=True))
+                    warmup_verification.event = _m().warmup_pi_service._event
+                    warmup_verification.accepted = _m().warmup_pi_service.accepted_work
+            self._serving_ready = True
+            if _m().UPDATE_GATE.slot_stage() == 'standby':
+                _m().UPDATE_GATE.set_slot_stage('serving')
+            return _m().UPDATE_GATE.slot_stage()
+
+    def _activate_background_sync(self) -> bool:
+        """同步部分后台接管：执行 `reconcile`/`recover`、清理残留容器并启动全部后台线程。
+
+        :return: 本次是否首次执行（用于仅创建一次 asyncio 后台协程）。
+        """
+        self.activate_serving()
+        with self._lock:
+            if self._background_sync_ready:
+                return False
+            if _m().V3_ENABLED and _m().account_runtime:
+                _m().account_runtime.reconcile()
+                _m().account_runtime.start()
+            if _m().cluster_terminal_sessions:
+                _m().cluster_terminal_sessions.recover()
+            if _m().cluster_runner and getattr(_m().cluster_runner, 'project_io', None):
+                _m().cluster_runner.project_io.programs.recover()
+            _m().quota_guard.recover()
+            if _m().account_runtime and _m().cluster_service:
+                _m().cluster_runner.start_recovery(_m()._complete_remote_run_recovery)
+                _m().cluster_continues.start_recovery(_m()._complete_remote_continue_recovery)
+            if _m().project_iterations and not _m().PROJECTS_AGENT_ENABLED:
+                _m().project_iterations.recover(_m().runner.cleanup_quota_run)
+            if _m().projects_service:
+                _m().projects_service.recover()
+            if _m().warmup_pi_service:
+                migrate_warmup_configuration(_m().get_db, _m()._db_lock)
+                _m().warmup_pi_service.recover()
+            # 清掉上次进程残留的 login 容器，避免重启后僵尸容器堆积
+            _m().login_manager.cleanup_stale()
+            _m().continue_manager.cleanup_stale()
+            _m().oauth_refresh_scheduler.cleanup_stale()
+            self.work_controllers = [_m()._account_work_controller(), _m()._account_work_controller(gateway_only=True)]
+            for controller in self.work_controllers:
+                controller.start()
+            _m().oauth_refresh_scheduler.start()
+            if not _m().V3_ENABLED:
+                _m().warmup_scheduler.start()
+            _m().quota_guard.start()
+            if _m().projects_service:
+                _m().projects_service.start_scheduler()
+            if _m().warmup_pi_service:
+                _m().warmup_pi_service.start_scheduler()
+            if _m().V3_ENABLED:
+                _m().scheduler.recover_window_waits()
+                _m().scheduler.recover_active_batches()
+            if _m().project_iterations and not _m().PROJECTS_AGENT_ENABLED:
+                _m().project_iterations.start()
+            if _m().account_runtime and _m().cluster_service:
+                _m().cluster_service.start_synchronization(_m().account_runtime, _m().cc2api_client, _m()._quota_identity,
+                    lambda account: _m()._resolve_account_cli_version(account)[0])
+                # 切流成为活跃槽后立即唤醒远端同步循环，缩短跨版本远端滚动等待。
+                _m().cluster_service.wake_synchronization()
+            self._background_sync_ready = True
+            return True
+
+    async def activate_background(self) -> str:
+        """幂等推进至完整 `active` 阶段并在事件循环启动异步后台巡检任务。
+
+        :return: 当前槽位阶段名称（`'active'`）。
+        """
+        first = await asyncio.to_thread(self._activate_background_sync)
+        if first and _m().V3_ENABLED:
+            self.agy_tasks = [_m().asyncio.create_task(loop()) for loop in (_m()._agy_auth_cleanup_loop, _m()._agy_kernel_reconcile_loop)]
+        self._background_ready = True
+        return _m().UPDATE_GATE.set_slot_stage('active')
+
+    async def shutdown(self) -> None:
+        """优雅关闭已启动的后台控制器、异步巡检任务及全部可选运行组件（兼容 Standby/Active 退出）。
+
+        :return: None。
+        """
+        for controller in self.work_controllers:
+            controller.close()
+        for task in self.agy_tasks:
+            task.cancel()
+        for task in self.agy_tasks:
+            try:
+                await task
+            except _m().asyncio.CancelledError:
+                pass
+        for attr, method in (
+            ('migration_operations', 'close'),
+            ('agy_migrations', 'close'),
+            ('warmup_scheduler', 'stop'),
+            ('warmup_pi_service', 'close'),
+            ('projects_service', 'close'),
+            ('project_iterations', 'stop'),
+            ('scheduler', 'stop_window_waits'),
+            ('quota_guard', 'stop'),
+            ('oauth_refresh_scheduler', 'stop'),
+        ):
+            obj = getattr(_m(), attr, None)
+            if obj is not None:
+                getattr(obj, method)()
+        if getattr(_m(), 'account_runtime', None):
+            if getattr(_m(), 'cluster_terminal_sessions', None):
+                if getattr(_m(), 'cluster_runner', None):
+                    if _m().cluster_runner.project_io and _m().cluster_runner.project_io.programs:
+                        _m().cluster_runner.project_io.programs.close()
+                    _m().cluster_runner.close()
+                if getattr(_m(), 'cluster_continues', None):
+                    _m().cluster_continues.close()
+                _m().cluster_terminal_sessions.close()
+            _m().account_runtime.stop()
+        if getattr(_m(), 'cluster_service', None):
+            _m().cluster_service.close()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if _m().V3_ENABLED and os.environ.get('V3_UPDATE_GATE_DIR') and _m().UPDATE_GATE.state()['phase'] not in ('idle', 'blocked'):
         raise RuntimeError('平台维护状态需要先对账，暂停初始化')
     if _m().V3_ENABLED and os.environ.get('V3_ORCHESTRATOR_GATEWAY_DEPENDENCY') == 'service_started':
         await wait_for_gateway_start(_m().CC2API_BASE_URL)
-    _m().init_db()
-    _m().PROFILES_DIR.mkdir(parents=True, exist_ok=True)
-    _m().FLOWS_DIR.mkdir(parents=True, exist_ok=True)
-    _m().WORKSPACES_DIR.mkdir(parents=True, exist_ok=True)
-    _m().CA_DIR.mkdir(parents=True, exist_ok=True)
-    _m().runner = _m().Runner()
-    _m().cluster_service = (ClusterService(ClusterStore(_m().get_db, _m()._db_lock), _m().BENCH_DATA, _m().runner.client,
-        Path(os.environ.get('V3_CLUSTER_TRANSPORT_DIR', str(_m().BENCH_DATA / 'cluster-transport')))) if _m().V3_ENABLED else None)
-    _m().cluster_terminal_sessions = None
-    _m().cluster_runner = None
-    _m().cluster_logins = None
-    _m().cluster_bound_logins = None
-    _m().cluster_draft_logins = None
-    _m().cluster_continues = None
-    _m().migration_operations = None
-    _m().agy_migrations = _m().agy_placement = None
-    if _m().V3_ENABLED:
-        _m().account_runtime = AccountRuntime(_m().runner.client, _m().BENCH_DATA, _m().HOST_BENCH_DATA, _m().get_db, derive_v3_fingerprint, _m().cc2api_client,
-            _m()._quota_identity, placement=_m().cluster_service.admit_local, locality=_m().cluster_service.owns_local)
-        _m().credential_ownership = CredentialOwnership(_m().account_runtime, _m().cc2api_client, _m().get_db, _m()._db_lock,
-            read_profile=_m()._read_bench_profile_identity, mirror=_m()._sync_cc2api_credentials_to_profile,
-            mirror_locked=_m()._sync_cc2api_credentials_to_profile_locked, profile_lock=_m()._profile_lock,
-            identity=_m()._v3_cli_identity, read_identity=_m()._v3_cli_identity_readonly,
-            validate=_m()._validate_cc2api_identity, find=_m()._find_cc2api_account_for_profile,
-            idle=_m()._require_oauth_owner_transition_idle, available=_m()._require_cc2api_binding_available,
-            creation_payload=_m()._cc2api_creation_payload, refresh=_m().runner.refresh_account_oauth_token,
-            read_material=_m()._read_current_owner_material,read_bound_identity=_m()._read_remote_bound_identity,
-            reauth_idle=_m()._remote_reauth_idle,reauth_publish=_m()._remote_reauth_publish,
-            transition=_m()._account_owner_transition,sync_bound=_m()._sync_owner_credentials,matched_identity=_m()._v3_matched_cli_identity,
-            prepare_initial=_m()._prepare_initial_remote_owner)
-        _m().account_runtime.credential_ownership = _m().credential_ownership
-        _m().account_runtime.cluster_service = _m().cluster_service
-        _m().migration_operations = MigrationOperations(MigrationCoordinator(_m().cluster_service, _m().account_runtime,
-            _m().cc2api_client, _m()._quota_identity, _m()._node_migration_guard))
-        _m().agy_placement = AgyPlacement(_m().cluster_service, _m().account_runtime)
-        _m().agy_migrations = MigrationOperations(AgyMigrationCoordinator(_m().agy_placement))
-        _m().account_runtime.reconcile()
-        _m().account_runtime.start()
-    _m().scheduler = _m().Scheduler(_m().runner)
-    _m().login_manager = _m().LoginManager(_m().runner.client)
-    _m().continue_manager = _m().ContinueManager(_m().runner)
-    _m().oauth_refresh_scheduler = _m().OAuthRefreshScheduler(_m().runner)
-    _m().warmup_scheduler = _m().WarmupScheduler(_m().scheduler)
-    _m().quota_guard = _m().QuotaGuard(_m().runner)
-    _m().project_iterations = None
-    _m().project_iteration_error = None
-    _m().projects_service = None
-    _m().warmup_pi_service = None
-    _m().pi_owners = AccountPiOwners()
-    _m().project_requester_settings = ProjectRequesterSettings(_m().BENCH_DATA / 'settings/project-requester.json')
-    if _m().account_runtime:
-        library = None
-        expects_prepared_library = bool(os.environ.get('V3_PREPARED_PROJECT_LIBRARY_IMAGE'))
-        try:
-            if expects_prepared_library:
-                library = load_prepared_library(_m().PROJECT_LIBRARY_DIR, _m().BENCH_DATA)
-            else:
-                library = ProjectLibrary(_m().PROJECT_LIBRARY_DIR).install(_m().BENCH_DATA)
-        except (ValueError, OSError) as error:
-            if expects_prepared_library and _m().UPDATE_GATE.state()['phase'] == 'blocked':
-                raise RuntimeError('候选项目库准备结果不可用') from error
-            # 当前内容准入失败不能遮住已冻结的历史发布、实例与成果。
-            _m().project_iteration_error = "项目内容库不可用：" + str(error)[:300]
-        try:
-            _m().project_iterations = ProjectIterationManager(_m().BENCH_DATA, library, _m().get_db, _m()._db_lock,
-                _m().scheduler.submit, _m()._project_execution_settings, _m()._quota_identity, _m()._stop_project_run,
-                ProjectVerifier(_m().runner.client, _m().BENCH_DATA, _m().HOST_BENCH_DATA, _m().account_runtime.image), _m().scheduler.is_executing,
-                admission=_m()._project_admission, execution_control=_m()._project_execution_control,
-                schedule_admission=_m()._project_schedule_admission, concurrency_limit=_m().PER_ACCOUNT_CONCURRENCY,
-                library_installed=True)
-            _m().project_iterations.dialogue = _m().project_requester_settings.client()
-            _m().account_runtime.set_project_iterations(_m().project_iterations)
-            _m().project_iterations.review_admission=_m()._project_review_admission
-            _m().project_iterations.review_refresh = _m()._project_review_refresh
-        except (ValueError, OSError) as error:
-            # 新内容损坏只隔离新入口，原题库执行仍可使用。
-            _m().project_iteration_error = "项目内容库不可用：" + str(error)[:300]
-    if _m().account_runtime and _m().cluster_service:
-        _m().cluster_terminal_sessions = TerminalSessions(NodeExecutions(_m().cluster_service.store, _m().account_runtime.release_id),
-            _m().cluster_service, _m().account_runtime, _m().cc2api_client, _m()._remote_projects_quota_admit, _m()._projects_quota_release,
-            run_quota_admit=_m()._remote_execution_quota_admit_locked,admission=_m()._remote_cli_admission)
-        remote_quota = RemoteTerminalQuota(_m().cluster_terminal_sessions, _m().quota_guard, _m()._quota_identity)
-        _m().cluster_terminal_sessions.quota_refresh = remote_quota.refresh
-        _m().cluster_terminal_sessions.quota_finalize = remote_quota.finalize
-        _m().cluster_terminal_sessions.recover()
-        _m().cluster_runner = ClusterRunner(_m().cluster_terminal_sessions, _m()._quota_identity)
-        _m().cluster_runner.owners=RemoteOwnerTransitions(_m().cluster_terminal_sessions,_m().credential_ownership,_m()._read_bench_profile_identity)
-        _m().cluster_runner.credentials=RemoteCredentialRefresh(_m().cluster_terminal_sessions,_m().credential_ownership,
-            _m()._oauth_owner_lock,_m()._quota_identity,lambda account:_m()._resolve_account_cli_version(account)[0])
-        _m().cluster_logins=ClusterAccountLogins(_m().cluster_terminal_sessions,_m().cluster_runner.credentials,_m()._oauth_owner_lock,
-            _m()._save_remote_login_authorization,_m()._remote_login_admission)
-        _m().cluster_runner.logins=_m().cluster_logins
-        _m().cluster_bound_logins=ClusterBoundAccountLogins(_m().cluster_terminal_sessions,_m().cluster_runner.credentials,_m()._oauth_owner_lock,
-            _m()._save_remote_bound_login_authorization,_m()._remote_login_admission)
-        _m().cluster_runner.bound_logins=_m().cluster_bound_logins
-        _m().cluster_draft_logins=ClusterDraftLogins(_m().cluster_terminal_sessions,_m()._oauth_owner_lock,
-            _m()._save_remote_draft_profile,_m()._record_remote_draft_authorization,
-            _m()._DEFAULT_FIVE_HOUR_USAGE_LIMIT_PERCENT,_m()._DEFAULT_SEVEN_DAY_USAGE_LIMIT_PERCENT,profile_lock=_m()._profile_lock,
-            prepare_admission=_m()._mark_remote_draft_node_prepare)
-        _m().cluster_runner.draft_logins=_m().cluster_draft_logins
-        if _m().project_iterations:
-            _m().cluster_runner.project_io = ClusterLegacyProjectIO(_m().cluster_runner,_m().project_iterations)
-            _m().cluster_runner.project_io.programs=RemoteRunPrograms(_m().cluster_runner.project_io,_m()._oauth_owner_lock)
-            _m().cluster_runner.project_io.programs.recover()
-            _m().project_iterations.execution_io = _m().cluster_runner.project_io
-            _m().cluster_terminal_sessions.run_prepare = _m().cluster_runner.project_io.prepare
-        _m().cluster_continues = ClusterContinues(_m().cluster_terminal_sessions, _m()._quota_identity)
-    _m().quota_guard.recover()
-    if _m().account_runtime and _m().cluster_service:
-        _m().quota_guard.remote_api = RemoteApiQuota(_m().cluster_service, _m().account_runtime, _m()._quota_identity)
-        _m().cluster_runner.start_recovery(_m()._complete_remote_run_recovery)
-        _m().cluster_continues.start_recovery(_m()._complete_remote_continue_recovery)
-    if _m().project_iterations and not _m().PROJECTS_AGENT_ENABLED:
-        _m().project_iterations.recover(_m().runner.cleanup_quota_run)
-    if _m().account_runtime and (_m().PROJECTS_AGENT_ENABLED or _m().WARMUP_PI_ENABLED):
-        research = Path(os.environ.get('PROJECTS_RESEARCH_DIR', str(Path(__file__).resolve().parent.parent.parent / 'resources/project-research')))
-        catalog = ProjectsCatalog(research, library)
-        pi = ProjectsPi()
-        if _m().PROJECTS_AGENT_ENABLED:
-            terminal = ProjectsTerminal(_m().account_runtime, catalog, _m()._project_execution_settings, _m()._projects_quota_context,
-                _m()._projects_quota_release, _m()._projects_credentials, quota_observation=_m()._projects_native_quota)
-            terminal = ClusterProjectsTerminal(terminal, _m().cluster_terminal_sessions, _m()._quota_identity)
-            verification = ProjectsVerification(catalog, terminal,
-                ProjectVerifier(_m().runner.client, _m().BENCH_DATA, _m().HOST_BENCH_DATA, _m().account_runtime.image),
-                pi, _m().project_requester_settings.agent_configuration, program=terminal.verify_program)
-            _m().projects_service = ProjectsService(_m().BENCH_DATA, _m().get_db, _m()._db_lock, catalog, terminal, _m()._projects_account,
-                _m()._projects_admission, _m().project_requester_settings.agent_configuration, verification, pi, _m()._quota_identity,
-                owners=_m().pi_owners, view_admission=partial(_m()._projects_admission, snapshot_only=True))
-            verification.event = _m().projects_service._event
-            verification.accepted = _m().projects_service.accepted_work
-            _m().projects_service.recover()
-        if _m().WARMUP_PI_ENABLED:
-            warmup_terminal = ProjectsTerminal(_m().account_runtime, catalog, _m()._project_execution_settings, _m()._projects_quota_context,
-                _m()._projects_quota_release, _m()._projects_credentials, quota_observation=_m()._warmup_projects_native_quota, namespace='warmup')
-            warmup_terminal = ClusterProjectsTerminal(warmup_terminal, _m().cluster_terminal_sessions, _m()._quota_identity)
-            warmup_verification = ProjectsVerification(catalog, warmup_terminal,
-                ProjectVerifier(_m().runner.client, _m().BENCH_DATA, _m().HOST_BENCH_DATA, _m().account_runtime.image),
-                pi, _m().project_requester_settings.agent_configuration, program=warmup_terminal.verify_program)
-            _m().warmup_pi_service = ProjectsService(_m().BENCH_DATA, _m().get_db, _m()._db_lock, catalog, warmup_terminal, _m()._projects_account,
-                _m()._warmup_projects_admission, _m().project_requester_settings.agent_configuration, warmup_verification, pi, _m()._quota_identity,
-                owners=_m().pi_owners, namespace='warmup', auto_cycle=True,
-                view_admission=partial(_m()._warmup_projects_admission, snapshot_only=True))
-            warmup_verification.event = _m().warmup_pi_service._event
-            warmup_verification.accepted = _m().warmup_pi_service.accepted_work
-            migrate_warmup_configuration(_m().get_db, _m()._db_lock)
-            _m().warmup_pi_service.recover()
-    # 清掉上次进程残留的 login 容器，避免重启后僵尸容器堆积
-    _m().login_manager.cleanup_stale()
-    _m().continue_manager.cleanup_stale()
-    _m().oauth_refresh_scheduler.cleanup_stale()
-    work_controllers = [_m()._account_work_controller(), _m()._account_work_controller(gateway_only=True)]
-    for controller in work_controllers:
-        controller.start()
-    _m().oauth_refresh_scheduler.start()
-    if not _m().V3_ENABLED:
-        _m().warmup_scheduler.start()
-    _m().quota_guard.start()
-    if _m().projects_service:
-        _m().projects_service.start_scheduler()
-    if _m().warmup_pi_service:
-        _m().warmup_pi_service.start_scheduler()
-    if _m().V3_ENABLED:
-        _m().scheduler.recover_window_waits()
-        _m().scheduler.recover_active_batches()
-    if _m().project_iterations and not _m().PROJECTS_AGENT_ENABLED:
-        _m().project_iterations.start()
-    if _m().account_runtime and _m().cluster_service:
-        _m().cluster_service.start_synchronization(_m().account_runtime, _m().cc2api_client, _m()._quota_identity,
-            lambda account: _m()._resolve_account_cli_version(account)[0])
-    agy_tasks = [_m().asyncio.create_task(loop()) for loop in (_m()._agy_auth_cleanup_loop, _m()._agy_kernel_reconcile_loop)] if _m().V3_ENABLED else []
+    controller = SlotLifecycleController()
+    app.state.slot_controller = controller
+    stage = initial_slot_stage()
+    _m().UPDATE_GATE.set_slot_stage(stage)
+    if stage == 'standby':
+        # 待机槽仅执行只读 DB 校验，严禁写 SQLite、reconcile/recover 或启动后台循环。
+        db_path = Path(_m().DB_PATH)
+        if db_path.is_file():
+            ro_conn = sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=5.0)
+            try:
+                ro_conn.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone()
+            finally:
+                ro_conn.close()
+    else:
+        controller.activate_serving()
+        await controller.activate_background()
     try:
         yield
     finally:
-        for controller in work_controllers:
-            controller.close()
-        for task in agy_tasks:
-            task.cancel()
-        for task in agy_tasks:
-            try:
-                await task
-            except _m().asyncio.CancelledError:
-                pass
-        if _m().migration_operations:
-            _m().migration_operations.close()
-        if _m().agy_migrations:
-            _m().agy_migrations.close()
-        _m().warmup_scheduler.stop()
-        if _m().warmup_pi_service:
-            _m().warmup_pi_service.close()
-        if _m().projects_service:
-            _m().projects_service.close()
-        if _m().project_iterations:
-            _m().project_iterations.stop()
-        _m().scheduler.stop_window_waits()
-        _m().quota_guard.stop()
-        _m().oauth_refresh_scheduler.stop()
-        if _m().account_runtime:
-            if _m().cluster_terminal_sessions:
-                if _m().cluster_runner:
-                    if _m().cluster_runner.project_io and _m().cluster_runner.project_io.programs:
-                        _m().cluster_runner.project_io.programs.close()
-                    _m().cluster_runner.close()
-                if _m().cluster_continues:
-                    _m().cluster_continues.close()
-                _m().cluster_terminal_sessions.close()
-            _m().account_runtime.stop()
-        if _m().cluster_service:
-            _m().cluster_service.close()
+        await controller.shutdown()
 
 
 # ---------- tasks ----------

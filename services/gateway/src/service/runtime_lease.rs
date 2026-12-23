@@ -90,6 +90,14 @@ impl RuntimeState {
     }
 }
 
+/// 门禁进入结果，区分正常放行、等待超时与命中滚动排空租约需立即改选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GateEnterResult {
+    Admitted,
+    Timeout,
+    Draining,
+}
+
 /// 原子保护账号 CLI 占用与 API 活跃请求增加的门禁。
 pub struct RuntimeGate {
     state: Mutex<RuntimeState>,
@@ -220,29 +228,84 @@ impl RuntimeGate {
 
     /// 等待维护门禁并原子进入 API 活动区，普通 CLI 不阻塞 API。
     /// @param timeout 最长等待时长。
-    /// @return 成功返回 true 并增加 API 活动计数，超时返回 false。
+    /// @return 成功返回 true 并增加 API 活动计数，超时或命中滚动排空返回 false。
     pub async fn enter(&self, timeout: Duration) -> bool {
-        self.enter_api(timeout, None).await
+        matches!(
+            self.enter_or_draining(timeout, None).await,
+            GateEnterResult::Admitted
+        )
     }
 
-    /// V2 已归属的工具回执允许在原节点迁移排空期进入原账号槽位。
+    /// V2 已归属的工具回执允许在原节点迁移/滚动排空期进入原账号槽位。
     /// @param timeout 最长等待时长。@param continuation 由网关核验并经原 sender 确认的原轮。
     /// @return 原账号实际活动准入结果。
     pub(super) async fn enter_tui(&self, timeout: Duration, continuation: bool) -> bool {
-        self.enter_api(timeout, Some(continuation)).await
+        matches!(
+            self.enter_or_draining(timeout, Some(continuation)).await,
+            GateEnterResult::Admitted
+        )
     }
 
-    /// 新 V2 轮在节点排空时不可唤醒环境。@return 节点迁移当前持有排他租约。
+    /// 查询当前账号是否持有未过期（或待对账）的排他维护租约，供选号阶段优先避开。
+    /// @return 持有有效排他租约时为真。
+    pub(crate) fn has_exclusive_lease(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .lease
+            .as_ref()
+            .is_some_and(|lease| {
+                lease.exclusive && (lease.phase == "reconcile" || lease.expires_at > now())
+            })
+    }
+
+    /// 查询当前账号是否持有滚动排空类排他租约（节点迁移、节点同步、系统滚动更新）。
+    /// @return 持有有效滚动排空租约时为真。
+    pub(crate) fn has_rolling_drain_lease(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .lease
+            .as_ref()
+            .is_some_and(|lease| {
+                lease.exclusive
+                    && is_rolling_drain_owner(&lease.owner)
+                    && (lease.phase == "reconcile" || lease.expires_at > now())
+            })
+    }
+
+    /// 异步等待该账号进入滚动排空类排他租约，供 `AccountQueue::acquire` 等槽期间通过 `tokio::select!` 0ms 唤醒改选。
+    /// @return 进入滚动排空态后立即返回。
+    pub(crate) async fn wait_rolling_drain(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.has_rolling_drain_lease() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// 新 V2 轮在节点排空时不可唤醒环境。@return 节点迁移或滚动更新当前持有排他租约。
     pub(super) fn node_migration_draining(&self) -> bool {
         self.state
             .lock()
             .unwrap()
             .lease
             .as_ref()
-            .is_some_and(|lease| lease.exclusive && node_migration_owner(&lease.owner))
+            .is_some_and(|lease| lease.exclusive && is_rolling_drain_owner(&lease.owner))
     }
 
-    async fn enter_api(&self, timeout: Duration, tui: Option<bool>) -> bool {
+    /// 区分正常准入、超时与命中滚动排空租约的门禁等待：非续轮遇到滚动排空租约立即返回 `Draining` 驱动 0ms 改选。
+    /// @param timeout 最长等待时长。@param tui `Some(true)` 表示已核验的原工具续轮，允许在排空期完成收口。
+    /// @return 准入结果。
+    pub(crate) async fn enter_or_draining(
+        &self,
+        timeout: Duration,
+        tui: Option<bool>,
+    ) -> GateEnterResult {
         tokio::time::timeout(timeout, async {
             loop {
                 let changed = self.changed.notified();
@@ -254,26 +317,29 @@ impl RuntimeGate {
                     if exclusive.is_none()
                         || (tui == Some(true)
                             && exclusive.is_some_and(|lease| {
-                                node_migration_owner(&lease.owner)
+                                is_rolling_drain_owner(&lease.owner)
                                     && lease.phase == "draining"
                                     && lease.expires_at > now()
                             }))
                     {
                         self.active.fetch_add(1, Ordering::SeqCst);
-                        return true;
+                        return GateEnterResult::Admitted;
                     }
-                    if tui.is_some()
-                        && exclusive.is_some_and(|lease| node_migration_owner(&lease.owner))
+                    if tui != Some(true)
+                        && exclusive.is_some_and(|lease| {
+                            is_rolling_drain_owner(&lease.owner)
+                                && (lease.phase == "reconcile" || lease.expires_at > now())
+                        })
                     {
-                        // 迁移中不要让等待的新轮占着普通槽位挡住原工具续轮。
-                        return false;
+                        // 滚动排空/迁移中不要让等待的新请求占槽干等，立即返回 Draining 改选健康同组账号。
+                        return GateEnterResult::Draining;
                     }
                 }
                 changed.await;
             }
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(GateEnterResult::Timeout)
     }
 
     /// 等待排他维护关闭门禁，让后台准备先取消。
@@ -494,6 +560,15 @@ impl RuntimeGate {
         json!({"lease": holders.first(), "holders": holders, "cli_capacity": CLI_CAPACITY,
             "active": self.active.load(Ordering::SeqCst), "importing": self.importing.load(Ordering::SeqCst)})
     }
+}
+
+/// 判断排他租约是否属于滚动排空类维护（节点迁移、节点同步、系统滚动更新）。
+/// @param owner 租约持有者标识。@return 属于滚动排空类维护时为真。
+pub(crate) fn is_rolling_drain_owner(owner: &str) -> bool {
+    node_migration_owner(owner)
+        || owner.starts_with("node-sync:")
+        || owner.starts_with("maintenance:node-sync:")
+        || owner.starts_with("maintenance:system-update:")
 }
 
 /// 检查固定的节点迁移持有者范围。@param owner 网关原持有者。@return 是有效迁移标识时为真。

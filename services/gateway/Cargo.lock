@@ -3,6 +3,35 @@
 version = 4
 
 [[package]]
+name = "account-sender"
+version = "1.6.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "hex",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "libc",
+ "percent-encoding",
+ "regex",
+ "reqwest",
+ "sender-protocol",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tokio-socks",
+ "tokio-stream",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -306,6 +335,7 @@ dependencies = [
 name = "claude-code-gateway"
 version = "1.6.0"
 dependencies = [
+ "account-sender",
  "axum",
  "base64 0.22.1",
  "brotli",
@@ -332,6 +362,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "scopeguard",
+ "sender-protocol",
  "serde",
  "serde_json",
  "sha2",
@@ -1881,6 +1912,45 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+
+[[package]]
+name = "sender-protocol"
+version = "1.6.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "hex",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "ml-kem",
+ "once_cell",
+ "percent-encoding",
+ "rand",
+ "regex",
+ "reqwest",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "static_init",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "uuid",
+ "webpki-roots 0.26.11",
+ "x25519-dalek",
+ "xxhash-rust",
+ "zstd",
+]
 
 [[package]]
 name = "serde"

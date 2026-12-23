@@ -645,7 +645,7 @@ def v3_transport(account_id: int, wake: bool = True, tui_previous_release: bool 
         if _m().cluster_service and _m().cluster_service.store.assignment(account['id'])['kind'] == 'ssh':
             if not wake:
                 binding = _m().cluster_service.existing_remote_transport(account, _m().account_runtime,
-                    allow_previous_release=tui_previous_release and configuration.get('request_backend') == 'tui_v2')
+                    allow_previous_release=(tui_previous_release and configuration.get('request_backend') == 'tui_v2'))
             else:
                 if _m().credential_ownership:
                     _m().credential_ownership.guard(account)

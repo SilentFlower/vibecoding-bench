@@ -1,39 +1,12 @@
-use crate::service::native_contract::NativeSourceVersion;
+pub use sender_protocol::model::{
+    DiagnosticParameters, NATIVE_OBSERVATION_HEADER, NativeRequestObservation,
+    NativeRuntimeObservation, NativeStartSource, RequestLogMode, TuiBodySource,
+    TuiInstructionLocation, TuiSessionOrigin, is_anthropic_request_id, safe_model,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-
-/// 请求入口冻结的内容记录级别；历史私有作业默认只保存摘要。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RequestLogMode {
-    #[default]
-    Info,
-    Debug,
-}
-
-impl RequestLogMode {
-    /// 返回管理设置使用的稳定字符串。
-    /// @return info 或 debug。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Info => "info",
-            Self::Debug => "debug",
-        }
-    }
-
-    /// 解析管理端字符串，未知值由调用边界明确处理。
-    /// @param value 设置中的原始字符串。
-    /// @return 已知模式或 None。
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "info" => Some(Self::Info),
-            "debug" => Some(Self::Debug),
-            _ => None,
-        }
-    }
-}
 
 /// 一次已鉴权 messages 请求的诊断摘要；不包含请求或响应正文。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,124 +51,6 @@ pub struct NativeRejection {
     pub reason: Option<String>,
     pub capture_id: String,
     pub capture_status: String,
-}
-
-/// 实际提交给上游的白名单参数，未知字段保留为空。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct DiagnosticParameters {
-    pub model: Option<String>,
-    pub max_tokens: Option<u64>,
-    pub thinking_type: Option<String>,
-    pub thinking_budget: Option<u64>,
-    pub effort: Option<String>,
-    pub stream: Option<bool>,
-    pub tools_count: Option<usize>,
-}
-
-/// 受信任 sender 从原生组装快照提取的白名单观察；不包含业务正文或凭据。
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct NativeRequestObservation {
-    #[serde(default, skip_serializing_if = "NativeSourceVersion::is_default")]
-    pub source_version: NativeSourceVersion,
-    pub schema_version: u8,
-    pub parameters: DiagnosticParameters,
-    pub session_id: Option<String>,
-    pub previous_message_id: Option<String>,
-    pub body_sha256: String,
-    #[serde(default)]
-    pub capture_status: Option<String>,
-    #[serde(default)]
-    pub runtime: Option<NativeRuntimeObservation>,
-}
-
-/// 原生工作进程的实际启动来源。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NativeStartSource {
-    Exec,
-    CriuRestore,
-}
-
-/// 原生请求实际使用的进程与本地阶段计时，所有耗时来自单调时钟。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeRuntimeObservation {
-    pub worker_id: String,
-    pub worker_pid: u32,
-    pub kernel_generation: Option<String>,
-    pub warm_hit: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start_source: Option<NativeStartSource>,
-    pub preparation_wait_ms: u64,
-    pub checkout_ms: u64,
-    pub worker_start_ms: Option<u64>,
-    pub prepared_ms: u64,
-}
-
-impl NativeRuntimeObservation {
-    /// 校验发送器报告的进程身份和阶段包含关系。@return 是否可进入持久诊断。
-    pub(crate) fn is_valid(&self) -> bool {
-        Uuid::parse_str(&self.worker_id).is_ok()
-            && self.worker_pid != 0
-            && self
-                .kernel_generation
-                .as_ref()
-                .is_none_or(|id| Uuid::parse_str(id).is_ok())
-            && self.preparation_wait_ms.saturating_add(self.checkout_ms)
-                <= self.prepared_ms.saturating_add(2)
-            && self
-                .worker_start_ms
-                .is_none_or(|elapsed| elapsed <= self.checkout_ms.saturating_add(2))
-    }
-}
-
-/// 仅在网关与 sender 之间传递的原生观察头，消费后移除。
-pub(crate) const NATIVE_OBSERVATION_HEADER: &str = "x-v3-native-observation";
-
-impl DiagnosticParameters {
-    /// 从请求中提取可用于诊断和延迟分组的既有白名单参数。
-    /// @param body 已解析的请求，不保留正文或任意扩展字段。
-    /// @return 缺失或非法字段保持未知的参数摘要。
-    pub fn from_request(body: &Value) -> Self {
-        Self {
-            model: body
-                .get("model")
-                .and_then(Value::as_str)
-                .and_then(safe_model),
-            max_tokens: body.get("max_tokens").and_then(Value::as_u64),
-            thinking_type: body
-                .pointer("/thinking/type")
-                .and_then(Value::as_str)
-                .filter(|value| ["enabled", "disabled", "adaptive"].contains(value))
-                .map(str::to_owned),
-            thinking_budget: body
-                .pointer("/thinking/budget_tokens")
-                .and_then(Value::as_u64),
-            effort: body
-                .pointer("/output_config/effort")
-                .and_then(Value::as_str)
-                .filter(|value| {
-                    ["low", "medium", "high", "xhigh", "max", "default", "none"].contains(value)
-                })
-                .map(str::to_owned),
-            stream: body.get("stream").and_then(Value::as_bool),
-            tools_count: body.get("tools").and_then(Value::as_array).map(Vec::len),
-        }
-    }
-}
-
-/// 只保留安全模型标识，不能把请求正文或凭据片段带入诊断和统计键。
-/// @param value 外部模型值。
-/// @return 符合既有白名单时的模型名。
-pub(crate) fn safe_model(value: &str) -> Option<String> {
-    (value.len() <= 128
-        && value.starts_with("claude-")
-        && !value.contains("sk-ant-")
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)))
-    .then(|| value.to_owned())
 }
 
 /// 同一账号内可关联的会话和线程摘要，所有身份均为散列。
@@ -322,93 +177,6 @@ pub struct DiagnosticQuery {
     pub outcome: Option<String>,
     pub since: Option<String>,
     pub until: Option<String>,
-}
-
-/// 已取得同轮模型响应的 V2 正文来源。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TuiBodySource {
-    InteractiveCli,
-    AccountSender,
-}
-
-impl TuiBodySource {
-    /// 识别私有协议的已知正文来源。@param value 发送器回执值。@return 匹配的来源。
-    pub(crate) fn from_wire(value: &str) -> Option<Self> {
-        match value {
-            "interactive_cli" => Some(Self::InteractiveCli),
-            "account_sender" => Some(Self::AccountSender),
-            _ => None,
-        }
-    }
-
-    /// 返回私有响应头所用的值。@return 对应的协议字符串。
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::InteractiveCli => "interactive_cli",
-            Self::AccountSender => "account_sender",
-        }
-    }
-}
-
-/// 已取得同轮模型响应的 V2 会话启动或复用来源。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TuiSessionOrigin {
-    NewSession,
-    LiveProcess,
-    DiskResume,
-    ExternalImport,
-}
-
-impl TuiSessionOrigin {
-    /// 识别私有协议的已知会话来源。@param value 发送器回执值。@return 匹配的来源。
-    pub(crate) fn from_wire(value: &str) -> Option<Self> {
-        match value {
-            "new_session" => Some(Self::NewSession),
-            "live_process" => Some(Self::LiveProcess),
-            "disk_resume" => Some(Self::DiskResume),
-            "external_import" => Some(Self::ExternalImport),
-            _ => None,
-        }
-    }
-
-    /// 返回私有响应头所用的值。@return 对应的协议字符串。
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::NewSession => "new_session",
-            Self::LiveProcess => "live_process",
-            Self::DiskResume => "disk_resume",
-            Self::ExternalImport => "external_import",
-        }
-    }
-}
-
-/// 普通 Messages 显式顶层业务指令在实际模型请求中的落点。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TuiInstructionLocation {
-    System,
-    UserReminder,
-}
-
-impl TuiInstructionLocation {
-    /// 识别已知业务指令落点。@param value 发送器回执值。@return 匹配的落点。
-    pub(crate) fn from_wire(value: &str) -> Option<Self> {
-        match value {
-            "system" => Some(Self::System),
-            "user_reminder" => Some(Self::UserReminder),
-            _ => None,
-        }
-    }
-
-    /// 返回私有响应头所用的值。@return 对应的协议字符串。
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::UserReminder => "user_reminder",
-        }
-    }
 }
 
 /// Claude 公共设置对本次请求采取的处理动作。
@@ -792,14 +560,6 @@ pub struct DiagnosticPage {
     pub health: DiagnosticHealth,
     /// 保持账号、时间与关联条件的全量结果分类计数。
     pub counts: DiagnosticCounts,
-}
-
-/// 核对 Claude API 的标准请求 ID。@param value 响应标识。@return 是否符合已有公开格式。
-pub(crate) fn is_anthropic_request_id(value: &str) -> bool {
-    value.len() <= 128
-        && value
-            .strip_prefix("req_")
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// 规范化响应关联 ID，非标准头值只保存散列。

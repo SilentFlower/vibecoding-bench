@@ -6,11 +6,12 @@ default-run = "claude-code-gateway"
 
 [features]
 # 只供隔离容器演练显式编译；正式构建不包含额外信任根读取代码。
-v3-verification = []
+v3-verification = ["sender-protocol/v3-verification"]
 # 只供独立回环验收二进制编译。
 tui-v2-candidate = []
 
 [dependencies]
+sender-protocol = { path = "../sender/crates/sender-protocol" }
 # HTTP
 axum = { version = "0.7", features = ["macros", "ws"] }
 tokio-tungstenite = "0.24"
@@ -83,6 +84,10 @@ rust-embed = "8"
 flate2 = "1"
 brotli = "3"
 zstd = "0.12"
+
+[dev-dependencies]
+account-sender = { path = "../sender/crates/account-sender", features = ["test-support"] }
+sender-protocol = { path = "../sender/crates/sender-protocol", features = ["test-support"] }
 
 [patch.crates-io]
 rustls = { path = "craftls/rustls" }

@@ -177,7 +177,7 @@ impl GatewayService {
             None => queue.acquire(timeout, slot_units).await,
         }
         .map_err(|error| match error {
-            QueueWaitError::Closed => GatewayAdmissionError::Queue(error),
+            QueueWaitError::Closed | QueueWaitError::Draining => GatewayAdmissionError::Queue(error),
             _ => GatewayAdmissionError::Rpm(AppError::AdmissionLimited { retry_after: 1 }),
         })?;
         request.phase(RequestPhase::Preparing);
@@ -1913,6 +1913,31 @@ impl GatewayService {
                         preserved_reconnect = reconnect;
                         continue;
                     }
+                    Err(GatewayAdmissionError::Queue(QueueWaitError::Draining))
+                        if !auxiliary
+                            && replay_route.is_none()
+                            && request.check_deadline().is_ok()
+                            && ((can_reselect && !owned_tool_group)
+                                || (owned_tool_group && history_can_move)) =>
+                    {
+                        // 满槽等待期间账号进入滚动排空：0ms 归还预留并立即改选健康同组账号。
+                        if let Some(turn) = turn.take() {
+                            turn.release_rejected_prepare().await?;
+                        }
+                        if (owned_tool_group || local_fork.is_some()) && history_can_move {
+                            history_fallback = true;
+                        }
+                        diagnostics::retry_reason("tui_account_draining");
+                        exclude_ids.push(account.id);
+                        preserved_reconnect = reconnect;
+                        continue;
+                    }
+                    Err(GatewayAdmissionError::Queue(QueueWaitError::Draining)) => {
+                        return Err(GatewayAdmissionError::Rpm(AppError::AdmissionLimited {
+                            retry_after: 1,
+                        })
+                        .report_tui(classifier_writer));
+                    }
                     Err(error) => return Err(error.report_tui(classifier_writer)),
                 };
                 let original_tool = owned_tool_group && prepared.continuation;
@@ -2548,6 +2573,14 @@ impl GatewayService {
                 Err(GatewayAdmissionError::Queue(QueueWaitError::Timeout)) => {
                     warn!(
                         "account {} slot wait timed out, falling back to another account",
+                        account.id
+                    );
+                    exclude_ids.push(account.id);
+                    continue;
+                }
+                Err(GatewayAdmissionError::Queue(QueueWaitError::Draining)) => {
+                    warn!(
+                        "account {} entered rolling drain while waiting for slot, rerouting immediately",
                         account.id
                     );
                     exclude_ids.push(account.id);

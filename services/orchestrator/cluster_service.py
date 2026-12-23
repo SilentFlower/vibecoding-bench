@@ -32,7 +32,12 @@ from cluster_store import ClusterStore
 from proxy_references import url_fingerprint
 from task_proxy import ProxySelectionConflict
 from cluster_deployment import NodeDeployment, NodeImagePreparationError, node_container_name
-from system_update_rollout import local_install_sources, read_rollout
+from system_update_rollout import (
+    local_install_sources,
+    read_rollout,
+    remote_node_environment_rollout,
+    remote_node_rollout,
+)
 from cluster_synchronization import (
     NodeAccountRestorePartialError,
     NodeCliPreparationError,
@@ -177,6 +182,11 @@ class ClusterService:
         """接入原运行时后自动核对已托管节点。:param runtime: 原运行时。:param gateway: 原网关。:param quota: 额度身份。:return: None。"""
         self.synchronization = NodeSynchronization(self, runtime, gateway, quota, version)
         self.synchronization.start()
+
+    def wake_synchronization(self) -> None:
+        """立即唤醒节点同步后台线程，无需等待固定轮询周期。:return: None。"""
+        if self.synchronization is not None and hasattr(self.synchronization, 'wake'):
+            self.synchronization.wake()
 
     def synchronize_nodes(self) -> dict:
         """统一提交当前可信批次的节点同步。:return: 可轮询公开列表。"""
@@ -932,6 +942,15 @@ class ClusterService:
             connection.close()
         if row is None:
             return None
+        remote_env = remote_node_environment_rollout(runtime, assignment['node_key'], row['environment_id'])
+        allowed_prev_release = (
+            remote_env.get('release_id')
+            if isinstance(remote_env, dict)
+            and remote_env.get('kind') == 'claude'
+            and remote_env.get('gateway_account_id') == account['cc2api_account_id']
+            and remote_env.get('generation') == row['generation']
+            else None
+        )
         scope = (assignment['node_key'], row['environment_id'], assignment['revision'],
             row['generation'], account['cc2api_account_id'])
         entry = self.transports.existing_cc(*scope)
@@ -953,10 +972,15 @@ class ClusterService:
                 binding = peer.get('binding')
                 if binding is None:
                     return None
+                release_ok = (
+                    allow_previous_release
+                    or binding['release_id'] == configured_release(runtime)
+                    or (allowed_prev_release is not None and binding['release_id'] == allowed_prev_release)
+                )
                 if (binding.get('account_id') != account['cc2api_account_id']
                         or binding.get('environment_id') != row['environment_id'] or binding.get('generation') != row['generation']
                         or not isinstance(binding.get('release_id'), str) or not binding['release_id']
-                        or (not allow_previous_release and binding['release_id'] != configured_release(runtime))
+                        or not release_ok
                         or not isinstance(binding.get('secret'), str) or not 32 <= len(binding['secret']) <= 256):
                     raise ValueError('远程运行绑定没有通过原账号和代次核验')
                 socket = node.sender_socket(row['environment_id'], str(ipaddress.ip_address(peer['sender_address'])))
@@ -970,7 +994,9 @@ class ClusterService:
                 entry = self.transports.existing_cc(*scope)
                 if entry is None:
                     return None
-        if not allow_previous_release and entry.release_id != configured_release(runtime):
+        if (not allow_previous_release
+                and entry.release_id != configured_release(runtime)
+                and not (allowed_prev_release is not None and entry.release_id == allowed_prev_release)):
             raise ValueError('远程运行绑定仍在原发行')
         return {'account_id': entry.gateway_account_id, 'environment_id': entry.environment_id,
                 'generation': entry.generation, 'release_id': entry.release_id, 'secret': entry.secret,
@@ -1316,13 +1342,44 @@ class ClusterService:
             raise ValueError('已有账号登录准备需要原正账号ID、原绑定及明确SID')
         return self._prepare_remote(account,runtime,gateway,quota_identity,cli_only=True,login_sid=sid)
 
+    def _remote_rollout_entry(self, node_row: dict, *, kind: str, account_id: int,
+                              environment_id: str | None) -> dict | None:
+        """读取宿主签发的跨版本远端节点放行记录并核验账号与环境归属。
+        @param node_row 中央节点记录。@param kind claude 或 agy。
+        @param account_id 编排账号 ID（claude）或网关账号 ID（agy）。@param environment_id 可选环境 ID。
+        @return 匹配的环境放行项或 None。
+        """
+        runtime = getattr(self.synchronization, 'runtime', None)
+        node_entry = remote_node_rollout(runtime, node_row['node_key'])
+        if not node_entry:
+            return None
+        envs = node_entry.get('environments') or {}
+        if environment_id is not None:
+            env = envs.get(environment_id)
+            if not isinstance(env, dict) or env.get('kind') != kind:
+                return None
+            if kind == 'agy' and env.get('gateway_account_id') != account_id:
+                return None
+            if kind == 'claude' and env.get('account_id') != account_id:
+                return None
+            return env
+        for env in envs.values():
+            if not isinstance(env, dict) or env.get('kind') != kind:
+                continue
+            if kind == 'agy' and env.get('gateway_account_id') == account_id:
+                return env
+            if kind == 'claude' and env.get('account_id') == account_id:
+                return env
+        return None
+
     def node_account_admitted(self, node_row: dict, *, kind: str, account_id: int, environment_id: str | None,
                               target_release: str | None, account_release: str | None = None,
                               check_tui_install: bool = False) -> bool:
-        """核验远程节点上单个账号是否具备当前目标发行的接单资格（支持部分恢复独立放行）。
+        """核验远程节点上单个账号是否具备当前目标发行的接单资格（支持跨版本预热/滚动放行与部分恢复独立放行）。
 
-        全节点已处于 ``prepared`` 且发行一致时直接放行；否则仅当全局门禁空闲且该节点
-        独立同步维护日志证实目标账号已成功恢复、无残留租约且无失败记录时放行该单账号。
+        全节点已处于 ``prepared`` 且发行一致时直接放行；否则在全局门禁空闲时，
+        依次核对：1) 停机前只读预热阶段；2) 宿主签发的 ``remote_nodes`` 跨版本预热/滚动放行范围
+        （仅放行未持有本轮滚动租约且未失败的健康账号）；3) 部分恢复独立放行日志。
 
         :param node_row: 中央 ``cluster_nodes`` 内部记录。
         :param kind: ``claude`` 或 ``agy``。
@@ -1349,6 +1406,63 @@ class ClusterService:
                     and (account_release is None or original.get('account_release') in (None, account_release))
                     and not self._has_unfinished_maintenance(node_row['node_key'])):
                 return True
+        # 跨版本预热与逐号滚动窗口：宿主在 central gate 签发的 remote_nodes 授权旧版健康远端账号继续接单。
+        # 包含单号等待（waiting）与单号部分失败（restoring_partial），仅按目标账号自身的租约/失败状态裁决。
+        if (preparation.get('state') == 'prepared'
+                or preparation.get('phase') in (None, 'ready', 'checking', 'prefetching', 'prefetching_cli',
+                                                'switching_control', 'rolling', 'waiting', 'restoring_partial')):
+            remote_env = self._remote_rollout_entry(
+                node_row, kind=kind, account_id=account_id, environment_id=environment_id
+            )
+            if remote_env is not None:
+                journal = self.private_root / node_row['node_key'] / 'maintenance/current.json'
+                rolling_job = None
+                try:
+                    if not journal.is_symlink() and journal.is_file():
+                        rolling_job = json.loads(journal.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    rolling_job = None
+                if (isinstance(rolling_job, dict)
+                        and rolling_job.get('phase') not in ('completed', 'rolled_back', 'platform_restored')):
+                    # 若当前进入的是传统全停机（非 rolling_mode）且已离开只读阶段，交由下方 restoring 逻辑裁决。
+                    if not rolling_job.get('rolling_mode') and rolling_job.get('phase') not in ('draining', 'checking', 'prefetching'):
+                        rolling_blocked = True
+                    else:
+                        account_key = str(account_id)
+                        active_leases = rolling_job.get('agy_leases' if kind == 'agy' else 'leases') or {}
+                        failures = rolling_job.get('account_failures') or {}
+                        failure = failures.get(f'{kind}:{account_key}')
+                        rolling_blocked = (
+                            account_key in active_leases
+                            or (isinstance(failure, dict) and failure.get('code') != 'waiting')
+                        )
+                else:
+                    rolling_blocked = False
+                if not rolling_blocked:
+                    return True
+        # 若远端同步已进入 rolling_mode（即使节点已升至 target_release 或处于 waiting/restoring_partial），
+        # 仍按账号粒度核对租约与失败，避免单号等待或失败拖垮同节点健康兄弟账号。
+        if (preparation.get('phase') in ('rolling', 'waiting', 'restoring_partial')
+                and preparation.get('current_release') == target_release):
+            journal = self.private_root / node_row['node_key'] / 'maintenance/current.json'
+            try:
+                if not journal.is_symlink() and journal.is_file():
+                    rolling_job = json.loads(journal.read_text(encoding='utf-8'))
+                else:
+                    rolling_job = None
+            except (OSError, ValueError):
+                rolling_job = None
+            if (isinstance(rolling_job, dict)
+                    and rolling_job.get('node_key') == node_row['node_key']
+                    and rolling_job.get('target_release') == target_release
+                    and rolling_job.get('rolling_mode') is True
+                    and rolling_job.get('phase') == 'rolling'
+                    and not rolling_job.get('platform_operation')):
+                account_key = str(account_id)
+                active_leases = rolling_job.get('agy_leases' if kind == 'agy' else 'leases') or {}
+                failure = (rolling_job.get('account_failures') or {}).get(f'{kind}:{account_key}')
+                if account_key not in active_leases and not (isinstance(failure, dict) and failure.get('code') != 'waiting'):
+                    return True
         if (preparation.get('phase') not in ('restoring', 'restoring_partial')
                 and preparation.get('current_release') != target_release):
             return False
@@ -1423,6 +1537,48 @@ class ClusterService:
                 if self.synchronization is not None:
                     self.prepare_node(node_row['id'], node_row['revision'], automatic=True)
                 raise RuntimeBusy('所属节点正在后台准备运行组件，请稍后重试')
+            remote_env = remote_node_environment_rollout(runtime, node_row['node_key'], row['environment_id'])
+            allowed_prev_release = (
+                remote_env.get('release_id')
+                if isinstance(remote_env, dict)
+                and remote_env.get('kind') == 'claude'
+                and remote_env.get('account_id') == account['id']
+                and remote_env.get('gateway_account_id') == account['cc2api_account_id']
+                and remote_env.get('generation') == row['generation']
+                else None
+            )
+            preparation = json.loads(node_row['preparation_json']) if node_row.get('preparation_json') else {}
+            # node-control 热换窗（switching_control）或跨版本预热放行期间，优先复用已核验运行绑定，避免触发 prepare。
+            if (not cli_only and not prepare_tui
+                    and (preparation.get('phase') == 'switching_control' or allowed_prev_release is not None)):
+                existing = self.transports.existing_cc(
+                    node_row['node_key'], row['environment_id'], assignment['revision'],
+                    row['generation'], account['cc2api_account_id'],
+                )
+                target_account_release = configured_release(runtime)
+                if existing is not None and (
+                    existing.release_id == target_account_release
+                    or (allowed_prev_release is not None and existing.release_id == allowed_prev_release)
+                ):
+                    return {
+                        'account_id': existing.gateway_account_id,
+                        'environment_id': existing.environment_id,
+                        'generation': existing.generation,
+                        'release_id': existing.release_id,
+                        'secret': existing.secret,
+                        'endpoint': self._remote_transport_endpoint(
+                            runtime, existing.node_key, existing.environment_id, existing.assignment_revision
+                        ),
+                    }
+            # 冷请求恰逢 node-control 热换窗时执行有界短等（≤5s），待新控制容器就绪再调用 prepare。
+            if preparation.get('phase') == 'switching_control':
+                wait_until = time.monotonic() + 5.0
+                while time.monotonic() < wait_until:
+                    time.sleep(0.25)
+                    node_row = self.store.get(assignment['node_id'])
+                    preparation = json.loads(node_row['preparation_json']) if node_row.get('preparation_json') else {}
+                    if preparation.get('phase') != 'switching_control':
+                        break
             request = self.build_preparation(account, row, node_row['node_key'], assignment['revision'], runtime, gateway, quota_identity,
                 cli_only=cli_only,login_sid=login_sid)
             if prepare_tui:
@@ -1430,10 +1586,14 @@ class ClusterService:
             node = self.connection(node_row['id'])
             node.docker_socket()
             peer = self.deliver_preparation(node_row['id'], node_container_name(runtime.deployment, node_row['node_key']), request)
-            return self._adopt_remote(account, row, assignment, node_row, peer, runtime, gateway, cli_only=cli_only)
+            return self._adopt_remote(
+                account, row, assignment, node_row, peer, runtime, gateway,
+                cli_only=cli_only, allowed_previous_release=allowed_prev_release,
+            )
 
     def _adopt_remote(self, account: dict, row: dict, assignment: dict, node_row: dict, peer: dict,
-                      runtime, gateway, *, cli_only: bool, maintenance: bool = False, expected_release: str | None = None) -> dict:
+                      runtime, gateway, *, cli_only: bool, maintenance: bool = False,
+                      expected_release: str | None = None, allowed_previous_release: str | None = None) -> dict:
         """核对实际回执并按同一归属镜像环境及传输，维护恢复保留管理员暂停偏好。"""
         node = self.connection(node_row['id'])
         actual, binding = peer.get('environment'), peer.get('binding')
@@ -1444,10 +1604,16 @@ class ClusterService:
                 or type(actual.get('generation')) is not int or actual['generation'] < row['generation']
                 or actual.get('isolation_version') != 2):
             raise ValueError('远程环境回执与中央身份不一致')
+        expected_rel = expected_release or configured_release(runtime)
+        release_ok = (
+            isinstance(binding, dict)
+            and (binding.get('release_id') == expected_rel
+                 or (allowed_previous_release is not None and binding.get('release_id') == allowed_previous_release))
+        )
         if not cli_only and (not isinstance(binding, dict) or binding.get('environment_id') != row['environment_id']
                 or binding.get('account_id') != account['cc2api_account_id']
                 or binding.get('generation') != actual['generation']
-                or binding.get('release_id') != (expected_release or configured_release(runtime))
+                or not release_ok
                 or not isinstance(binding.get('secret'), str) or not 32 <= len(binding['secret']) <= 256):
             raise ValueError('远程环境或发送器回执与中央身份不一致')
         if cli_only and binding is not None:

@@ -1,0 +1,2 @@
+# 账号镜像独立的图像处理依赖，与控制面 orchestrator/requirements.txt 解耦。
+Pillow==13.0.0

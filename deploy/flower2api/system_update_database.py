@@ -319,6 +319,8 @@ def restore_snapshot(data: Path, folder: Path, deployment: str, operation: dict,
     """
     if operation.get('release_started'):
         raise ValueError('本次升级已进入开放准入边界，禁止旧快照覆盖后来数据')
+    if folder.name == 'online-backup':
+        raise ValueError('在线热备目录仅供审计取证，禁止作为离线冻结快照恢复')
     snapshot = verify_snapshot(folder, deployment, operation)
     restored = operation.setdefault('database_restore', {})
     for name, relative in DATABASES.items():

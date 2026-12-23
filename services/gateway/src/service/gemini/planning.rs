@@ -860,6 +860,7 @@ impl GeminiService {
         last: usize,
     ) -> Result<Option<Continuation>, AppError> {
         let mut refreshed_sending = false;
+        let mut draining_checked_attempt: Option<String> = None;
         while let Some(saved) = self.receipts.find_history_fork(fork).await? {
             let allowed = token.allowed_account_ids();
             if saved.token != token.id
@@ -886,10 +887,31 @@ impl GeminiService {
                     return Ok(Some(Continuation::Replay(replay)));
                 }
             }
-            if saved.phase == "sending" && !refreshed_sending {
-                // 收口可能在读到 sending 后撤回回执或结束重放，先用结算后的分支身份。
-                refreshed_sending = true;
-                continue;
+            if saved.phase == "sending" {
+                // P0 跨网关防双发守卫：绿组本地无重放时先向排空中蓝组核验该 key 归属；
+                // 在进程级 ToolRegistry 登记已核验的 attempt，使同一请求连续多次 HTTP 重试均不派生后继键双发。
+                if crate::service::slot_lifecycle::draining_gateway_url().is_some() {
+                    draining_checked_attempt = Some(saved.attempt.clone());
+                    self.registry().record_draining_attempt(&saved.attempt);
+                }
+                if self
+                    .wait_draining_gateway_sending(&saved.key, deadline)
+                    .await?
+                {
+                    continue;
+                }
+                if !refreshed_sending {
+                    // 收口可能在读到 sending 后撤回回执或结束重放，先用结算后的分支身份。
+                    refreshed_sending = true;
+                    continue;
+                }
+            }
+            if saved.phase == "success"
+                && (draining_checked_attempt.as_deref() == Some(saved.attempt.as_str())
+                    || self.registry().is_draining_attempt(&saved.attempt))
+            {
+                // 该尝试已在排空蓝组正常完成（success），跨槽无本地响应帧缓存时严禁调用 history_after 二次物理发送。
+                return Err(AppError::AgyToolReplayUnavailable);
             }
             if saved.phase == "success" && saved.recovered {
                 return Err(AppError::AgyToolResponseExpired);
@@ -1054,6 +1076,7 @@ impl GeminiService {
             !blocked.contains(&account) && (allowed.is_empty() || allowed.contains(&account))
         };
         let mut refreshed_sending = false;
+        let mut draining_checked_attempt: Option<String> = None;
         let latest = loop {
             let latest = self.receipts.find_history_fork(key).await?;
             if let Some(receipt) = &latest
@@ -1093,14 +1116,35 @@ impl GeminiService {
                     return Ok(Continuation::Replay(replay));
                 }
             }
-            if !refreshed_sending
-                && latest
-                    .as_ref()
-                    .is_some_and(|receipt| receipt.phase == "sending")
+            if let Some(receipt) = latest
+                .as_ref()
+                .filter(|receipt| receipt.phase == "sending")
             {
-                // 回执可能已撤回且重放也被摘除，用最新前缀记录确定下一次认领键。
-                refreshed_sending = true;
-                continue;
+                // P0 跨网关防双发守卫：蓝组仍在执行该 sending 回执时，绿组在进程级 ToolRegistry 登记原 attempt，
+                // 保证即便客户端在收到 503 后连续再次重试同文历史，也不会派生 history_after 物理双发。
+                if crate::service::slot_lifecycle::draining_gateway_url().is_some() {
+                    draining_checked_attempt = Some(receipt.attempt.clone());
+                    self.registry().record_draining_attempt(&receipt.attempt);
+                }
+                if self
+                    .wait_draining_gateway_sending(&receipt.key, deadline)
+                    .await?
+                {
+                    continue;
+                }
+                if !refreshed_sending {
+                    // 回执可能已撤回且重放也被摘除，用最新前缀记录确定下一次认领键。
+                    refreshed_sending = true;
+                    continue;
+                }
+            }
+            if let Some(receipt) = latest.as_ref()
+                && receipt.phase == "success"
+                && (draining_checked_attempt.as_deref() == Some(receipt.attempt.as_str())
+                    || self.registry().is_draining_attempt(&receipt.attempt))
+            {
+                // 蓝组已成功完成该次发送；跨槽无内存重放帧时严禁派生后继键重发。
+                return Err(AppError::AgyToolReplayUnavailable);
             }
             break latest;
         };

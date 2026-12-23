@@ -1198,6 +1198,7 @@ async fn websocket_bridge(
     token: String,
     cookie: String,
 ) {
+    let _ws_guard = crate::service::slot_lifecycle::WsGuard::enter();
     let session_token = token.clone();
     let session_cookie = cookie.clone();
     let Ok(mut request) = url.into_client_request() else {

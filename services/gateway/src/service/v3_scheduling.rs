@@ -628,6 +628,9 @@ impl V3Scheduler {
                 let Some(scheduler) = weak.upgrade() else {
                     break;
                 };
+                if crate::service::slot_lifecycle::is_slot_draining() {
+                    continue;
+                }
                 let _ = timeout(Duration::from_secs(2), scheduler.cleanup_expired()).await;
                 scheduler.prune(now_ms());
             }

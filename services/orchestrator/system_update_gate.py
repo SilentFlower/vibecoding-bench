@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -14,8 +15,79 @@ from system_update_contract import DEPLOYMENT_RE, safe_read, strict_json
 
 ADMISSIONS = ContextVar('v3_update_admissions', default=())
 STARTUP_DATABASE_RECORD = 'startup-databases.json'
+INGRESS_UPSTREAM_FILE = 'ingress-upstream.json'
 CONTROL_HEALTH_TIMEOUT_SECONDS = 180
 ORCHESTRATOR_GATEWAY_WAIT_LABEL = 'vibebench.orchestrator-gateway-wait'
+
+
+def current_slot() -> str | None:
+    """读取本实例所属蓝绿槽位（`blue` / `green`）；未配置 `V3_SLOT` 时为单槽兼容模式。
+
+    :return: 规范化槽位名或 None。
+    """
+    value = os.environ.get('V3_SLOT', '').strip().lower()
+    return value if value in ('blue', 'green') else None
+
+
+def validate_ingress_upstream(value: dict) -> dict:
+    """校验只读门禁目录中的持久化活跃槽位记录。
+
+    :param value: 从 `ingress-upstream.json` 读取的 JSON 对象。
+    :return: 通过校验的槽位路由记录。
+    """
+    expected_keys = {
+        'schema_version', 'active_slot', 'active_gateway_url',
+        'draining_slot', 'draining_gateway_url', 'activation_epoch',
+    }
+    if (not isinstance(value, dict) or set(value) != expected_keys
+            or type(value['schema_version']) is not int or value['schema_version'] != 1
+            or value['active_slot'] not in ('blue', 'green')
+            or not isinstance(value['active_gateway_url'], str)
+            or not value['active_gateway_url'].startswith('http://')
+            or type(value['activation_epoch']) is not int or value['activation_epoch'] < 0):
+        raise ValueError('持久化槽位路由记录无效')
+    draining_slot = value['draining_slot']
+    draining_url = value['draining_gateway_url']
+    if draining_slot is not None and (draining_slot not in ('blue', 'green') or draining_slot == value['active_slot']):
+        raise ValueError('排空槽位名称与活跃槽位冲突')
+    if draining_url is not None and (not isinstance(draining_url, str) or not draining_url.startswith('http://')):
+        raise ValueError('排空槽位网关地址无效')
+    return value
+
+
+def read_ingress_upstream(directory: Path) -> dict | None:
+    """从只读门禁目录读取 `ingress-upstream.json`；文件不存在时返回 None。
+
+    :param directory: 门禁目录路径。
+    :return: 校验后的槽位路由记录或 None。
+    """
+    path = directory / INGRESS_UPSTREAM_FILE
+    if not path.exists():
+        return None
+    value = strict_json(safe_read(path, 8192, private=True), 8192)
+    return validate_ingress_upstream(value)
+
+
+def initial_slot_stage(directory: Path | None = None) -> str:
+    """按 `V3_SLOT` 与持久化 `ingress-upstream.json` 决定启动初始阶段。
+
+    活跃槽重启自动恢复 `active`，非活跃槽进入零写入 `standby`；单槽部署默认 `active`。
+    :param directory: 可选测试门禁目录，默认取 `V3_UPDATE_GATE_DIR`。
+    :return: `'standby'` 或 `'active'`。
+    """
+    my_slot = current_slot()
+    if my_slot is None:
+        return 'active'
+    gate_dir = directory or (Path(os.environ['V3_UPDATE_GATE_DIR']) if os.environ.get('V3_UPDATE_GATE_DIR') else None)
+    record = None
+    if gate_dir is not None:
+        try:
+            record = read_ingress_upstream(gate_dir)
+        except (OSError, ValueError):
+            record = None
+    if record is not None:
+        return 'active' if record['active_slot'] == my_slot else 'standby'
+    return 'active' if my_slot == 'blue' else 'standby'
 
 
 class NodeImageFetchPaused(RuntimeError):
@@ -123,6 +195,76 @@ class DeploymentGate:
         self.lock = threading.RLock()
         self.active = {}
         self.node_image_fetches = set()
+        self._slot_stage = 'active'
+        self._slot_draining = False
+        self._slot_drain_persistent = False
+        self._slot_drain_deadline: float | None = None
+        self._slot_drain_epoch = 0
+
+    def slot_stage(self) -> str:
+        """读取当前槽位运行阶段（`standby` / `serving` / `active`）。:return: 当前阶段。"""
+        with self.lock:
+            return self._slot_stage
+
+    def set_slot_stage(self, stage: str) -> str:
+        """更新当前槽位运行阶段。:param stage: 目标阶段。:return: 更新后的阶段。"""
+        if stage not in ('standby', 'serving', 'active'):
+            raise ValueError('槽位运行阶段无效')
+        with self.lock:
+            self._slot_stage = stage
+            return self._slot_stage
+
+    def is_slot_draining(self) -> bool:
+        """判定本槽位是否处于切流排空态；非持久短租期到期后自动恢复。:return: 是否排空中。"""
+        with self.lock:
+            if not self._slot_draining:
+                return False
+            if not self._slot_drain_persistent and self._slot_drain_deadline is not None:
+                if time.monotonic() >= self._slot_drain_deadline:
+                    self._slot_draining = False
+                    self._slot_drain_deadline = None
+                    return False
+            return True
+
+    def enter_slot_drain(self, drain_hold_ms: int = 4000, *, persistent: bool = False) -> dict:
+        """置入本槽位切流排空态：非持久模式携带自愈租期，切流确认后转为持久排空。
+
+        :param drain_hold_ms: 非持久排空的自愈毫秒数（夹逼至 200..30000）。
+        :param persistent: 是否已切流确认进入持久排空。
+        :return: 当前槽位状态快照。
+        """
+        clamped = max(200, min(int(drain_hold_ms), 30000))
+        with self.lock:
+            self._slot_draining = True
+            self._slot_drain_persistent = bool(persistent)
+            self._slot_drain_epoch += 1
+            self._slot_drain_deadline = None if persistent else time.monotonic() + (clamped / 1000.0)
+            return self.slot_status()
+
+    def resume_slot(self) -> dict:
+        """切前校验失败时撤销排空态并恢复接单与调度。:return: 当前槽位状态快照。"""
+        with self.lock:
+            self._slot_draining = False
+            self._slot_drain_persistent = False
+            self._slot_drain_deadline = None
+            self._slot_drain_epoch += 1
+            return self.slot_status()
+
+    def slot_status(self) -> dict:
+        """返回槽位阶段、排空状态与实时活动计数。:return: 槽位状态字典。"""
+        with self.lock:
+            draining = self.is_slot_draining()
+            snap = self.state()
+            return {
+                'slot': current_slot(),
+                'stage': self._slot_stage,
+                'draining': draining,
+                'persistent': self._slot_drain_persistent if draining else False,
+                'active': snap['active'],
+                'central_active': snap['central_active'],
+                'control_active': snap['control_active'],
+                'activities': snap['activities'],
+            }
 
     def state(self) -> dict:
         """在实际准入锁内取得维护状态及在途计数。
@@ -175,6 +317,8 @@ class DeploymentGate:
         """
         identifier = uuid.uuid4().hex
         with self.lock:
+            if self._slot_stage == 'standby' or self.is_slot_draining():
+                raise RuntimeError('控制面槽位正在切换，暂停新调度')
             if self.state()['phase'] != 'idle':
                 raise RuntimeError('平台正在维护，等待本次更新完成')
             self.active[identifier] = source
@@ -211,8 +355,10 @@ class DeploymentGate:
         with self.lock:
             state = self.state()
             if not state['enabled']:
+                if (self._slot_stage == 'standby' or self.is_slot_draining()) and not self.continuing():
+                    raise RuntimeError('控制面槽位正在切换，新作业等待切换完成')
                 return None
-            if state['phase'] != 'idle' and not self.continuing():
+            if (state['phase'] != 'idle' or self._slot_stage == 'standby' or self.is_slot_draining()) and not self.continuing():
                 raise RuntimeError('平台维护中，新的作业等待更新完成')
             identifier = uuid.uuid4().hex
             self.active[identifier] = 'job:' + source
@@ -285,9 +431,11 @@ UPDATE_GATE = DeploymentGate()
 def update_open() -> bool:
     """查询当前业务是否允许新认领。
 
-    :return: 已明确空闲时为 True。
+    :return: 已明确空闲且本槽位非待机/排空时为 True。
     """
-    return UPDATE_GATE.state()['phase'] == 'idle'
+    return (UPDATE_GATE.state()['phase'] == 'idle'
+            and UPDATE_GATE.slot_stage() != 'standby'
+            and not UPDATE_GATE.is_slot_draining())
 
 
 def background_activity(function):

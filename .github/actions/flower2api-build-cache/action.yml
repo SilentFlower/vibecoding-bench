@@ -12,7 +12,7 @@ runs:
       id: config
       shell: bash
       env:
-        DEPENDENCIES: ${{ hashFiles('services/gateway/Cargo.toml', 'services/gateway/Cargo.lock', 'services/gateway/vendor/**', 'services/gateway/craftls/**') }}
+        DEPENDENCIES: ${{ hashFiles('services/gateway/Cargo.toml', 'services/gateway/Cargo.lock', 'services/sender/Cargo.toml', 'services/sender/Cargo.lock', 'services/sender/crates/*/Cargo.toml', 'services/gateway/vendor/**', 'services/gateway/craftls/**') }}
         LEGACY_DEPENDENCIES: ${{ hashFiles('images/v3/Dockerfile', 'services/gateway/Cargo.toml', 'services/gateway/Cargo.lock', 'services/gateway/vendor/**', 'services/gateway/craftls/**') }}
         CACHE_PLATFORM: ${{ runner.os }}-${{ runner.arch }}
         CACHE_WRITE: ${{ github.repository == 'SilentFlower/vibecoding-bench' && (github.ref == 'refs/heads/v3' || github.ref == 'refs/heads/flower2api') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
@@ -56,7 +56,8 @@ runs:
           {
             "${{ runner.temp }}/flower2api-cargo/registry": {"target": "/usr/local/cargo/registry", "id": "vibebench-v3-cargo-registry"},
             "${{ runner.temp }}/flower2api-cargo/git": {"target": "/usr/local/cargo/git", "id": "vibebench-v3-cargo-git"},
-            "${{ runner.temp }}/flower2api-cargo/target": {"target": "/source/services/gateway/target", "id": "vibebench-v3-cargo-target"}
+            "${{ runner.temp }}/flower2api-cargo/target": {"target": "/source/services/gateway/target", "id": "vibebench-v3-cargo-target"},
+            "${{ runner.temp }}/flower2api-cargo/sender-target": {"target": "/source/services/sender/target", "id": "vibebench-v3-sender-cargo-target"}
           }
     # 只在全部准备成功后启用缓存驱动，准备失败时调用方继续普通 Docker build。
     - name: 启用当前构建的缓存配置

@@ -58,6 +58,32 @@ class KernelBusy(ValueError):
     """当前账号仍在工作或由其他操作持有维护许可。"""
 
 
+class _HotSwitchFallback(Exception):
+    """当前发送器不满足免重启双监督器热切前提，需平滑回退既有排他租约切换路径。"""
+
+
+def _hot_switch_supported(runtime, row: dict) -> bool:
+    """探测运行中账号发送器是否声明支持 AGY 双监督器免重启热切核协议。
+    @param runtime 所属节点运行时。@param row 当前账号环境记录。@return 支持热切协议时为真。
+    """
+    if not row.get('sender_container_id'):
+        return False
+    try:
+        from docker.errors import DockerException
+
+        from account_isolation import role_container
+
+        sender = role_container(runtime, row, 'sender')
+        sender.reload()
+        if sender.status != 'running':
+            return False
+        status = runtime._sender_status(row, timeout=2)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, DockerException):
+        return False
+    agy = status.get('agy') if isinstance(status, dict) else None
+    return isinstance(agy, dict) and agy.get('agy_hot_switch_protocol') == 1
+
+
 def _ordinary(path, *, deployed=False, directory=False):
     info = path.lstat()
     expected = stat.S_ISDIR if directory else stat.S_ISREG
@@ -340,10 +366,47 @@ def catalog(runtime, row: dict) -> dict:
                 if _is_active_kernel(metadata):
                     candidates[folder.name] = identity
     supported = current in candidates and supports_tool_continuation(runtime, row, current)
+    hot_supported = False
+    loaded_kernel = None
+    sender_running: bool | None = None
+    if not row.get('sender_container_id'):
+        # 明确无发送器容器时才视为已停机；若存在容器但状态探测异常，保持 None（未知）绝不误报停机。
+        sender_running = False
+    else:
+        from account_isolation import role_container
+        from docker.errors import NotFound
+
+        try:
+            sender_status = runtime._sender_status(row, timeout=2)
+        except NotFound:
+            sender_status = None
+            sender_running = False
+        except Exception:
+            sender_status = None
+            # 若容器明确为 exited/dead 则记为停机，否则保持 None 防止探测抖动造成假成功。
+            try:
+                container = role_container(runtime, row, 'sender')
+                container.reload()
+                sender_running = False if container.status in ('exited', 'dead', 'created') else None
+            except NotFound:
+                sender_running = False
+            except Exception:
+                sender_running = None
+        if isinstance(sender_status, dict):
+            sender_running = True
+            agy_info = sender_status.get('agy') if isinstance(sender_status.get('agy'), dict) else {}
+            hot_supported = (
+                sender_status.get('agy_hot_switch_protocol') == 1
+                or agy_info.get('agy_hot_switch_protocol') == 1
+            )
+            loaded_kernel = agy_info.get('loaded_adapter_revision') or sender_status.get('loaded_adapter_revision')
     return {'generation': row['generation'], 'kernel': current, 'candidates': list(candidates),
         'candidate_implementations': candidates, 'current': kernel_identity(current, selected,
             legacy_configured=bool(row.get('sender_container_id'))),
-        'tool_continuation_supported': supported}
+        'tool_continuation_supported': supported,
+        'hot_switch_supported': hot_supported or _hot_switch_supported(runtime, row),
+        'loaded_kernel': loaded_kernel,
+        'sender_running': sender_running}
 
 
 def kernel_identity(identifier: str | None, candidate: dict | None, *, legacy_configured: bool = False) -> dict:
@@ -675,8 +738,13 @@ def force_switch_lease(runtime, row: dict, owner: str, interrupt: Callable[[], N
 
 
 def activate(runtime, row: dict, change: dict, running_sender, *, lease: dict | None = None,
-             startup: bool = False) -> dict:
-    """在环境锁和网关排空许可内热切换。@param runtime 运行时。@param row 最新环境记录。@param change 冻结选择。@param running_sender 当前发送器或空。@param lease 中央已认领许可。@param startup 允许在首次创建前保存。@return 更新后的选择。"""
+             startup: bool = False, hot: bool = False) -> dict:
+    """在环境锁内切换请求内核：支持免重启双监督器热切（hot=True）及既有网关排他租约切换。
+    @param runtime 运行时。@param row 最新环境记录。@param change 冻结选择。
+    @param running_sender 当前发送器或空。@param lease 中央已认领许可。
+    @param startup 允许在首次创建前保存。@param hot 是否走双监督器免重启热切协议。
+    @return 更新后的选择目录。
+    """
     if (set(change) != {'expected_generation', 'expected_kernel', 'kernel'}
             or type(change['expected_generation']) is not int or change['expected_generation'] != row['generation']):
         raise ValueError('环境代次已变化，请刷新后重试')
@@ -697,6 +765,78 @@ def activate(runtime, row: dict, change: dict, running_sender, *, lease: dict | 
     if target == current:
         return catalog(runtime, row)
     labels = _image_labels(runtime, row)
+
+    if hot:
+        if running_sender is None:
+            raise _HotSwitchFallback()
+        from account_runtime import RuntimeBusy
+
+        try:
+            status = runtime._sender_status(row, timeout=5)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise _HotSwitchFallback() from error
+        agy_status = status.get('agy') if isinstance(status, dict) else None
+        if not isinstance(agy_status, dict) or agy_status.get('agy_hot_switch_protocol') != 1:
+            raise _HotSwitchFallback()
+        draining_count = int(agy_status.get('draining_controllers') or 0)
+        max_draining = int(agy_status.get('max_draining_controllers') or 2)
+        draining_revs = agy_status.get('draining_revisions') or []
+        active_total = int(agy_status.get('active') or 0)
+        draining_active = int(agy_status.get('draining_active') or 0)
+        if (draining_count >= max_draining
+                and target not in draining_revs
+                and active_total > draining_active):
+            raise KernelBusy('AGY 排空监督器已达上限，请等待旧代次收口')
+        try:
+            original_config = runtime.read_sender_configuration(row)
+        except FileNotFoundError as error:
+            raise _HotSwitchFallback() from error
+        binding = original_config['binding']
+        original_agy = original_config.get('agy') or {}
+        if (binding['environment_id'] != row['environment_id']
+                or binding['account_id'] != row['gateway_account_id']
+                or binding['generation'] != row['generation']
+                or kernel_id(original_agy.get('module_root', PLATFORM_ROOT)) != current):
+            raise ValueError('发送器归属或当前内核已变化，请刷新')
+        options = configured_paths({}, target, metadata, labels)
+        if (original_agy.get('backend') != TUI_BACKEND
+                or original_agy.get('work_root') == options['work_root']):
+            raise _HotSwitchFallback()
+        _probe_running(running_sender, options)
+        next_config = {
+            **original_config,
+            'agy': configured_paths(original_agy, target, metadata, labels),
+        }
+        runtime._write_sender_config(row, next_config)
+        try:
+            receipt = runtime._sender_agy_reload(row, target, timeout=20)
+            if receipt.get('loaded_adapter_revision') != target:
+                raise ValueError('AGY 内核热加载后的生效修订与目标不符')
+        except Exception as error:
+            # 目标监督器握手失败：按原配置 CAS 写回并核验原活跃控制器恢复；回滚任一步失败严禁静默吞错。
+            rollback_errors: list[str] = []
+            try:
+                latest = runtime.read_sender_configuration(row)
+                if (latest.get('binding', {}).get('environment_id') == row['environment_id']
+                        and latest.get('binding', {}).get('generation') == row['generation']
+                        and isinstance(latest.get('agy'), dict)
+                        and latest['agy'].get('module_root') == next_config['agy']['module_root']):
+                    runtime._write_sender_config(row, original_config)
+            except Exception as rollback_err:
+                rollback_errors.append(f'原配置写回失败({type(rollback_err).__name__})')
+            if not rollback_errors and current is not None and agy_status.get('loaded_adapter_revision') == current:
+                try:
+                    restored = runtime._sender_agy_reload(row, current, timeout=10)
+                    if restored.get('loaded_adapter_revision') != current:
+                        rollback_errors.append('原控制器回滚后生效修订不符')
+                except Exception as reload_err:
+                    rollback_errors.append(f'原控制器恢复失败({type(reload_err).__name__})')
+            if rollback_errors:
+                raise RuntimeError('AGY 内核热切失败且回滚未确认：' + '；'.join(rollback_errors)) from error
+            if isinstance(error, RuntimeBusy):
+                raise KernelBusy(str(error)) from error
+            raise
+        return catalog(runtime, row)
 
     def apply(proof: dict) -> dict:
         if lease is not None and runtime._running_sender_active(row):
@@ -735,7 +875,7 @@ def activate(runtime, row: dict, change: dict, running_sender, *, lease: dict | 
 
 
 def select_kernel(runtime, row: dict, dispatch: Callable, change: dict) -> dict:
-    """由中央取得网关排他许可，再交由所属节点按精确摘要热切换。
+    """优先沿双监督器协议免租约热切换；旧发送器或冷环境回退由中央取得网关排他许可切换。
     @param runtime 中央运行时。@param row 最新环境记录。@param dispatch 节点控制分派。@param change 冻结选择。
     @return 更新后的内核目录。
     """
@@ -759,11 +899,19 @@ def select_kernel(runtime, row: dict, dispatch: Callable, change: dict) -> dict:
             and current_info.get('kernel') == target and not _is_active_implementation(current_info)):
         raise ValueError(RETIRED_KERNEL_ERROR)
 
-    def apply(lease: dict) -> dict:
-        return dispatch(row, 'kernel-apply', {'change': change, 'lease': lease, 'startup': False})
+    result = None
+    if isinstance(observed, dict) and observed.get('hot_switch_supported') is True:
+        hot_result = dispatch(row, 'kernel-apply', {'change': change, 'startup': False, 'hot': True})
+        if not hot_result.get('fallback_legacy'):
+            result = hot_result
 
-    # 中央统一持租，远端节点不直连网关；回执丢失时保留排他许可至自然到期，避免迟到写入与新请求交错。
-    result = switch_lease(runtime, row, 'maintenance:' + uuid.uuid4().hex, apply, recover=True)
+    if result is None:
+        def apply(lease: dict) -> dict:
+            return dispatch(row, 'kernel-apply', {'change': change, 'lease': lease, 'startup': False})
+
+        # 中央统一持租，远端节点不直连网关；回执丢失时保留排他许可至自然到期，避免迟到写入与新请求交错。
+        result = switch_lease(runtime, row, 'maintenance:' + uuid.uuid4().hex, apply, recover=True)
+
     if result.get('busy'):
         raise KernelBusy('当前环境仍有请求或工具结果待处理')
     if result.get('error'):
@@ -811,15 +959,27 @@ def kernel_control(runtime, row: dict, action: str, body: dict) -> dict:
                 raise ValueError('反重力请求内核选项无效')
             prepare_preset(runtime, row, preset)
             return {}
-        if action != 'kernel-apply' or not isinstance(body.get('lease'), dict):
+        if action != 'kernel-apply':
+            raise ValueError('反重力内核操作凭证无效')
+        hot = body.get('hot') is True
+        if not hot and not isinstance(body.get('lease'), dict):
             raise ValueError('反重力内核操作凭证无效')
         sender = role_container(runtime, row, 'sender') if row.get('sender_container_id') else None
         if sender is not None:
             sender.reload()
-        result = activate(runtime, row, body['change'],
-            sender if sender is not None and sender.status == 'running' else None,
-            lease=body['lease'], startup=body['startup'])
+        running = sender if sender is not None and sender.status == 'running' else None
+        result = activate(
+            runtime,
+            row,
+            body['change'],
+            running,
+            lease=None if hot else body['lease'],
+            startup=bool(body.get('startup', False)),
+            hot=hot,
+        )
         return {'catalog': result}
+    except _HotSwitchFallback:
+        return {'fallback_legacy': True}
     except KernelBusy:
         return {'busy': True}
     except ValueError as error:

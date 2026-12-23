@@ -229,22 +229,25 @@ struct TrackedBody {
 struct TrackedBodyState {
     inner: Body,
     activity: Option<Arc<UpdateActivity>>,
+    _sse: Option<crate::service::slot_lifecycle::SseGuard>,
     interrupted: bool,
     waker: Option<Waker>,
 }
 
 impl TrackedBody {
     /// 让维护监护独立于HTTP写窗口，原工具首帧保护与取消在同一响应锁内核对。
-    /// @param inner 原响应体。@param activity 原在途证明。@param cutover 本次维护订阅。
+    /// @param inner 原响应体。@param activity 原在途证明。@param cutover 本次维护订阅。@param sse 可选 SSE 活跃计数守卫。
     /// @return 沿原生命周期交付的响应体。
     fn new(
         inner: Body,
         activity: Option<Arc<UpdateActivity>>,
         cutover: Option<InferenceCutover>,
+        sse: Option<crate::service::slot_lifecycle::SseGuard>,
     ) -> Self {
         let state = Arc::new(Mutex::new(TrackedBodyState {
             inner,
             activity,
+            _sse: sse,
             interrupted: false,
             waker: None,
         }));
@@ -415,16 +418,26 @@ pub fn validate_startup() -> Result<(), AppError> {
     gate().map(|_| ())
 }
 
-/// 在同一锁内核验准入并登记活动，后台调用亦使用该入口。
-/// @return 活动证明；维护中拒绝新工作。
+/// 在同一锁内核验持久维护门禁并登记活动（供已通过 HTTP 前门准入的在途请求续办，不受 `slot-drain` 误伤）。
+/// @return 活动证明；离线维护门禁非空闲时拒绝新工作。
 pub fn admission() -> Result<UpdateActivity, AppError> {
-    background_admission()?
-        .ok_or_else(|| AppError::ServiceUnavailable("平台正在维护，请稍后重试".into()))
+    let mut active = ACTIVITIES.lock().unwrap_or_else(|error| error.into_inner());
+    if gate()?.is_some_and(|value| value.phase != "idle") {
+        return Err(AppError::ServiceUnavailable("平台正在维护，请稍后重试".into()));
+    }
+    *active += 1;
+    Ok(UpdateActivity)
 }
 
-/// 在原活动锁内区分合法维护等待与门禁故障，后台等待不占用活动名额。
-/// @return 开放时的活动证明、合法维护时的 None，或需要对账的门禁错误。
+/// 在原活动锁内区分合法维护等待、槽位待机/排空与门禁故障，后台轮询等待不占用活动名额。
+/// @return 开放时的活动证明、合法维护或槽位排空时的 None，或需要对账的门禁错误。
 pub(crate) fn background_admission() -> Result<Option<UpdateActivity>, AppError> {
+    if crate::service::slot_lifecycle::current_stage()
+        == crate::service::slot_lifecycle::SlotStage::Standby
+        || crate::service::slot_lifecycle::is_slot_draining()
+    {
+        return Ok(None);
+    }
     let mut active = ACTIVITIES.lock().unwrap_or_else(|error| error.into_inner());
     if gate()?.is_some_and(|value| value.phase != "idle") {
         return Ok(None);
@@ -471,7 +484,17 @@ pub async fn cli_admission(account_id: i64, owner: &str) -> Result<UpdateActivit
 pub fn snapshot() -> Result<Value, AppError> {
     let active = ACTIVITIES.lock().unwrap_or_else(|error| error.into_inner());
     let Some(gate) = gate()? else {
-        return Ok(json!({"enabled":false,"phase":"idle","epoch":null,"active":*active}));
+        return Ok(json!({
+            "enabled": false,
+            "phase": "idle",
+            "epoch": null,
+            "active": *active,
+            "slot": crate::service::slot_lifecycle::current_slot(),
+            "stage": crate::service::slot_lifecycle::current_stage().as_str(),
+            "draining": crate::service::slot_lifecycle::is_slot_draining(),
+            "sse_active": crate::service::slot_lifecycle::sse_active(),
+            "ws_active": crate::service::slot_lifecycle::ws_active(),
+        }));
     };
     let mut value =
         serde_json::to_value(gate).map_err(|_| AppError::Internal("维护状态编码失败".into()))?;
@@ -480,6 +503,11 @@ pub fn snapshot() -> Result<Value, AppError> {
     value["inference_cutover"] = json!(true);
     value["tui_receipt_cutover"] = json!(true);
     value["tui_inference_cutover"] = json!(true);
+    value["slot"] = json!(crate::service::slot_lifecycle::current_slot());
+    value["stage"] = json!(crate::service::slot_lifecycle::current_stage().as_str());
+    value["draining"] = json!(crate::service::slot_lifecycle::is_slot_draining());
+    value["sse_active"] = json!(crate::service::slot_lifecycle::sse_active());
+    value["ws_active"] = json!(crate::service::slot_lifecycle::ws_active());
     Ok(value)
 }
 
@@ -530,6 +558,10 @@ fn exempt(method: &Method, path: &str) -> bool {
     path == "/admin/runtime/system-update/status"
         || path == "/admin/runtime/system-update/ack"
         || path == "/admin/runtime/system-update/cutover"
+        || path == "/admin/runtime/system-update/slot-drain"
+        || path == "/admin/runtime/system-update/slot-resume"
+        || path == "/admin/runtime/system-update/live-replay"
+        || path.starts_with("/internal/standby/")
         || (*method == Method::POST
             && path
                 .strip_prefix("/admin/runtime/system-update/tui-receipts/")
@@ -562,6 +594,24 @@ fn exempt(method: &Method, path: &str) -> bool {
 pub async fn middleware(mut request: Request, next: Next) -> Response {
     if exempt(request.method(), request.uri().path()) {
         return next.run(request).await;
+    }
+    if crate::service::slot_lifecycle::current_stage()
+        == crate::service::slot_lifecycle::SlotStage::Standby
+        || crate::service::slot_lifecycle::is_slot_draining()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("retry-after", "1")],
+            Json(json!({
+                "type": "error",
+                "error": {
+                    "type": "overloaded_error",
+                    "code": "slot_draining",
+                    "message": "控制面槽位正在切换，请重试"
+                }
+            })),
+        )
+            .into_response();
     }
     // 先订阅再登记，避免请求跨越关闭准入与发布信号之间的窗口。
     let path = request.uri().path();
@@ -654,9 +704,15 @@ pub async fn middleware(mut request: Request, next: Next) -> Response {
         next.run(request).await
     };
     let (parts, body) = response.into_parts();
+    let is_sse = parts
+        .headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/event-stream"));
+    let sse_guard = is_sse.then(crate::service::slot_lifecycle::SseGuard::enter);
     Response::from_parts(
         parts,
-        Body::new(TrackedBody::new(body, Some(activity), body_cutover)),
+        Body::new(TrackedBody::new(body, Some(activity), body_cutover, sse_guard)),
     )
 }
 
@@ -690,6 +746,7 @@ mod tests {
                 ])),
                 Some(Arc::new(UpdateActivity)),
                 None,
+                None,
             )
         };
         assert_eq!(
@@ -710,6 +767,7 @@ mod tests {
                 "合成断流",
             ))])),
             Some(Arc::new(UpdateActivity)),
+            None,
             None,
         );
         assert!(failed.frame().await.unwrap().is_err());
@@ -862,6 +920,7 @@ mod tests {
             Body::from_stream(ReceiverStream::new(rx)),
             None,
             Some(cutover),
+            None,
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(10), body.frame())
@@ -919,7 +978,7 @@ mod tests {
             Ok::<_, std::io::Error>(Bytes::from_static(b"tool_start"))
         })
         .chain(ReceiverStream::new(frames));
-        let mut body = TrackedBody::new(Body::from_stream(source), None, Some(signal));
+        let mut body = TrackedBody::new(Body::from_stream(source), None, Some(signal), None);
         assert_eq!(
             body.frame().await.unwrap().unwrap().into_data().unwrap(),
             "tool_start"
@@ -956,6 +1015,7 @@ mod tests {
             Body::from_stream(ReceiverStream::new(frames)),
             None,
             Some(signal),
+            None,
         );
         sender.send_replace(Some(CutoverScope {
             epoch: uuid::Uuid::new_v4(),

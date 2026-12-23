@@ -12,31 +12,16 @@ use flate2::bufread::MultiGzDecoder;
 use flate2::write::{GzEncoder, ZlibEncoder};
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 use tokio::task::spawn_blocking;
-use zstd::stream::{encode_all, read::Decoder as ZstdDecoder};
+use zstd::stream::encode_all;
 
-/// 公共请求的原始字节和各解码层使用同一入站上限。
-pub(crate) const INGRESS_BODY_LIMIT: usize = 100 * 1024 * 1024;
-/// TUI 内部控制头、工具声明记录及诊断读取沿用独立预算；Messages 请求正文沿用 INGRESS_BODY_LIMIT。
-pub(crate) const REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
+pub(crate) use sender_protocol::zstd_codec::{
+    INGRESS_BODY_LIMIT, REQUEST_BODY_LIMIT, RequestBodyCodecError, decode_zstd_bounded,
+    encode_zstd, read_limited_with_cap,
+};
 
 const MAX_ENCODING_FRAGMENTS: usize = 32;
 const MAX_ENCODING_LAYERS: usize = 4;
 const CODEC_BUFFER_SIZE: usize = 8192;
-
-/// 请求编码声明或编解码失败的稳定分类，不携带原始头、正文或库错误。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RequestBodyCodecError {
-    /// 声明不满足完整 token 语法，或列表片段过多。
-    InvalidEncoding,
-    /// 编码未知，或实际编码层数超出支持范围。
-    UnsupportedEncoding,
-    /// 原字节或任意一层解码结果超限。
-    TooLarge,
-    /// 正文无法在支持范围内完整解码。
-    InvalidBody,
-    /// 后台 worker 或本地编码器异常。
-    Internal,
-}
 
 /// 请求声明的有效编码链；默认无编码，身份编码和空项不会保留。
 #[derive(Clone, Debug, Default)]
@@ -205,40 +190,6 @@ fn is_token_byte(byte: u8) -> bool {
         )
 }
 
-/// 使用指定压缩等级将字节编码为单帧 Zstd 数据，供跨节点内部大请求复用。
-///
-/// @param body 待压缩的原始字节。
-/// @param level Zstd 压缩等级。
-/// @return 压缩后的字节，或内部编码器错误分类。
-pub(crate) fn encode_zstd(body: &[u8], level: i32) -> Result<Vec<u8>, RequestBodyCodecError> {
-    encode_all(body, level).map_err(|_| RequestBodyCodecError::Internal)
-}
-
-/// 按指定字节上限有界解码单帧或多帧 Zstd 数据，并限制解压窗口防止内存放大。
-///
-/// @param body 已压缩的 Zstd 输入字节。
-/// @param max_bytes 允许产出的最大解码字节数。
-/// @return 解码后的原始字节，或超限、畸形与内部错误分类。
-pub(crate) fn decode_zstd_bounded(
-    body: &[u8],
-    max_bytes: usize,
-) -> Result<Vec<u8>, RequestBodyCodecError> {
-    if body.is_empty() {
-        return Err(RequestBodyCodecError::InvalidBody);
-    }
-    let mut decoder =
-        ZstdDecoder::with_buffer(body).map_err(|_| RequestBodyCodecError::Internal)?;
-    // 必须在第一次读取前设限，后续 frame 也沿用该窗口限制。
-    decoder
-        .window_log_max(24)
-        .map_err(|_| RequestBodyCodecError::Internal)?;
-    let decoded = read_limited_with_cap(&mut decoder, max_bytes)?;
-    if !decoder.get_ref().is_empty() {
-        return Err(RequestBodyCodecError::InvalidBody);
-    }
-    Ok(decoded)
-}
-
 fn decode_layer(coding: ContentCoding, body: &[u8]) -> Result<Vec<u8>, RequestBodyCodecError> {
     if body.is_empty() {
         return Err(RequestBodyCodecError::InvalidBody);
@@ -264,22 +215,6 @@ fn decode_layer(coding: ContentCoding, body: &[u8]) -> Result<Vec<u8>, RequestBo
 
 fn read_limited(reader: &mut impl Read) -> Result<Vec<u8>, RequestBodyCodecError> {
     read_limited_with_cap(reader, INGRESS_BODY_LIMIT)
-}
-
-fn read_limited_with_cap(
-    reader: &mut impl Read,
-    max_bytes: usize,
-) -> Result<Vec<u8>, RequestBodyCodecError> {
-    let mut decoded = Vec::new();
-    // 多读一个字节区分超限；恰好达到上限仍需验证 CRC、校验和及完整结尾。
-    let result = reader
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut decoded);
-    if decoded.len() > max_bytes {
-        return Err(RequestBodyCodecError::TooLarge);
-    }
-    result.map_err(|_| RequestBodyCodecError::InvalidBody)?;
-    Ok(decoded)
 }
 
 fn decode_flate(body: &[u8], zlib_header: bool) -> Result<Vec<u8>, RequestBodyCodecError> {

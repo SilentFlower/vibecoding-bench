@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -129,6 +130,62 @@ def sign_file(path: Path, key: Path) -> Path:
     return destination
 
 
+ACCOUNT_DOCKERFILE_STAGES = frozenset({
+    'node-runtime', 'tls-observer-build', 'tui-guard-build', 'criu-build',
+    'agy-registration', 'account-sender-build', 'account',
+})
+
+ACCOUNT_COMPONENT_PATHS = (
+    'sender', 'cc2api/vendor', 'cc2api/craftls',
+    'images/account', 'images/sidecar', 'images/worker/task_followups.py',
+    'images/v3/criu', 'images/v3/tls-observer',
+    'images/v3/account-python-requirements.txt', 'images/v3/agy-tui-requirements.txt',
+    'deploy/v3/build_tui_kernel.py', 'deploy/v3/package_tui_kernel.py',
+    'orchestrator/runtime_files.py', 'orchestrator/runtime_diagnostics.py',
+    'orchestrator/tui_workspace_launch.py', 'orchestrator/tui_process.py',
+    'orchestrator/tui_capacity.py', 'orchestrator/tui_kernel_update.py',
+    'orchestrator/tui_kernel_delivery.py', 'orchestrator/tui_kernel_json.py',
+    'orchestrator/tui_direct_version.py', 'orchestrator/tui_kernel_catalog.py',
+    'orchestrator/cli_quota.py', 'orchestrator/process_metrics.py',
+    'orchestrator/agy_runtime/resources/system-prompt-homoglyph-v1.json',
+)
+
+_IGNORED_SOURCE_PARTS = frozenset({'__pycache__', 'target', 'node_modules', '.git', '.pytest_cache'})
+
+
+def _dockerfile_content_bytes(raw: bytes, role: str) -> bytes:
+    """按目标角色切片 Dockerfile 阶段，避免纯控制面/前端构建指令变动误触发账号镜像重建。
+
+    :param raw: 完整 Dockerfile 原始字节。
+    :param role: control 或 account。
+    :return: 参与对应角色内容摘要的字节；非 account 或未发现阶段声明时保守返回全量字节。
+    """
+    if role != 'account':
+        return raw
+    stages = list(re.finditer(rb'^FROM[^\n]*$', raw, re.MULTILINE | re.IGNORECASE))
+    if not stages:
+        return raw
+    chunks = [raw[:stages[0].start()]]
+    matched_account = False
+    for index, stage in enumerate(stages):
+        match = re.search(rb'\sAS\s+([a-zA-Z0-9._-]+)\s*$', stage.group(), re.IGNORECASE)
+        stage_name = match.group(1).decode('ascii').lower() if match else None
+        if stage_name in ACCOUNT_DOCKERFILE_STAGES:
+            if stage_name == 'account':
+                matched_account = True
+            end = stages[index + 1].start() if index + 1 < len(stages) else len(raw)
+            chunks.append(raw[stage.start():end])
+    return b''.join(chunks) if matched_account else raw
+
+
+def _skip_account_test_file(logical_root: str, relative_parts: tuple[str, ...]) -> bool:
+    """账号目录内的测试脚本与夹具不进入镜像，排除在账号内容摘要之外。"""
+    if logical_root not in ('images/account', 'images/sidecar'):
+        return False
+    filename = relative_parts[-1] if relative_parts else ''
+    return filename.startswith('test_') and filename.endswith('.py')
+
+
 def component_content(root: Path, role: str, native_identity: dict | None = None) -> str:
     """计算排除发布标签的组件源码身份，用于确定账号是否确需重建。
 
@@ -137,30 +194,33 @@ def component_content(root: Path, role: str, native_identity: dict | None = None
     :param native_identity: 同批经过验收且实际编译进镜像的运行时身份。
     :return: 源码集合 SHA256；未知依赖采用保守失配。
     """
-    common = ['images/v3/Dockerfile', 'cc2api/src', 'cc2api/Cargo.toml', 'cc2api/Cargo.lock',
-        'cc2api/vendor', 'cc2api/craftls']
-    names = (common + ['orchestrator', 'webui', 'cc2api/web/src', 'cc2api/web/package-lock.json',
-        'images/worker/entrypoint.sh', 'images/worker/task_followups.py', 'images/account/projects_cli.py'] if role == 'control'
-        else common + ['images/account', 'deploy/v3/build_tui_kernel.py', 'deploy/v3/package_tui_kernel.py',
-            'orchestrator/tui_kernel_update.py', 'orchestrator/tui_kernel_delivery.py', 'images/sidecar', 'images/worker/task_followups.py',
-            'images/v3/criu', 'images/v3/tls-observer',
-            'orchestrator/runtime_files.py', 'orchestrator/runtime_diagnostics.py', 'orchestrator/tui_workspace_launch.py',
-            'orchestrator/tui_kernel_catalog.py', 'orchestrator/system_update_contract.py', 'orchestrator/runtime_names.py',
-            'orchestrator/cli_quota.py', 'orchestrator/process_metrics.py', 'orchestrator/native_sender.py',
-            'orchestrator/native_release_record.py', 'orchestrator/agy_auth.py',
-            'orchestrator/requirements.txt', 'orchestrator/agy_runtime'])
+    if role == 'control':
+        names = (
+            'images/v3/Dockerfile', 'cc2api/src', 'cc2api/Cargo.toml', 'cc2api/Cargo.lock',
+            'cc2api/vendor', 'cc2api/craftls', 'sender/crates/sender-protocol',
+            'orchestrator', 'webui', 'cc2api/web/src', 'cc2api/web/package-lock.json',
+            'images/worker/entrypoint.sh', 'images/worker/task_followups.py', 'images/account/projects_cli.py',
+        )
+    else:
+        names = ('images/v3/Dockerfile', *ACCOUNT_COMPONENT_PATHS)
     digest = hashlib.sha256()
     for name in names:
         source = source_path(root, name)
         if not source.exists():
-            raise ValueError('组件源码依赖缺失')
+            raise ValueError('组件源码依赖缺失: ' + name)
         paths = sorted(source.rglob('*')) if source.is_dir() else [source]
         for path in paths:
-            if path.is_file() and not any(part in ('__pycache__', 'target', 'node_modules', '.git') for part in path.relative_to(root).parts):
+            if path.is_file() and not any(part in _IGNORED_SOURCE_PARTS for part in path.relative_to(root).parts):
                 if path.is_symlink():
                     raise ValueError('组件源码不能是符号链接')
+                relative_parts = path.relative_to(source).parts if source.is_dir() else (path.name,)
+                if role == 'account' and _skip_account_test_file(name, relative_parts):
+                    continue
                 digest.update(str(Path(name) / path.relative_to(source) if source.is_dir() else Path(name)).encode() + b'\0')
-                digest.update(hashlib.sha256(path.read_bytes()).digest())
+                raw = path.read_bytes()
+                if name == 'images/v3/Dockerfile':
+                    raw = _dockerfile_content_bytes(raw, role)
+                digest.update(hashlib.sha256(raw).digest())
     if native_identity is not None:
         # 运行时单独构建，单看镜像封装源码会把新执行体误判为旧账号镜像。
         digest.update(b'native-runtime\0')

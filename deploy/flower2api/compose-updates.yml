@@ -1,4 +1,93 @@
 # 首次接入后显式叠加此模板；目录由 root 独立更新服务管理。
+x-gateway-slot: &gateway-slot
+  image: ${V3_CONTROL_IMAGE:?需要管理镜像}
+  restart: unless-stopped
+  healthcheck:
+    test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5674/',timeout=2)"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+    start_period: 5s
+    start_interval: 500ms
+  volumes:
+    - ${V3_DATA_ROOT:?需要独立数据目录}/gateway:/data
+    - ${V3_UPDATE_ROOT:?需要独立更新目录}/gate:/run/v3-updates/gate:ro
+  networks: [v3]
+  sysctls:
+    net.ipv4.tcp_mtu_probing: "2"
+    net.ipv4.tcp_slow_start_after_idle: "0"
+  logging:
+    options: {max-size: 10m, max-file: "3"}
+
+x-orchestrator-slot: &orchestrator-slot
+  image: ${V3_CONTROL_IMAGE:?需要管理镜像}
+  restart: unless-stopped
+  volumes:
+    - ${V3_DATA_ROOT:?需要独立数据目录}/bench:/data
+    - /var/run/docker.sock:/var/run/docker.sock
+    - ${V3_UPDATE_ROOT:?需要独立更新目录}/gate:/run/v3-updates/gate:ro
+    - ${V3_UPDATE_ROOT}/socket:/run/v3-updates/socket:ro
+  networks: [v3]
+  sysctls:
+    net.ipv4.tcp_mtu_probing: "2"
+    net.ipv4.tcp_slow_start_after_idle: "0"
+  logging:
+    options: {max-size: 10m, max-file: "3"}
+
+x-gateway-slot-env: &gateway-slot-env
+  V3_ROLE: gateway
+  TZ: Asia/Shanghai
+  V3_RELEASE: ${V3_RELEASE:?需要联合构建批次}
+  V3_DEPLOYMENT_ID: ${V3_DEPLOYMENT_ID:?需要部署标识}
+  SERVER_PORT: 5674
+  DATABASE_DRIVER: sqlite
+  DATABASE_DSN: /data/gateway.sqlite
+  ADMIN_PASSWORD: ${V3_ADMIN_PASSWORD:?需要管理密码}
+  V3_INTERNAL_TOKEN: ${V3_INTERNAL_TOKEN:?需要内部秘密}
+  V3_LEASE_DIR: /data/leases
+  V3_ACCOUNT_RELEASE: ${V3_ACCOUNT_RELEASE:?需要精确账号镜像来源}
+  V3_UPDATE_GATE_DIR: /run/v3-updates/gate
+
+x-orchestrator-slot-env: &orchestrator-slot-env
+  V3_ROLE: orchestrator
+  V3_CONTROL_IMAGE: ${V3_CONTROL_IMAGE}
+  V3_RELEASE: ${V3_RELEASE}
+  V3_DEPLOYMENT_ID: ${V3_DEPLOYMENT_ID}
+  V3_NETWORK: flower2api-${V3_DEPLOYMENT_ID}
+  V3_ACCOUNT_IMAGE: ${V3_ACCOUNT_IMAGE:?需要账号镜像}
+  V3_ACCOUNT_RELEASE: ${V3_ACCOUNT_RELEASE:?需要精确账号镜像来源}
+  V3_INTERNAL_TOKEN: ${V3_INTERNAL_TOKEN}
+  V3_MAX_ACTIVE_ACCOUNTS: ${V3_MAX_ACTIVE_ACCOUNTS:-1}
+  V3_ACCOUNT_CPUS: ${V3_ACCOUNT_CPUS:-2}
+  V3_ACCOUNT_CLI_CPUS: ${V3_ACCOUNT_CLI_CPUS:-1.5}
+  V3_ACCOUNT_SENDER_CPUS: ${V3_ACCOUNT_SENDER_CPUS:-1.5}
+  V3_ACCOUNT_NETWORK_CPUS: ${V3_ACCOUNT_NETWORK_CPUS:-0.5}
+  V3_ACCOUNT_MEMORY: ${V3_ACCOUNT_MEMORY:-unlimited}
+  V3_ACCOUNT_SWAP: ${V3_ACCOUNT_SWAP:-0}
+  V3_NATIVE_SENDER_MEMORY: ${V3_NATIVE_SENDER_MEMORY:-}
+  V3_TUI_MAX_CLI_PROCESSES: ${V3_TUI_MAX_CLI_PROCESSES:-}
+  V3_NATIVE_CRIU: ${V3_NATIVE_CRIU:-1}
+  V3_NATIVE_PREWARM_ACCOUNT_ID: ${V3_NATIVE_PREWARM_ACCOUNT_ID:-}
+  V3_NATIVE_RELEASE_PUBLIC_KEY: ${V3_NATIVE_RELEASE_PUBLIC_KEY:-}
+  BENCH_DATA: /data
+  HOST_BENCH_DATA: ${V3_DATA_ROOT}/bench
+  CC2API_ADMIN_PASSWORD: ${V3_ADMIN_PASSWORD}
+  WEBUI_USER: v3
+  WEBUI_PASS: ${V3_ADMIN_PASSWORD}
+  WEBUI_SESSION_SECRET: ${V3_SESSION_SECRET:?需要会话秘密}
+  WEBUI_DIR: /webui
+  TOPICS_FILE: /repo/topics.md
+  CLAUDE_CODE_VERSION: ${V3_CLI_VERSION:-2.1.293}
+  V3_CLI_TELEMETRY: ${V3_CLI_TELEMETRY:-off}
+  PROJECT_REQUESTER_BASE_URL: ${PROJECT_REQUESTER_BASE_URL:-}
+  PROJECT_REQUESTER_MODEL: ${PROJECT_REQUESTER_MODEL:-}
+  PROJECT_REQUESTER_FALLBACK_MODEL: ${PROJECT_REQUESTER_FALLBACK_MODEL:-}
+  PROJECT_REQUESTER_API_KEY: ${PROJECT_REQUESTER_API_KEY:-}
+  V3_ORCHESTRATOR_GATEWAY_DEPENDENCY: ${V3_ORCHESTRATOR_GATEWAY_DEPENDENCY:-service_started}
+  V3_UPDATE_GATE_DIR: /run/v3-updates/gate
+  V3_UPDATE_SOCKET_DIR: /run/v3-updates/socket
+  V3_PREPARED_PROJECT_LIBRARY_IMAGE: ${V3_PREPARED_PROJECT_LIBRARY_IMAGE:-}
+
 services:
   gateway:
     healthcheck:
@@ -22,3 +111,81 @@ services:
     volumes:
       - ${V3_UPDATE_ROOT}/gate:/run/v3-updates/gate:ro
       - ${V3_UPDATE_ROOT}/socket:/run/v3-updates/socket:ro
+  ingress:
+    profiles: [bluegreen]
+    image: ${V3_CONTROL_IMAGE:?需要管理镜像}
+    restart: unless-stopped
+    environment:
+      V3_ROLE: ingress
+      V3_DEPLOYMENT_ID: ${V3_DEPLOYMENT_ID:?需要部署标识}
+      V3_INGRESS_PROXY_PORT: 5674
+      V3_INGRESS_ADMIN_PORT: 5675
+      V3_INGRESS_DEFAULT_UPSTREAM: ${V3_INGRESS_DEFAULT_UPSTREAM:-http://gateway-blue:5674}
+      V3_INTERNAL_TOKEN: ${V3_INTERNAL_TOKEN:?需要内部秘密}
+      V3_UPDATE_GATE_DIR: /run/v3-updates/gate
+      V3_UPDATE_SOCKET_DIR: /run/v3-updates/socket
+    ports:
+      - "${V3_BIND_ADDRESS:-127.0.0.1}:${V3_HOST_PORT:-18080}:5674"
+    volumes:
+      - ${V3_UPDATE_ROOT:?需要独立更新目录}/gate:/run/v3-updates/gate:ro
+      - ${V3_UPDATE_ROOT}/socket:/run/v3-updates/socket:ro
+    networks: [v3]
+    sysctls:
+      net.ipv4.tcp_mtu_probing: "2"
+      net.ipv4.tcp_slow_start_after_idle: "0"
+    labels:
+      vibebench.product: v3
+      vibebench.deployment: ${V3_DEPLOYMENT_ID}
+      vibebench.role: ingress
+    logging:
+      options: {max-size: 10m, max-file: "3"}
+  gateway-blue:
+    <<: *gateway-slot
+    profiles: [bluegreen]
+    environment:
+      <<: *gateway-slot-env
+      V3_SLOT: blue
+      V3_RUNTIME_URL: http://orchestrator-blue:8000
+    labels:
+      vibebench.product: v3
+      vibebench.deployment: ${V3_DEPLOYMENT_ID}
+      vibebench.role: gateway
+      vibebench.slot: blue
+  orchestrator-blue:
+    <<: *orchestrator-slot
+    profiles: [bluegreen]
+    environment:
+      <<: *orchestrator-slot-env
+      V3_SLOT: blue
+      V3_RUNTIME_URL: http://orchestrator-blue:8000
+      CC2API_BASE_URL: http://gateway-blue:5674
+    labels:
+      vibebench.product: v3
+      vibebench.deployment: ${V3_DEPLOYMENT_ID}
+      vibebench.role: orchestrator
+      vibebench.slot: blue
+  gateway-green:
+    <<: *gateway-slot
+    profiles: [bluegreen]
+    environment:
+      <<: *gateway-slot-env
+      V3_SLOT: green
+      V3_RUNTIME_URL: http://orchestrator-green:8000
+    labels:
+      vibebench.product: v3
+      vibebench.deployment: ${V3_DEPLOYMENT_ID}
+      vibebench.role: gateway
+      vibebench.slot: green
+  orchestrator-green:
+    <<: *orchestrator-slot
+    profiles: [bluegreen]
+    environment:
+      <<: *orchestrator-slot-env
+      V3_SLOT: green
+      V3_RUNTIME_URL: http://orchestrator-green:8000
+      CC2API_BASE_URL: http://gateway-green:5674
+    labels:
+      vibebench.product: v3
+      vibebench.deployment: ${V3_DEPLOYMENT_ID}
+      vibebench.role: orchestrator
+      vibebench.slot: green

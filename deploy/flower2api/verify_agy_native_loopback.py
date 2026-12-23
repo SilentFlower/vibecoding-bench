@@ -4557,7 +4557,7 @@ def main():
         if args.tool_history_timeout_recovery:
             extra_hosts[host_prefix+ALTERNATE_ENVIRONMENT] = '127.0.0.2'
         volumes={str(root/'services/gateway/target/debug/claude-code-gateway'):{'bind':'/opt/gateway','mode':'ro'},
-            str(root/'services/gateway/target/debug/account-sender'):{'bind':'/opt/sender','mode':'ro'},
+            str(root/'services/sender/target/debug/account-sender'):{'bind':'/opt/sender','mode':'ro'},
             str(Path(__file__).resolve()):{'bind':'/opt/probe.py','mode':'ro'},
             str(Path(__file__).with_name('source_layout.py')):{'bind':'/opt/source_layout.py','mode':'ro'},
             str(package/'agy_runtime'):{'bind':'/opt/orchestrator/agy_runtime','mode':'ro'},
@@ -4573,7 +4573,7 @@ def main():
             gateway = Path(candidate_assets.name) / 'claude-code-gateway'
             candidate_images = candidate_gateway(client, args.image, args.control_image, gateway)
             del volumes[str(root/'services/gateway/target/debug/claude-code-gateway')]
-            del volumes[str(root/'services/gateway/target/debug/account-sender')]
+            del volumes[str(root/'services/sender/target/debug/account-sender')]
             del volumes[str(package/'runtime_files.py')]
             volumes[str(gateway)] = {'bind': '/opt/gateway', 'mode': 'ro'}
         if args.claude_code:

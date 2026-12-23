@@ -96,6 +96,9 @@ pub(super) async fn connect_sqlite(
                 sqlx::query("PRAGMA foreign_keys=ON")
                     .execute(&mut *connection)
                     .await?;
+                sqlx::query("PRAGMA busy_timeout=15000")
+                    .execute(&mut *connection)
+                    .await?;
                 sqlx::query("PRAGMA cache_size=-16384")
                     .execute(&mut *connection)
                     .await?;

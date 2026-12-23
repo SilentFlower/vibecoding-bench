@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZIP_STORED, ZipFile
 
 from runtime_files import atomic_json, directory_fd
-from system_update_contract import MANIFEST_LIMIT, strict_json
+from tui_kernel_json import MANIFEST_LIMIT, strict_json
 import tui_kernel_catalog as catalog
 
 MAX_PACKAGE_BYTES = 16 * 1024 * 1024

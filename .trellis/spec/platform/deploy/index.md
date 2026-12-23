@@ -20,6 +20,7 @@ deploy/、images/ 与 .github/workflows/；跨模块升级和发行合同。
 | [准备切换耗时与候选项目库](./update-timing-and-rollout.md) | 系统更新准备/切换耗时口径与候选项目库准备验收 |
 | [分步下载、账号更新与镜像回收](./update-staged-download-and-gc.md) | 分步下载、本机账号后台更新与平台候选镜像回收 |
 | [节点更新容错与停用账号保留](./update-node-resilience.md) | containerd 摘要标签、节点回退退避与停用 Claude 账号保留 |
+| [全链路无感升级与 AGY 热切核](./update-zero-downtime-and-hot-switch.md) | sender 解耦、AGY 双监督器热切核、远端逐号滚动与控制面蓝绿切流 |
 | [线上 SSH 排查与运维入口](./remote-deploy.md) | US/new-api SSH 助手、题库同步与运维导航 |
 | [账号环境共同合同](../../orchestrator/backend/account-runtime-v3.md) | 数据身份与生命周期的权威位置 |
 

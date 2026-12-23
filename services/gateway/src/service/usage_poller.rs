@@ -103,7 +103,7 @@ impl UsagePollerService {
     }
 
     async fn tick(&self, attempts: &mut HashMap<i64, Instant>) {
-        let Ok(_update_activity) = system_update::admission() else {
+        let Ok(Some(_update_activity)) = system_update::background_admission() else {
             return;
         };
         let accounts = match if self.mode == PollMode::ResetWindows {

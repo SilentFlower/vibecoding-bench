@@ -6,10 +6,10 @@ from pathlib import Path
 
 
 def backend_recipe_digest(dockerfile: Path) -> str:
-    """计算完整 backend 阶段的摘要，包含基础镜像、编译选项和依赖复制。
+    """计算完整 Rust 构建阶段（backend 及独立的 account-sender-build）的摘要。
 
     :param dockerfile: 当前受版本控制的 Dockerfile。
-    :return: backend 阶段原始字节的 SHA256；缺失或重复阶段时拒绝计算。
+    :return: Rust 构建阶段原始字节的 SHA256；缺失或重复阶段时拒绝计算。
     """
     raw = dockerfile.read_bytes()
     stages = list(re.finditer(rb'^FROM[^\n]*$', raw, re.MULTILINE | re.IGNORECASE))
@@ -17,10 +17,16 @@ def backend_recipe_digest(dockerfile: Path) -> str:
         if re.search(rb'\sAS\s+backend\s*$', stage.group(), re.IGNORECASE)]
     if len(selected) != 1:
         raise ValueError('Dockerfile 必须包含唯一的 backend 构建阶段')
-    index = selected[0]
-    start = stages[index].start()
-    end = stages[index + 1].start() if index + 1 < len(stages) else len(raw)
-    return hashlib.sha256(raw[:stages[0].start()] + raw[start:end]).hexdigest()
+    sender_stages = [index for index, stage in enumerate(stages)
+        if re.search(rb'\sAS\s+account-sender-build\s*$', stage.group(), re.IGNORECASE)]
+    if len(sender_stages) > 1:
+        raise ValueError('Dockerfile 最多包含一个 account-sender-build 构建阶段')
+    digest = hashlib.sha256(raw[:stages[0].start()])
+    for index in sorted(selected + sender_stages):
+        start = stages[index].start()
+        end = stages[index + 1].start() if index + 1 < len(stages) else len(raw)
+        digest.update(raw[start:end])
+    return digest.hexdigest()
 
 
 def main() -> None:

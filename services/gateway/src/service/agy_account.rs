@@ -883,6 +883,17 @@ impl AccountService {
         self.select_agy_smart_excluding(request, &[], true).await
     }
 
+    /// 排除刚进入滚动排空租约的账号后重选健康同组 AGY 账号。
+    /// @param request 本次请求的令牌、模型、归属和截止时间。@param excluded 已知排空中的账号 ID 列表。
+    /// @return 实际档位、账号和调度租约。
+    pub(crate) async fn select_agy_smart_excluding_draining(
+        &self,
+        request: AgySelectionRequest<'_>,
+        excluded: &[i64],
+    ) -> Result<(usize, Account, SchedulingRequest), AppError> {
+        self.select_agy_smart_excluding(request, excluded, true).await
+    }
+
     /// 对独立历史按正常额度准入，排除已确认不可用的账号。
     /// @param request 入口令牌与模型能力条件。@param unavailable 本次提交前已排除的账号。
     /// @return 实际档位、账号和调度租约。
@@ -969,19 +980,19 @@ impl AccountService {
         let mut tier = None;
         let mut candidates = Vec::new();
         let mut refreshing = None;
+        let mut leased_fallbacks: Vec<(usize, Account, Option<AgyCredentialState>, bool)> =
+            Vec::new();
         let now = Utc::now();
         let mut quota_depleted = false;
         let mut usage_limit_reached = false;
         let mut bound_paused = false;
+        let mut eligible_normal = Vec::new();
         for AgyCandidate {
             model_index: index,
             account,
             refresh,
         } in accounts
         {
-            if tier.is_some_and(|first| first != index) {
-                break;
-            }
             let bound = binding
                 .as_ref()
                 .is_some_and(|bound| bound.account_id == account.id);
@@ -1007,40 +1018,59 @@ impl AccountService {
                     continue;
                 }
             }
-            if bound {
-                if let Some(state) = refresh {
-                    if session_key.is_some() {
-                        return Ok(AgySelection::Refreshing(account.id, state));
+            // 非固定回执归属的请求优先避开正持有排他维护/滚动租约的账号（含打破粘性），仅无健康备选时回退。
+            if request.receipt_account.is_none()
+                && self.account_has_exclusive_lease(account.id).await
+            {
+                leased_fallbacks.push((index, account, refresh, bound));
+            } else {
+                eligible_normal.push((index, account, refresh, bound));
+            }
+        }
+        // 第一轮评估无排他租约的健康候选，仅当全池候选均持有排他租约时复用同一构造逻辑回退。
+        for pass in [eligible_normal, leased_fallbacks] {
+            if tier.is_some() || refreshing.is_some() {
+                break;
+            }
+            for (index, account, refresh, bound) in pass {
+                if tier.is_some_and(|first| first != index) {
+                    break;
+                }
+                if bound {
+                    if let Some(state) = refresh {
+                        if session_key.is_some() {
+                            return Ok(AgySelection::Refreshing(account.id, state));
+                        }
+                        // 软亲和辅助轮不因主账号刷新中而阻塞，继续考察其他就绪账号，无就绪账号时再等待刷新。
+                        refreshing.get_or_insert(AgySelection::Refreshing(account.id, state));
+                        continue;
                     }
-                    // 软亲和辅助轮不因主账号刷新中而阻塞，继续考察其他就绪账号，无就绪账号时再等待刷新。
+                    // 既有会话在绑定账号等并发和 RPM，临时负载不应造成换号；
+                    // 软亲和（session_key=None）仅借用只读绑定优先同账号落地，不写入/持有持久会话绑定。
+                    let req = self.begin_agy_scheduling(session_key, &models[index], streaming);
+                    req.selected(&account, binding.filter(|_| session_key.is_some()));
+                    return Ok(AgySelection::Ready(index, account, req));
+                }
+                if let Some(state) = refresh {
                     refreshing.get_or_insert(AgySelection::Refreshing(account.id, state));
                     continue;
                 }
-                // 既有会话在绑定账号等并发和 RPM，临时负载不应造成换号；
-                // 软亲和（session_key=None）仅借用只读绑定优先同账号落地，不写入/持有持久会话绑定。
-                let request = self.begin_agy_scheduling(session_key, &models[index], streaming);
-                request.selected(&account, binding.filter(|_| session_key.is_some()));
-                return Ok(AgySelection::Ready(index, account, request));
+                tier = Some(index);
+                let capacity = self.get_account_capacity_info(&account).await;
+                let next_send_ms = self
+                    .selection_scheduler
+                    .store
+                    .next_send(account.id, send_interval_ms(account.rpm_limit))
+                    .await?;
+                candidates.push(SchedulingCandidate {
+                    account,
+                    active_units: capacity.current_concurrency_units,
+                    max_units: capacity.max_concurrency_units,
+                    queued: capacity.queued,
+                    queued_units: capacity.queued_request_units,
+                    next_send_ms,
+                });
             }
-            if let Some(state) = refresh {
-                refreshing.get_or_insert(AgySelection::Refreshing(account.id, state));
-                continue;
-            }
-            tier = Some(index);
-            let capacity = self.get_account_capacity_info(&account).await;
-            let next_send_ms = self
-                .selection_scheduler
-                .store
-                .next_send(account.id, send_interval_ms(account.rpm_limit))
-                .await?;
-            candidates.push(SchedulingCandidate {
-                account,
-                active_units: capacity.current_concurrency_units,
-                max_units: capacity.max_concurrency_units,
-                queued: capacity.queued,
-                queued_units: capacity.queued_request_units,
-                next_send_ms,
-            });
         }
         let Some(index) = tier else {
             if let Some(refreshing) = refreshing {
@@ -1679,7 +1709,7 @@ impl AccountService {
         let service = self.clone();
         tokio::spawn(async move {
             let _lease = lease;
-            let Ok(_update_activity) = system_update::admission() else {
+            let Ok(Some(_update_activity)) = system_update::background_admission() else {
                 return;
             };
             let refresh = async {

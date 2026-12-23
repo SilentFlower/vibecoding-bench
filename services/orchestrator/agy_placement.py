@@ -4,6 +4,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import time
 import uuid
 from urllib.error import HTTPError
 
@@ -12,6 +13,7 @@ from docker.errors import DockerException
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS
 from account_runtime import RuntimeBusy, RuntimeCapacityUnavailable
 from account_update_identity import configured_release
+from system_update_rollout import remote_node_environment_rollout
 from agy_capacity import CapacityError, _receipt as capacity_receipt, change_capacity
 from agy_environment import BackgroundPreparationDeferred, INITIAL_PREPARATION, background_wake, lookup, register, stop_environment, summary, transport
 from agy_kernel_selection import record_observed_source_version
@@ -104,21 +106,62 @@ class AgyPlacement:
                 )
             if not admitted:
                 raise ValueError('AGY 所属节点需要准备同批运行组件')
+            remote_rollout = remote_node_environment_rollout(self.runtime, node['node_key'], row['environment_id'])
+            allowed_prev_release = (
+                remote_rollout.get('release_id')
+                if isinstance(remote_rollout, dict)
+                and remote_rollout.get('kind') == 'agy'
+                and remote_rollout.get('gateway_account_id') == account_id
+                and remote_rollout.get('generation') == row['generation']
+                else None
+            )
+            # node-control 热换窗（switching_control）或跨版本预热放行期间，优先复用已核验运行绑定，避免不必要触发 agy-prepare。
+            if (not background and service is not None and hasattr(service.transports, 'existing_agy')
+                    and (prepared.get('phase') == 'switching_control' or allowed_prev_release is not None)):
+                existing = service.transports.existing_agy(
+                    node['node_key'], row['environment_id'], assignment['revision'], row['generation'], account_id
+                )
+                target_account_release = configured_release(self.runtime)
+                if existing is not None and (
+                    existing.release_id == target_account_release
+                    or (allowed_prev_release is not None and existing.release_id == allowed_prev_release)
+                ):
+                    deployment = hashlib.sha256(self.runtime.deployment.encode()).hexdigest()[:12]
+                    base = os.environ.get('V3_RUNTIME_URL', 'http://orchestrator:8000').rstrip('/')
+                    endpoint = f"{base}/cluster-transports/v2/{deployment}/{node['node_key']}/{row['environment_id']}/{assignment['revision']}"
+                    return {
+                        'account_id': account_id,
+                        'environment_id': existing.environment_id,
+                        'generation': existing.generation,
+                        'release_id': existing.release_id,
+                        'secret': existing.secret,
+                        'endpoint': endpoint,
+                    }
+            # 冷请求恰逢 node-control 热换窗时执行有界短等（≤5s），待新控制容器就绪再调用 agy-prepare。
+            if not background and prepared.get('phase') == 'switching_control':
+                wait_until = time.monotonic() + 5.0
+                while time.monotonic() < wait_until:
+                    time.sleep(0.25)
+                    node = self.store.get(assignment['node_id'])
+                    prepared = json.loads(node['preparation_json'] or '{}')
+                    if prepared.get('phase') != 'switching_control':
+                        break
             scope = self.scope(row, assignment)
             peer = self.command(assignment['node_id'], 'agy-prepare', AgyPreparation(
                 **scope, environment=row, configuration=configuration if background else self.configuration(account_id),
                 wake=wake).model_dump(exclude_none=True))
             if background and wake and peer.get('preparation_reason') == 'waiting_capacity':
-                self.prepared(peer, scope, wake=False)
+                self.prepared(peer, scope, wake=False, allowed_previous_release=allowed_prev_release)
                 raise RuntimeCapacityUnavailable('AGY 所属节点没有空余环境容量')
-            actual, binding = self.prepared(peer, scope, wake=wake)
+            actual, binding = self.prepared(peer, scope, wake=wake, allowed_previous_release=allowed_prev_release)
             self._mirror(row, assignment, actual)
             if binding is None:
                 return None
             address = str(ipaddress.ip_address(peer['sender_address']))
             path = self.service.connection(assignment['node_id']).sender_socket(row['environment_id'], address)
             self.service.transports.register(NodeTransport(node['id'], node['node_key'], account_id,
-                row['environment_id'], assignment['revision'], actual['generation'], path, binding['secret'], agy=True))
+                row['environment_id'], assignment['revision'], actual['generation'], path, binding['secret'],
+                agy=True, gateway_account_id=account_id, release_id=binding['release_id']))
             deployment = hashlib.sha256(self.runtime.deployment.encode()).hexdigest()[:12]
             base = os.environ.get('V3_RUNTIME_URL', 'http://orchestrator:8000').rstrip('/')
             endpoint = f"{base}/cluster-transports/v2/{deployment}/{node['node_key']}/{row['environment_id']}/{assignment['revision']}"
@@ -130,8 +173,9 @@ class AgyPlacement:
         # 排空时网关门禁拦截新请求，已取得原许可的请求及其工具仍可使用出处绑定。
         return self.store.agy_draining(assignment['account_id'], assignment['revision'])
 
-    def prepared(self, peer: dict, scope: dict, *, wake: bool, expected_release: str | None = None) -> tuple[dict, dict | None]:
-        """核对节点的精确运行回执。@param peer 节点原回执。@param scope 原节点范围。@param wake 是否已准备。@param expected_release 可选目标账号批次。@return 实际环境和绑定。"""
+    def prepared(self, peer: dict, scope: dict, *, wake: bool, expected_release: str | None = None,
+                 allowed_previous_release: str | None = None) -> tuple[dict, dict | None]:
+        """核对节点的精确运行回执。@param peer 节点原回执。@param scope 原节点范围。@param wake 是否已准备。@param expected_release 可选目标账号批次。@param allowed_previous_release 预热/滚动放行允许的旧账号批次。@return 实际环境和绑定。"""
         actual, binding = peer.get('environment'), peer.get('binding')
         if (peer.get('protocol') != 1 or peer.get('node_key') != scope['node_key']
                 or peer.get('assignment_revision') != scope['assignment_revision']
@@ -144,10 +188,15 @@ class AgyPlacement:
                 or actual.get('isolation_version') != ISOLATION_VERSION):
             raise ValueError('AGY 实际环境回执归属已变化')
         if binding is not None:
+            expected_rel = expected_release or configured_release(self.runtime)
+            release_ok = (
+                binding.get('release_id') == expected_rel
+                or (allowed_previous_release is not None and binding.get('release_id') == allowed_previous_release)
+            )
             if (not isinstance(binding, dict) or binding.get('account_id') != scope['account_id']
                     or binding.get('environment_id') != scope['environment_id']
                     or binding.get('generation') != actual['generation']
-                    or binding.get('release_id') != (expected_release or configured_release(self.runtime))
+                    or not release_ok
                     or not isinstance(binding.get('secret'), str) or not 32 <= len(binding['secret']) <= 256
                     or not all(isinstance(actual.get(field), str) for field in ROLE_COLUMNS.values())):
                 raise ValueError('AGY 实际发送绑定或角色回执无效')

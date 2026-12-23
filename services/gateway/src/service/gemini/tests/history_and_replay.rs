@@ -2829,6 +2829,197 @@ async fn agy_tool_replay_freezes_safeguard_mode_across_streaming_and_json_replay
     assert!(!String::from_utf8_lossy(&plain_sse_bytes).contains("safeguard_results"));
 }
 
+/// P0 A-01 实并发测试：蓝绿双网关共享同一 SQLite，蓝组正在执行显式会话纯文追问（phase="sending"）时，
+/// 绿组收到相同历史重试，必须经 live-replay 核实蓝组活跃归属，严禁派生后继键二次派发；
+/// 蓝组退出并清空 draining_gateway_url 后，绿组正常走崩溃恢复。@return 无。
+#[tokio::test]
+async fn cross_gateway_sending_receipt_prevents_double_send_until_draining_blue_exits() {
+    use axum::Router;
+    use axum::extract::Query;
+    use axum::routing::get;
+    use serde::Deserialize;
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+
+    use crate::service::slot_lifecycle;
+    use crate::store::db;
+
+    install_default_drivers();
+    let dir = std::env::temp_dir().join(format!("v3-a01-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("gateway.sqlite");
+    let _cleanup_dir = scopeguard::guard(dir.clone(), |path| {
+        let _ = std::fs::remove_dir_all(path);
+    });
+    let dsn = format!("sqlite://{}?mode=rwc", db_path.display());
+    let blue_pool = AnyPoolOptions::new()
+        .max_connections(2)
+        .connect(&dsn)
+        .await
+        .unwrap();
+    db::migrate(&blue_pool, "sqlite").await.unwrap();
+    let green_pool = AnyPoolOptions::new()
+        .max_connections(2)
+        .connect(&dsn)
+        .await
+        .unwrap();
+    let blue = Arc::new(GeminiService::new(blue_pool));
+    let green = Arc::new(GeminiService::new(green_pool));
+
+    let token = ApiToken {
+        id: 7,
+        name: "synthetic".into(),
+        token: "synthetic-a01".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-synthetic";
+    let session = "sess-a01-double-send";
+    let text_body = json!({"contents":[
+        {"role":"user","parts":[{"text":"合成旧问题"}]},
+        {"role":"model","parts":[{"text":"合成旧回答"}]},
+        {"role":"user","parts":[{"text":"跨网关重试防双发问题"}]},
+    ]});
+    let body_key = ReplayKey::new(token.id, model, &text_body)
+        .unwrap()
+        .digest();
+    let key = BatchKey::text_history(token.id, model, session, &body_key);
+    let mut receipt = Receipt::new(&key, 27, tool_scope(true, Some(session)), None, Vec::new());
+    receipt.attempt = "blue-attempt-1".into();
+    receipt.body = body_key.clone();
+    receipt.phase = "sending".into();
+    assert!(blue.receipts.insert(&key, &receipt).await.unwrap());
+
+    // 在蓝组内存登记活跃 ToolReplay，并暴露真实 HTTP /admin/runtime/system-update/live-replay 端点。
+    let blue_replay = Arc::new(ToolReplay::new(
+        27,
+        "req-blue-1".into(),
+        Some(session.into()),
+        Instant::now() + Duration::from_secs(30),
+        None,
+        Arc::new(Semaphore::new(1024 * 1024)),
+    ));
+    blue.registry()
+        .replays
+        .insert(key.exact.clone(), blue_replay.clone());
+
+    let blue_probe = blue.clone();
+    #[derive(Deserialize)]
+    struct LiveQ {
+        key: String,
+    }
+    let blue_app = Router::new().route(
+        "/admin/runtime/system-update/live-replay",
+        get(move |Query(q): Query<LiveQ>| {
+            let svc = blue_probe.clone();
+            async move {
+                axum::Json(json!({
+                    "key": q.key,
+                    "state": svc.live_replay_state(&q.key),
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let blue_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, blue_app).await;
+    });
+
+    slot_lifecycle::set_draining_gateway_url_for_test(Some(format!("http://{addr}")));
+    let _reset = scopeguard::guard((), |_| {
+        slot_lifecycle::clear_draining_gateway_url_override_for_test();
+    });
+
+    // 1. 蓝组仍在执行该 sending 回执：绿组在短截止内绝不可派生后继键，必须受控拒绝（物理发送次数 == 1）。
+    let blocked = green
+        .text_history_replay(
+            &key,
+            &body_key,
+            &token,
+            session,
+            Instant::now() + Duration::from_millis(320),
+        )
+        .await;
+    assert!(
+        matches!(blocked, Err(AppError::ServiceUnavailable(ref msg)) if msg.contains("原控制槽仍在执行")),
+        "蓝组仍活跃持有 sending 重放时，绿组绝不能派生后继键双发"
+    );
+
+    // 2. P0-02 真实回归：绿组等待期间蓝组正常将回执从 sending 推进至 success，绿组绝不能派生后继键二次物理发送！
+    let blue_for_finish = blue.clone();
+    let blue_replay_finish = blue_replay.clone();
+    let key_exact_finish = key.exact.clone();
+    let finish_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        sqlx::query("UPDATE agy_tool_receipts SET phase='success' WHERE batch_key=?")
+            .bind(&key_exact_finish)
+            .execute(&blue_for_finish.receipts.0)
+            .await
+            .unwrap();
+        blue_replay_finish.finish(Ok(()));
+        blue_for_finish.registry().replays.remove(&key_exact_finish);
+    });
+    let after_blue_success = green
+        .text_history_replay(
+            &key,
+            &body_key,
+            &token,
+            session,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await;
+    finish_task.await.unwrap();
+    assert!(
+        matches!(after_blue_success, Err(AppError::AgyToolReplayUnavailable)),
+        "蓝组等待期内正常完成 sending->success 时，绿组严禁调用 history_after 二次派发"
+    );
+    // 2b. P0-02 连续重试回归：客户端对上述 503 再次提交相同历史（DB 仍为 success）时，仍必须拒绝且绝不派生后继键！
+    let second_retry = green
+        .text_history_replay(
+            &key,
+            &body_key,
+            &token,
+            session,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await;
+    assert!(
+        matches!(second_retry, Err(AppError::AgyToolReplayUnavailable)),
+        "客户端连续第二次重试同文历史时仍须保持跨请求防重，严禁物理双发"
+    );
+
+    // 3. 蓝组异常退出并清空 draining_gateway_url 后，对残留 sending 行恢复原有崩溃后继键路径。
+    sqlx::query("UPDATE agy_tool_receipts SET phase='sending' WHERE batch_key=?")
+        .bind(&key.exact)
+        .execute(&blue.receipts.0)
+        .await
+        .unwrap();
+    slot_lifecycle::set_draining_gateway_url_for_test(None);
+
+    let recovered = green
+        .text_history_replay(
+            &key,
+            &body_key,
+            &token,
+            session,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    match recovered {
+        Continuation::History(next_key, _, Some(next_receipt)) => {
+            assert_eq!(next_key.exact, key.history_after("blue-attempt-1").exact);
+            assert_eq!(next_receipt.source, "blue-attempt-1");
+        }
+        _ => panic!("蓝组退出后应按既有崩溃恢复路径生成后继键"),
+    }
+
+    blue_srv.abort();
+}
+
 /// 核对 `history_fork_detail` 准确覆盖 `edited_history`（工具结果裁剪/系统提醒变化/前缀增删/参数修改/热轮已释放）、
 /// `foreign_history`、`orphaned` 与 `source_closed`，且序列化 JSON 绝不泄露任何正文或参数敏感词。@return 无。
 #[tokio::test]

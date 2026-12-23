@@ -46,6 +46,7 @@ SOURCE_FILES += ('orchestrator/system_update_connection.py', 'orchestrator/syste
     'orchestrator/system_update_image_records.py')
 SOURCE_FILES += ('deploy/v3/platform_version.py', 'deploy/v3/release_ci.py', 'deploy/v3/source_layout.py',
     'deploy/v3/build_tui_kernel.py', 'deploy/v3/package_tui_kernel.py',
+    'orchestrator/tui_kernel_json.py',
     'orchestrator/tui_kernel_catalog.py', 'orchestrator/tui_kernel_delivery.py',
     'orchestrator/tui_kernel_update.py')
 SOURCE_FILES += ('orchestrator/runtime_names.py',)
@@ -53,7 +54,7 @@ SOURCE_FILES += ('orchestrator/cluster_backup_index.py',)
 SOURCE_FILES += ('orchestrator/cli_telemetry_policy.py',)
 SOURCE_FILES += ('orchestrator/agy_auth.py', 'orchestrator/agy_kernel_release.py')
 SOURCE_FILES += ('deploy/v3/system_update_stopped_host.py', 'deploy/v3/stopped_node_observation.py')
-SOURCE_FILES += ('deploy/v3/system_update_download.py',)
+SOURCE_FILES += ('deploy/v3/system_update_download.py', 'deploy/v3/system_update_bluegreen.py')
 SOURCE_FILES += ('orchestrator/cli_preload.py', 'orchestrator/tui_direct_version.py')
 
 

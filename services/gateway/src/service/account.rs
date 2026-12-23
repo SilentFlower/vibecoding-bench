@@ -385,6 +385,8 @@ pub enum QueueWaitError {
     QueueFull,
     /// 等待超时（超出 `timeout`），调用方应降级到其他账号。
     Timeout,
+    /// 账号进入滚动排空/迁移租约，调用方应 0ms 立即改选健康同组账号。
+    Draining,
     /// 底层 semaphore 被 close(不应出现,视为内部错误)。
     Closed,
 }
@@ -558,6 +560,11 @@ impl AccountQueue {
     ) -> Result<AccountSlotPermit, QueueWaitError> {
         let started = Instant::now();
         let slot_units = slot_units.max(1);
+        let is_continuation = tui == Some(true);
+        // 非续轮请求在账号已进入滚动排空时直接 0ms 退避，不占等待位也不耗尽预算返 429。
+        if !is_continuation && self.runtime_gate.has_rolling_drain_lease() {
+            return Err(QueueWaitError::Draining);
+        }
         // 1. 进等待区：拿不到等待位说明队列满，降级。
         //    queue_cap 用 try_acquire 是 OK 的：它仅作上限计数，无用户 waiter 排队。
         let queue_permit = self
@@ -577,15 +584,30 @@ impl AccountQueue {
             waiting_units.fetch_sub(slot_units as i64, Ordering::Relaxed);
         });
 
-        // 3. FIFO 获取槽位（tokio Semaphore 对 acquire 保证公平，不会插队）
-        let slot_permit =
+        // 3. FIFO 获取槽位（非续轮同步监听滚动排空租约，单并发满槽进入滚动时 0ms 立即唤醒改选）
+        let slot_permit = if is_continuation {
             match tokio::time::timeout(timeout, self.slots.clone().acquire_many_owned(slot_units))
                 .await
             {
                 Ok(Ok(p)) => p,
                 Ok(Err(_)) => return Err(QueueWaitError::Closed),
                 Err(_) => return Err(QueueWaitError::Timeout),
-            };
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = self.runtime_gate.wait_rolling_drain() => {
+                    return Err(QueueWaitError::Draining);
+                }
+                acquired = tokio::time::timeout(timeout, self.slots.clone().acquire_many_owned(slot_units)) => {
+                    match acquired {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(_)) => return Err(QueueWaitError::Closed),
+                        Err(_) => return Err(QueueWaitError::Timeout),
+                    }
+                }
+            }
+        };
         let slot_permit = CapacityPermit {
             permit: Some(slot_permit),
             slots_cap: self.slots_cap.clone(),
@@ -601,12 +623,14 @@ impl AccountQueue {
             gate_waiting_units.fetch_sub(slot_units as i64, Ordering::Relaxed);
         });
         let remaining = timeout.saturating_sub(started.elapsed());
-        let admitted = match tui {
-            Some(continuation) => self.runtime_gate.enter_tui(remaining, continuation).await,
-            None => self.runtime_gate.enter(remaining).await,
-        };
-        if !admitted {
-            return Err(QueueWaitError::Timeout);
+        match self.runtime_gate.enter_or_draining(remaining, tui).await {
+            super::runtime_lease::GateEnterResult::Admitted => {}
+            super::runtime_lease::GateEnterResult::Draining => {
+                return Err(QueueWaitError::Draining);
+            }
+            super::runtime_lease::GateEnterResult::Timeout => {
+                return Err(QueueWaitError::Timeout);
+            }
         }
         drop(queue_permit);
         Ok(AccountSlotPermit::new(slot_permit, self))
@@ -1207,9 +1231,59 @@ impl AccountService {
         self.store.tui_backend(id).await
     }
 
+    /// 列出当前进程内仍有活跃请求的账号 ID，供蓝绿排空期延后该批账号的滚动重建。
+    /// @return 排序去重后的活跃账号 ID 列表。
+    pub(crate) async fn active_account_ids(&self) -> Vec<i64> {
+        let queues = self.queues.read().await;
+        let mut active: Vec<i64> = queues
+            .iter()
+            .filter_map(|(&id, q)| (q.active_request_count() > 0).then_some(id))
+            .collect();
+        active.sort_unstable();
+        active
+    }
+
     /// 读取待原进程收口的 V2 轮次。@param id 已认证维护对应的账号。@return 是否阻止物理隔离。
     pub(crate) async fn tui_pending(&self, id: i64) -> Result<bool, AppError> {
         super::tui_native_drain::occupied_v2(self.tui_database(), id).await
+    }
+
+    /// 读取待源节点收口的 AGY 活跃回执（`sending`/`waiting`/`ready` 且未过期），保护滚动/迁移 claim 不截断在途工具轮。
+    /// @param id 已认证维护对应的 AGY 账号。@return 存在未收口活跃回执时为真。
+    pub(crate) async fn agy_pending(&self, id: i64) -> Result<bool, AppError> {
+        let now = now_ms() as i64;
+        let found = sqlx::query_scalar::<_, i64>(
+            "SELECT CAST(1 AS BIGINT) FROM agy_tool_receipts \
+             WHERE account_id = $1 AND expires_ms > $2 AND phase IN ('sending', 'waiting', 'ready') \
+             LIMIT 1",
+        )
+        .bind(id)
+        .bind(now)
+        .fetch_optional(&self.tui_database())
+        .await?;
+        Ok(found.is_some())
+    }
+
+    /// 查询账号当前是否持有未过期（或待对账）的排他维护租约，供选号避让与打破粘性。
+    /// @param account_id 网关账号 ID。@return 持有排他租约时为真。
+    pub(crate) async fn account_has_exclusive_lease(&self, account_id: i64) -> bool {
+        {
+            let queues = self.queues.read().await;
+            if let Some(queue) = queues.get(&account_id) {
+                return queue.runtime_gate.has_exclusive_lease();
+            }
+        }
+        // 仅当持久化租约目录存在该账号未清理租约文件时按需恢复，常态零额外分配。
+        if let Ok(dir) = std::env::var("V3_LEASE_DIR")
+            && !dir.is_empty()
+            && std::path::Path::new(&dir)
+                .join(format!("{account_id}.json"))
+                .exists()
+        {
+            let queue = self.get_or_create_queue(account_id, 1).await;
+            return queue.runtime_gate.has_exclusive_lease();
+        }
+        false
     }
 
     /// 查询全局更新需要保留的 V2 工具轮。@return 是否还有原工具回执。
@@ -1657,6 +1731,7 @@ impl AccountService {
         let fable_quota_fallback_active = context.is_fable_quota_fallback_active();
         let fable_weekly_usage_limit_percent = context.fable_weekly_usage_limit_percent;
         let mut skipped_sticky_for_fable_quota = false;
+        let mut skipped_sticky_for_lease = false;
         let mut excluded_for_usage_limit = false;
 
         // 检查粘性会话
@@ -1685,6 +1760,7 @@ impl AccountService {
                         {
                             let usage_limit_reached = context.usage_limits_enabled
                                 && account_usage_limit_reached(&account);
+                            let leased = self.account_has_exclusive_lease(account_id).await;
                             if usage_limit_reached
                                 || (fable_quota_fallback_active
                                     && account_fable_weekly_usage_limit_reached(
@@ -1706,6 +1782,9 @@ impl AccountService {
                                     .await;
                                 excluded_for_usage_limit = usage_limit_reached;
                                 skipped_sticky_for_fable_quota = !usage_limit_reached;
+                            } else if leased {
+                                // 排他维护/滚动租约期间在存在健康替代号时打破粘性，同时保留原绑定以防无备选时回退。
+                                skipped_sticky_for_lease = true;
                             } else {
                                 // 粘性命中：刷新 TTL，保持活跃会话不过期
                                 let _ = self
@@ -1724,7 +1803,10 @@ impl AccountService {
                             }
                         }
                     }
-                    if !skipped_sticky_for_fable_quota && !excluded_for_usage_limit {
+                    if !skipped_sticky_for_fable_quota
+                        && !excluded_for_usage_limit
+                        && !skipped_sticky_for_lease
+                    {
                         // 过期绑定，删除
                         let _ = self.cache.delete_session(session_hash).await;
                     }
@@ -1864,6 +1946,17 @@ impl AccountService {
                     fable_weekly_usage_limit_percent
                 )));
             }
+        }
+
+        // 存在健康无排他租约替代账号时，优先剔除正处于维护/滚动排空租约中的账号（含打破 v3 粘性）。
+        let mut unleased = Vec::with_capacity(candidates.len());
+        for account in &candidates {
+            if !self.account_has_exclusive_lease(account.id).await {
+                unleased.push(account.clone());
+            }
+        }
+        if !unleased.is_empty() {
+            candidates = unleased;
         }
 
         Ok(candidates)
@@ -6439,6 +6532,119 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("不是 active 状态"));
+    }
+
+    /// 实测单并发满槽等槽期并发落入滚动租约时 0ms 返回 QueueWaitError::Draining，
+    /// 同时原工具续轮（continuation=true）不被中断可正常完成排空。@return 无。
+    #[tokio::test]
+    async fn full_slot_waiter_returns_draining_immediately_while_continuation_passes() {
+        let (_store, svc) = setup_account_service().await;
+        let mut account = new_account_request("rolling-drain-slot@example.com");
+        account.concurrency = 1;
+        svc.create_account(&mut account).await.unwrap();
+        let queue = svc.get_or_create_queue(account.id, 1).await;
+
+        // 先占满单并发槽位，模拟在途长流。
+        let in_flight = queue
+            .acquire(Duration::from_secs(1), DEFAULT_REQUEST_SLOT_UNITS)
+            .await
+            .unwrap();
+
+        // 发起普通新请求等待槽位（30s 长预算），随后立即对账号施加滚动排空租约。
+        let waiter_q = queue.clone();
+        let started = std::time::Instant::now();
+        let waiter = tokio::spawn(async move {
+            waiter_q
+                .acquire(Duration::from_secs(30), DEFAULT_REQUEST_SLOT_UNITS)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let owner = format!("maintenance:node-sync:{}:{}", Uuid::new_v4().simple(), account.id);
+        let lease = queue.runtime_gate.prepare(&owner).unwrap();
+
+        let Err(err) = waiter.await.unwrap() else {
+            panic!("等槽期间账号进入滚动排空必须返回 QueueWaitError::Draining");
+        };
+        assert!(
+            matches!(err, QueueWaitError::Draining),
+            "等槽期间账号进入滚动排空必须返回 QueueWaitError::Draining，实际={err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "满槽等槽遇到滚动排空须 0ms 级唤醒改选，绝不耗尽 30s 预算"
+        );
+
+        // 对照：已核验原工具续轮（continuation=true）在 draining 期不被打断，原长流释放后顺利获槽收口。
+        let cont_q = queue.clone();
+        let cont = tokio::spawn(async move {
+            cont_q
+                .acquire_tui(Duration::from_secs(5), DEFAULT_REQUEST_SLOT_UNITS, true)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drop(in_flight);
+        let cont_permit = cont.await.unwrap().expect("draining 期原工具续轮必须放行完成收口");
+        drop(cont_permit);
+
+        queue
+            .runtime_gate
+            .update(&owner, &lease.generation, "release")
+            .unwrap();
+    }
+
+    /// 实测 CC 与 AGY 选号在存在健康替代时剔除排他租约账号（含打破粘性），以及 agy_pending 活跃回执判定。@return 无。
+    #[tokio::test]
+    async fn cc_and_agy_selection_avoid_leased_accounts_and_agy_pending_detects_active_receipts() {
+        let (_store, svc) = setup_account_service().await;
+        let mut cc1 = new_account_request("cc-lease-1@example.com");
+        let mut cc2 = new_account_request("cc-lease-2@example.com");
+        svc.create_account(&mut cc1).await.unwrap();
+        svc.create_account(&mut cc2).await.unwrap();
+
+        // 绑定粘性会话到 cc1，随后对 cc1 施加滚动排他租约 -> 必须打破粘性秒选 cc2。
+        let session_hash = "sticky-lease-session";
+        svc.bind_selected_session(session_hash, cc1.id)
+            .await
+            .unwrap();
+        let q1 = svc.get_or_create_queue(cc1.id, cc1.concurrency).await;
+        let owner = format!("maintenance:system-update:op1:{}", cc1.id);
+        let lease1 = q1.runtime_gate.prepare(&owner).unwrap();
+
+        let selected = svc
+            .select_account_with_selection_context(
+                session_hash,
+                &[],
+                &[],
+                &AccountSelectionContext::disabled(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(selected.account.id, cc2.id, "CC 选号存在健康替代时必须避开排他租约账号并打破粘性");
+        assert!(!selected.sticky);
+
+        // AGY 活跃回执保护判定：存在未过期 sending/waiting/ready 回执时 agy_pending 返回 true，终态后返回 false。
+        let agy_id = cc1.id;
+        assert!(!svc.agy_pending(agy_id).await.unwrap());
+        let future_ms = now_ms() as i64 + 60_000;
+        sqlx::query(
+            "INSERT INTO agy_tool_receipts VALUES \
+             ('k-active','c1','p1','s1',1,$1,'tui:s','src1','att1','b1','waiting',0,0,$2,'[]')",
+        )
+        .bind(agy_id)
+        .bind(future_ms)
+        .execute(&svc.tui_database())
+        .await
+        .unwrap();
+        assert!(svc.agy_pending(agy_id).await.unwrap());
+        sqlx::query("UPDATE agy_tool_receipts SET phase='completed' WHERE batch_key='k-active'")
+            .execute(&svc.tui_database())
+            .await
+            .unwrap();
+        assert!(!svc.agy_pending(agy_id).await.unwrap());
+
+        q1.runtime_gate
+            .update(&owner, &lease1.generation, "release")
+            .unwrap();
     }
 
     /// 为合成账号准备同一账号租约与新凭据。

@@ -28,7 +28,13 @@ from cli_preload import (
     preload_cli_on_docker,
     valid_cli_version,
 )
-from cluster_deployment import NodeImagePreparationError, image_config_digest, node_container_name, track_node_image_writes
+from cluster_deployment import (
+    NodeImagePreparationError,
+    image_config_digest,
+    node_container_name,
+    node_network_name,
+    track_node_image_writes,
+)
 from cluster_ssh import NodeSshError
 from tui_direct_version import DIRECT_CLI_VERSIONS
 from cluster_execution import NodeInspection
@@ -50,13 +56,20 @@ from credential_ownership import is_static_gateway_reconcile, ownership_blocks_m
 from runtime_files import atomic_json, private_directory
 from system_update_gate import UPDATE_GATE
 from system_update_image_records import node_image_view, protection_keys
-from system_update_rollout import tui_install_node, tui_install_record, tui_install_scope
+from system_update_rollout import (
+    build_node_rollout_record,
+    notify_remote_node_completed,
+    tui_install_node,
+    tui_install_record,
+    tui_install_scope,
+)
 from tui_kernel_catalog import DIRECTORY as TUI_KERNEL_DIRECTORY
 from tui_kernel_update import KERNEL_TIMEOUT, image_kernel_identity, kernel_command, kernel_receipt, rollout_request
 
 
 _SYNC_INTERVAL = 15
 _MIGRATION_PAGE_SIZE = 32
+_ROLLING_BUSY_GRACE_SECONDS = 180
 
 
 class NodeSynchronizationWait(RuntimeBusy):
@@ -142,6 +155,7 @@ class NodeSynchronization:
         self.image_candidate_cooldowns = {}
         self.cancelled_platforms = set()
         self.stopping = threading.Event()
+        self.wakeup = threading.Event()
         self.slots = threading.BoundedSemaphore(2)
         self.thread = threading.Thread(target=self._watch, name='cluster-node-sync', daemon=True)
 
@@ -149,14 +163,20 @@ class NodeSynchronization:
         """启动已托管节点的目标批次核对。:return: None。"""
         self.thread.start()
 
+    def wake(self) -> None:
+        """立即唤醒后台同步巡检线程，无需等待下一轮固定轮询间隔。:return: None。"""
+        self.wakeup.set()
+
     def close(self) -> None:
         """停止新同步，保留原私有日志。:return: None。"""
         self.stopping.set()
+        self.wakeup.set()
         if self.thread.is_alive():
             self.thread.join(timeout=2)
 
     def _watch(self) -> None:
         while not self.stopping.is_set():
+            self.wakeup.clear()
             try:
                 self.service.resume_removals()
                 self.synchronize()
@@ -172,7 +192,7 @@ class NodeSynchronization:
                 self._cleanup_ready_nodes()
             except (OSError, ValueError, RuntimeError, KeyError, TypeError, sqlite3.Error):
                 pass
-            self.stopping.wait(_SYNC_INTERVAL)
+            self.wakeup.wait(_SYNC_INTERVAL)
 
     def _cleanup_migrations(self) -> None:
         if UPDATE_GATE.state()['phase'] != 'idle':
@@ -503,7 +523,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 return False
         return True
 
-    def _rows(self, node_id: int) -> list[dict]:
+    def _rows(self, node_id: int, *, allow_api_streams: bool = False) -> list[dict]:
         connection = self.service.store.database()
         try:
             if self.service.store.has_agy_nodes(connection) and connection.execute(
@@ -544,12 +564,19 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         finally:
             connection.close()
         for item in result:
-            self._check_cc_idle(item['account'])
+            self._check_cc_idle(item['account'], allow_api_streams=allow_api_streams)
         return result
 
-    def _check_cc_idle(self, account: dict) -> None:
-        """初次排空与恢复重试共用的中央空闲检查。@param account 原节点账号。@return 无，活动期间等待。"""
-        if (account['assignment_phase'] != 'ready' or self.service.transports.account_streams(account['id'])
+    def _check_cc_idle(self, account: dict, *, allow_api_streams: bool = False) -> None:
+        """初次排空与恢复重试共用的中央空闲检查。
+
+        :param account: 原节点账号。
+        :param allow_api_streams: 逐号滚动模式仅豁免 API 在途流（因热换 node-control 不中断 API 容器），
+            仍严格保留 CLI/项目终端作业（NodeExecutions）、分配阶段与凭据交接保护。
+        :return: 无，活动期间等待。
+        """
+        api_busy = (not allow_api_streams) and bool(self.service.transports.account_streams(account['id']))
+        if (account['assignment_phase'] != 'ready' or api_busy
                 or NodeExecutions(self.service.store, self.runtime.release_id).active(account['id'])):
             raise NodeSynchronizationWait('节点仍有已登记工作或连接，正在等待原工作完成')
         owner = getattr(self.runtime, 'credential_ownership', None)
@@ -557,10 +584,11 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         if owner and account.get('deleted_at') is None and ownership_blocks_maintenance(owner.state(account['id'])):
             raise NodeSynchronizationWait('节点账号仍有凭据交接或刷新待确认')
 
-    def _agy_rows(self, node_id: int) -> list[dict]:
+    def _agy_rows(self, node_id: int, *, allow_api_streams: bool = False) -> list[dict]:
         """读取节点上活跃的 AGY 网关账号归属并核对无在途流或删除操作。
 
         :param node_id: 目标 SSH 节点 ID。
+        :param allow_api_streams: 逐号滚动模式仅豁免 API 在途流，仍保留归属维护与删除拦截。
         :return: 需随节点原地停机与恢复的 AGY 账号清单。
         """
         connection = self.service.store.database()
@@ -588,7 +616,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 raise NodeSynchronizationWait('节点 AGY 账号归属正在维护，等待原操作完成')
             if 'agy_account_deletion' in json.loads(environment.get('fingerprint_json') or '{}'):
                 raise NodeSynchronizationWait('节点 AGY 账号正在删除，等待清理完成')
-            if self.service.transports.account_streams(account_id, agy=True):
+            if (not allow_api_streams) and self.service.transports.account_streams(account_id, agy=True):
                 raise NodeSynchronizationWait('节点 AGY 账号仍有在途连接，正在等待原工作完成')
             result.append({'account_id': account_id, 'assignment_revision': row['assignment_revision'],
                 'assignment_phase': row['assignment_phase'], 'environment': environment})
@@ -1168,7 +1196,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     job['tui_install'] = scope
                     job['tui_install_environments'] = planned['environments']
             prefetched = None
-            if job['phase'] in ('draining', 'fenced', 'backed_up', 'switching'):
+            if job['phase'] in ('draining', 'fenced', 'backed_up', 'switching', 'switching_control'):
                 self.status(node_id, revision, 'prefetching', current_release=job['old_release'])
                 # 平台已阻断时沿原维护证明预取，普通预取仍可让位于中央切换。
                 with UPDATE_GATE.node_image_fetch(activity) if maintenance is None else nullcontext():
@@ -1188,6 +1216,12 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 self._save(job)
             elif prefetched is not None and (job.get('tui_kernel') or job.get('tui_install')):
                 self._save(job)
+            # 当目标控制镜像声明 vibebench.remote-node-rolling="1" 且为非停服普通同步时，
+            # 走零停机热换 node-control + 刷新 v3-network-guard + 逐号滚动路径，绝不整节点全停 API 账号。
+            if self._should_roll_remote(control, job, prefetched, maintenance=maintenance, stage_only=stage_only):
+                return self._install_rolling(
+                    installer, node_id, revision, row, node, remote, name, control, job, prefetched
+                )
             lease_stacks: dict[tuple[str, str], tuple[ExitStack, Callable[[], None]]] = {}
 
             def acquire_lease(kind: str, account_key: str, context_manager) -> Callable[[], None]:
@@ -1449,6 +1483,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 job['account_failures'] = {}
                 job['phase'] = 'completed'
                 self._save(job)
+                notify_remote_node_completed(self.runtime.deployment, row['node_key'], installer.release)
                 return {**result, 'phase': 'ready', 'current_release': installer.release, 'target_release': installer.release}
             finally:
                 for key in list(lease_stacks):
@@ -1459,6 +1494,514 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                         except Exception:
                             # 释放失败时持久化租约证明保留在 job 中，下轮重试通过 _release_residual_lease 补归还。
                             pass
+
+    def _should_roll_remote(self, control, job: dict, prefetched, *, maintenance: dict | None,
+                            stage_only: bool) -> bool:
+        """判断是否进入远端节点零停机滚动更新路径（热换 node-control + 逐号滚动）。
+        @param control 当前控制容器或空。@param job 节点维护日志。@param prefetched 预取结果。
+        @param maintenance 平台停机维护参数。@param stage_only 是否仅停机暂存。
+        @return 满足热换与逐号滚动条件时返回 True。
+        """
+        if maintenance is not None or stage_only or job.get('platform_operation'):
+            return False
+        if job.get('rolling_mode') is True:
+            return True
+        if control is None or control.status != 'running' or job.get('phase') != 'draining' or prefetched is None:
+            return False
+        control_labels = (prefetched[1].attrs.get('Config') or {}).get('Labels') or {}
+        return control_labels.get('vibebench.remote-node-rolling') == '1'
+
+    def _node_account_rebuild_needed(self, remote, job: dict, prefetched) -> bool:
+        """基于账号镜像 ID 与内容摘要判断是否需要重建远端账号容器；相同镜像内容时跳过全部账号重建。
+        @param remote 远端 Docker 客户端。@param job 当前维护日志。@param prefetched 预取结果元组。
+        @return 需要重建账号容器时为 True。
+        """
+        if prefetched is None:
+            return True
+        target_account_release, _, target_account_image = prefetched
+        old_ref = job.get('old_account_reference')
+        old_rel = job.get('old_account_release')
+        if not old_ref:
+            return True
+        try:
+            old_image = remote.images.get(old_ref)
+        except Exception:
+            return True
+        if old_image.id == target_account_image.id:
+            return False
+        old_labels = (old_image.attrs.get('Config') or {}).get('Labels') or {}
+        new_labels = (target_account_image.attrs.get('Config') or {}).get('Labels') or {}
+        old_sha = old_labels.get('vibebench.account-content-sha256')
+        new_sha = new_labels.get('vibebench.account-content-sha256')
+        if old_sha and new_sha and old_sha == new_sha:
+            return False
+        if old_rel == target_account_release:
+            return image_config_digest(remote, old_image.id) != image_config_digest(remote, target_account_image.id)
+        return True
+
+    def _control_network_managers(self, remote, node_key: str, control_container) -> list[str]:
+        """计算远端节点隔离网络允许管理端访问的 IP 集合（网桥网关 + node-control 容器 IP）。
+        @param remote 远端 Docker 客户端。@param node_key 节点键。@param control_container 目标控制容器。
+        @return 排序去重后的管理 IP 列表。
+        """
+        network_name = node_network_name(self.runtime.deployment, node_key)
+        managers: set[str] = set()
+        network = remote.networks.get(network_name)
+        for cfg in (network.attrs.get('IPAM') or {}).get('Config') or ():
+            gw = cfg.get('Gateway')
+            if isinstance(gw, str) and gw:
+                managers.add(str(ipaddress.ip_address(gw)))
+        control_container.reload()
+        net_info = (control_container.attrs.get('NetworkSettings') or {}).get('Networks') or {}
+        ctrl_ip = (net_info.get(network_name) or {}).get('IPAddress')
+        if isinstance(ctrl_ip, str) and ctrl_ip:
+            managers.add(str(ipaddress.ip_address(ctrl_ip)))
+        return sorted(managers)
+
+    def _refresh_remote_network_guards(self, remote, node_key: str, managers: list[str]) -> None:
+        """热换 node-control 后立即原子刷新所有运行中远端 account-network 容器的 v3-network-guard 白名单。
+        @param remote 远端 Docker 客户端。@param node_key 节点键。@param managers 新的管理端 IP 白名单。
+        @return 无。
+        """
+        if not managers:
+            return
+        containers = remote.containers.list(filters={'label': [
+            'vibebench.product=v3',
+            f'vibebench.deployment={self.runtime.deployment}',
+            f'vibebench.cluster-node={node_key}',
+            'vibebench.role=account-network',
+        ]})
+        encoded = json.dumps(sorted(set(managers)))
+        for container in containers:
+            container.reload()
+            if container.status != 'running':
+                continue
+            result = container.exec_run(
+                ['python3', '/usr/local/bin/v3-network-guard'],
+                environment={'V3_MANAGEMENT_ADDRESSES': encoded},
+            )
+            if getattr(result, 'exit_code', 0) != 0:
+                raise ValueError(f'刷新远端网络隔离白名单失败: {container.name}')
+
+    def _stage_remote_node_rollout(self, node, remote, row: dict, job: dict,
+                                   target_release: str, target_account_release: str, target_image_id: str) -> None:
+        """在热换 node-control 前写入与本机完全同格式的标准 account-rollout 文件，复用节点既有核验链。
+        @param node 远端 SSH 连接。@param remote 远端 Docker 客户端。@param row 节点记录。
+        @param job 维护日志。@param target_release 目标控制批次。@param target_account_release 目标账号批次。
+        @param target_image_id 目标账号镜像 ID。@return 无。
+        """
+        config = json.loads(row['config_json'])
+        gate_dir = str(Path(config['data_root']) / 'system-update-gate')
+        rollout_file = str(Path(gate_dir) / f'account-rollout-{target_release}.json')
+        envs: dict[str, dict] = {}
+        containers = remote.containers.list(all=True, filters={'label': [
+            'vibebench.product=v3',
+            f'vibebench.deployment={self.runtime.deployment}',
+            f'vibebench.cluster-node={row["node_key"]}',
+        ]})
+        label_to_role = {label: short for short, label in ROLE_LABELS.items()}
+        by_env: dict[str, dict[str, dict]] = {}
+        for container in containers:
+            env_id = container.labels.get('vibebench.environment')
+            role_label = container.labels.get('vibebench.role')
+            short = label_to_role.get(role_label)
+            if env_id and short:
+                by_env.setdefault(env_id, {})[short] = {
+                    'id': container.id,
+                    'image_id': container.attrs.get('Image'),
+                    'release': container.labels.get('vibebench.release') or job['old_account_release'],
+                }
+        for item in job.get('accounts', []):
+            account, env = item['account'], item['environment']
+            env_id = env['environment_id']
+            role_map = by_env.get(env_id) or {}
+            if set(role_map) == {'cli', 'network', 'sender'} and env.get('generation', 0) > 0:
+                image_id = role_map['sender']['image_id']
+                rel = role_map['sender']['release']
+                envs[env_id] = {
+                    'account_id': account['id'],
+                    'gateway_account_id': account.get('cc2api_account_id'),
+                    'generation': env['generation'],
+                    'origin': {
+                        'schema_version': 1,
+                        'environment_id': env_id,
+                        'release': rel,
+                        'reference': job.get('old_account_reference') or '',
+                        'image_id': image_id,
+                        'protocol': 1,
+                    },
+                    'roles': {r: role_map[r]['id'] for r in ('cli', 'network', 'sender')},
+                }
+        for item in job.get('agy_accounts', []):
+            env = item['environment']
+            env_id = env['environment_id']
+            role_map = by_env.get(env_id) or {}
+            if set(role_map) == {'cli', 'network', 'sender'} and env.get('generation', 0) > 0:
+                image_id = role_map['sender']['image_id']
+                rel = role_map['sender']['release']
+                envs[env_id] = {
+                    'account_id': None,
+                    'gateway_account_id': item['account_id'],
+                    'generation': env['generation'],
+                    'origin': {
+                        'schema_version': 1,
+                        'environment_id': env_id,
+                        'release': rel,
+                        'reference': job.get('old_account_reference') or '',
+                        'image_id': image_id,
+                        'protocol': 1,
+                    },
+                    'roles': {r: role_map[r]['id'] for r in ('cli', 'network', 'sender')},
+                }
+        record = build_node_rollout_record(
+            self.runtime.deployment,
+            job['job_id'],
+            job['backup_epoch'],
+            target_release,
+            target_account_release,
+            target_image_id,
+            envs,
+        )
+        script = (
+            'import os, sys; from pathlib import Path; '
+            'target = Path(sys.argv[1]); target.parent.mkdir(parents=True, exist_ok=True, mode=0o700); '
+            'os.chmod(target.parent, 0o700); tmp = target.with_suffix(".tmp"); '
+            'data = sys.stdin.buffer.read(); fd = os.open(tmp, os.O_WRONLY|os.O_CREAT|os.O_TRUNC, 0o600); '
+            'os.write(fd, data); os.fsync(fd); os.close(fd); os.replace(tmp, target)'
+        )
+        node._command(
+            shlex.join(['python3', '-c', script, rollout_file]),
+            data=json.dumps(record, separators=(',', ':')).encode('utf-8'),
+            timeout=15,
+            maximum_output=1024,
+        )
+
+    def _clear_remote_node_rollout(self, node, row: dict, target_release: str) -> None:
+        """远端节点全部账号滚动收口后清理节点侧临时 account-rollout 文件。@return 无。"""
+        config = json.loads(row['config_json'])
+        rollout_file = str(Path(config['data_root']) / 'system-update-gate' / f'account-rollout-{target_release}.json')
+        try:
+            node._command(shlex.join(['rm', '-f', rollout_file]), timeout=10, maximum_output=256)
+        except Exception:
+            pass
+
+    def _account_busy_for_rolling(self, gateway_account_id: int) -> bool:
+        """非阻塞查询账号当前是否在网关处于活跃/等待/持租态，供单号滚动跳过忙碌号。
+        @param gateway_account_id 网关账号 ID。@return 忙碌时为 True。
+        """
+        try:
+            snapshot = self.gateway._request('GET', f'/admin/runtime/accounts/{gateway_account_id}/lease')
+        except Exception:
+            return False
+        return bool(snapshot.get('active') or snapshot.get('waiting') or snapshot.get('lease'))
+
+    def _install_rolling(self, installer, node_id: int, revision: int, row: dict, node, remote,
+                         name: str, control, job: dict, prefetched) -> dict:
+        """远端节点零停机滚动升级：先热换 node-control 并刷新 v3-network-guard（不停止 API 账号），
+        再按需单账号顺序滚动（跳过忙碌号，失败隔离），最后统一激活 TUI 内核并通知宿主移除 remote_nodes。
+        """
+        job['rolling_mode'] = True
+        job.setdefault('rolling_started_at', time.time())
+        if not job.get('accounts') and job['phase'] == 'draining':
+            job['accounts'] = self._rows(node_id, allow_api_streams=True)
+        if not job.get('agy_accounts') and job['phase'] == 'draining':
+            job['agy_accounts'] = self._agy_rows(node_id, allow_api_streams=True)
+        if 'rebuild_needed' not in job:
+            job['rebuild_needed'] = self._node_account_rebuild_needed(remote, job, prefetched)
+        self._save(job)
+
+        # 1. 热换 node-control（不断 API 账号容器，仅拦截活跃 CLI/verifier/migration）
+        if job['phase'] in ('draining', 'switching_control'):
+            # 重入前向恢复检查：若旧控制容器已被删除而目标新控制容器已健康运行，直接推进至 rolling，
+            # 绝不误进入异常回滚删除唯一的健康控制实例。
+            already_switched_result = None
+            if job['phase'] == 'switching_control':
+                try:
+                    remote.containers.get(job['old_container'])
+                    old_exists = True
+                except NotFound:
+                    old_exists = False
+                if not old_exists:
+                    existing_new = remote.containers.get(name)
+                    existing_new.reload()
+                    new_labels = (existing_new.attrs.get('Config') or {}).get('Labels') or {}
+                    if existing_new.status == 'running' and new_labels.get('vibebench.release') == installer.release:
+                        node.agent_health(name)
+                        new_managers = self._control_network_managers(remote, row['node_key'], existing_new)
+                        self._refresh_remote_network_guards(remote, row['node_key'], new_managers)
+                        env_map = dict(v.split('=', 1) for v in (existing_new.attrs.get('Config') or {}).get('Env', []) if '=' in v)
+                        already_switched_result = {
+                            'state': 'prepared',
+                            'release': installer.release,
+                            'account_release': env_map.get('V3_ACCOUNT_RELEASE') or installer.account_release,
+                            'container_id': existing_new.id,
+                        }
+            if already_switched_result is not None:
+                job['target_account_release'] = already_switched_result['account_release']
+                job['control_result'] = already_switched_result
+                job['phase'] = 'rolling'
+                self._save(job)
+                self.status(node_id, revision, 'rolling', current_release=installer.release)
+            else:
+                programs = remote.containers.list(filters={
+                    'label': ['vibebench.project-verifier=native', 'vibebench.node-key=' + row['node_key']]
+                })
+                if programs:
+                    raise NodeSynchronizationWait('节点仍有独立验收容器，等待原验收完成后热换控制容器')
+                target_account_release = prefetched[0] if prefetched else installer.account_release
+                target_account_image_id = prefetched[2].id if prefetched else ''
+                self._stage_remote_node_rollout(
+                    node, remote, row, job, installer.release, target_account_release, target_account_image_id
+                )
+                old_managers = self._control_network_managers(remote, row['node_key'], control) if control is not None else []
+                job['phase'] = 'switching_control'
+                self._save(job)
+                self.status(node_id, revision, 'switching_control', current_release=job['old_release'])
+                renamed_name = name + '-previous-' + job['job_id'][:8]
+                try:
+                    original = remote.containers.get(job['old_container'])
+                    original.reload()
+                    if original.status == 'running':
+                        original.stop(timeout=5)
+                    if original.name == name:
+                        original.rename(renamed_name)
+                    if prefetched is None:
+                        result = installer.prepare(node_id, revision, allow_running_accounts=True)
+                    else:
+                        result = installer.prepare(node_id, revision, prefetched=prefetched, allow_running_accounts=True)
+                    new_control = remote.containers.get(name)
+                    new_managers = self._control_network_managers(remote, row['node_key'], new_control)
+                    self._refresh_remote_network_guards(remote, row['node_key'], new_managers)
+                except Exception:
+                    # 热换 node-control 任一步失败：无论是否在重命名之前失败，均按真实容器状态恢复旧控制容器与原防火墙；
+                    # 仅当原控制容器健康与防火墙恢复全部确认后才登记 rolled_back，否则保持 switching_control 供续办。
+                    try:
+                        failed_new = remote.containers.get(name)
+                        if failed_new.id != job['old_container']:
+                            failed_new.stop(timeout=5)
+                            failed_new.remove()
+                    except Exception:
+                        pass
+                    restored_ok = False
+                    try:
+                        old_c = remote.containers.get(job['old_container'])
+                        old_c.reload()
+                        if old_c.name != name:
+                            old_c.rename(name)
+                        if old_c.status != 'running':
+                            old_c.start()
+                        node.agent_health(name)
+                        restored_managers = self._control_network_managers(remote, row['node_key'], old_c) or old_managers
+                        if restored_managers:
+                            self._refresh_remote_network_guards(remote, row['node_key'], restored_managers)
+                        restored_ok = True
+                    except Exception:
+                        restored_ok = False
+                    if restored_ok:
+                        self._clear_remote_node_rollout(node, row, installer.release)
+                        job['phase'] = 'rolled_back'
+                    self._save(job)
+                    raise
+                # 先持久化新控制验收结果与 phase='rolling'，再清理旧控制容器；
+                # 确保删旧后若连接中断，重入仍沿 rolling 续办而绝不误删新控制容器。
+                job['target_account_release'] = result['account_release']
+                job['control_result'] = result
+                job['phase'] = 'rolling'
+                self._save(job)
+                self.status(node_id, revision, 'rolling', current_release=installer.release)
+                try:
+                    remote.containers.get(job['old_container']).remove()
+                except NotFound:
+                    pass
+
+        # 2. 按需单账号顺序滚动（若 account_rebuild_required=False 则跳过全部账号重建）
+        if job['phase'] == 'rolling' and job.get('rebuild_needed'):
+            self.status(node_id, revision, 'rolling', current_release=installer.release)
+            within_grace = (time.time() - job.get('rolling_started_at', 0)) < _ROLLING_BUSY_GRACE_SECONDS
+            # 2a. 逐号滚动 AGY 账号
+            for item in job.get('agy_accounts', []):
+                account_id = item['account_id']
+                account_key = str(account_id)
+                environment = item['environment']
+                if (account_key in job.get('agy_restored', [])
+                        or account_key in job.get('agy_cleared', [])):
+                    continue
+                if environment['generation'] == 0:
+                    job.setdefault('agy_restored', []).append(account_key)
+                    self._save(job)
+                    continue
+                if within_grace and self._account_busy_for_rolling(account_id):
+                    job.setdefault('account_failures', {})[f'agy:{account_key}'] = {
+                        'account_id': int(account_id),
+                        'kind': 'agy',
+                        'name': f'AGY #{account_id}',
+                        'environment_id': environment['environment_id'],
+                        'stage': 'rolling',
+                        'code': 'waiting',
+                        'reason': 'AGY 账号正在处理请求，暂跳过待空闲后滚动',
+                        'updated_at': time.time(),
+                    }
+                    self._save(job)
+                    continue
+                single_stack = ExitStack()
+                try:
+                    check = single_stack.enter_context(self._agy_lease(item, job))
+                    check()
+                    scope = EnvironmentFence(
+                        operation_id=job['job_id'],
+                        node_key=row['node_key'],
+                        account_id=account_id,
+                        environment_id=environment['environment_id'],
+                        assignment_revision=item['assignment_revision'],
+                        generation=environment['generation'],
+                    )
+                    receipt = node.agy_environment(name, scope.model_dump(), 'agy-fence')
+                    if receipt.get('phase') != 'fenced' or receipt.get('operation_id') != job['job_id']:
+                        raise NodeSynchronizationWait('节点 AGY 单号停止回执需要核对')
+                    job.setdefault('agy_fences', {})[account_key] = scope.model_dump()
+                    self._save(job)
+                    # 始终向 _restore_agy_accounts 传入完整 job 并通过 only_account_keys 限定范围，
+                    # 防止单号恢复期间 _save_job 将裁剪视图覆写到权威维护日志 current.json。
+                    self._restore_agy_accounts(
+                        node, name, job, preserve=True,
+                        lease_checks={('agy', account_key): check},
+                        release_lease=lambda _k, _ak: single_stack.close(),
+                        only_account_keys={account_key},
+                    )
+                    if account_key in job.get('agy_restored', []) or account_key in job.get('agy_cleared', []):
+                        (job.get('account_failures') or {}).pop(f'agy:{account_key}', None)
+                    self._save(job)
+                except Exception as error:
+                    if isinstance(error, (MigrationFailure, NodeSynchronizationWait)) and getattr(error, 'code', None) in (None, 'busy'):
+                        job.setdefault('account_failures', {})[f'agy:{account_key}'] = {
+                            'account_id': int(account_id),
+                            'kind': 'agy',
+                            'name': f'AGY #{account_id}',
+                            'environment_id': environment['environment_id'],
+                            'stage': 'rolling',
+                            'code': 'waiting',
+                            'reason': 'AGY 账号仍有活动，等待收口后继续滚动',
+                            'updated_at': time.time(),
+                        }
+                        self._save(job)
+                    else:
+                        self._record_account_failure(
+                            job, kind='agy', account_id=account_id, name=f'AGY #{account_id}',
+                            environment_id=environment['environment_id'], error=error, stage='rolling',
+                        )
+                finally:
+                    try:
+                        single_stack.close()
+                    except Exception:
+                        pass
+
+            # 2b. 逐号滚动 CC 账号
+            for item in job.get('accounts', []):
+                account, environment = item['account'], item['environment']
+                account_key = str(account['id'])
+                account_name = str(account.get('name') or f'claude#{account_key}')
+                if account_key in job.get('restored_accounts', []):
+                    continue
+                if environment['generation'] == 0 or environment['state'] == 'retired' or account.get('deleted_at') is not None:
+                    job.setdefault('restored_accounts', []).append(account_key)
+                    self._save(job)
+                    continue
+                gateway_id = account.get('cc2api_account_id')
+                if within_grace and gateway_id is not None and self._account_busy_for_rolling(gateway_id):
+                    job.setdefault('account_failures', {})[f'claude:{account_key}'] = {
+                        'account_id': int(account['id']),
+                        'kind': 'claude',
+                        'name': account_name,
+                        'environment_id': environment['environment_id'],
+                        'stage': 'rolling',
+                        'code': 'waiting',
+                        'reason': '账号正在处理请求，暂跳过待空闲后滚动',
+                        'updated_at': time.time(),
+                    }
+                    self._save(job)
+                    continue
+                single_stack = ExitStack()
+                try:
+                    check = single_stack.enter_context(self._lease(account, job))
+                    check()
+                    if account_key not in job.get('cli_identities', {}) and self.version is not None:
+                        version = self.version(account)
+                        identity = self._cli_identity(node, name, environment, version)
+                        job.setdefault('cli_identities', {})[account_key] = {'version': version, 'identity': identity}
+                        self._save(job)
+                    scope = EnvironmentFence(
+                        operation_id=job['job_id'],
+                        node_key=row['node_key'],
+                        account_id=account['id'],
+                        environment_id=environment['environment_id'],
+                        assignment_revision=account['assignment_revision'],
+                        generation=environment['generation'],
+                    )
+                    receipt = node.fence_environment(name, scope.model_dump())
+                    if receipt.get('phase') != 'fenced' or receipt.get('operation_id') != job['job_id']:
+                        raise NodeSynchronizationWait('节点单号停止回执需要核对')
+                    job.setdefault('fences', {})[account_key] = scope.model_dump()
+                    self._save(job)
+                    # 始终向 _restore_accounts 传入完整 job 并通过 only_account_keys 限定单号范围，严禁裁剪覆盖持久日志。
+                    self._restore_accounts(
+                        node, name, job, preserve=True,
+                        lease_checks={('claude', account_key): check},
+                        release_lease=lambda _k, _ak: single_stack.close(),
+                        only_account_keys={account_key},
+                    )
+                    if account_key in job.get('restored_accounts', []):
+                        (job.get('account_failures') or {}).pop(f'claude:{account_key}', None)
+                    self._save(job)
+                except Exception as error:
+                    if isinstance(error, (MigrationFailure, NodeSynchronizationWait)) and getattr(error, 'code', None) in (None, 'busy'):
+                        job.setdefault('account_failures', {})[f'claude:{account_key}'] = {
+                            'account_id': int(account['id']),
+                            'kind': 'claude',
+                            'name': account_name,
+                            'environment_id': environment['environment_id'],
+                            'stage': 'rolling',
+                            'code': 'waiting',
+                            'reason': '账号仍有活动，等待收口后继续滚动',
+                            'updated_at': time.time(),
+                        }
+                        self._save(job)
+                    else:
+                        self._record_account_failure(
+                            job, kind='claude', account_id=account['id'], name=account_name,
+                            environment_id=environment['environment_id'], error=error, stage='rolling',
+                        )
+                finally:
+                    try:
+                        single_stack.close()
+                    except Exception:
+                        pass
+
+            failures = list((job.get('account_failures') or {}).values())
+            if failures:
+                if all(item.get('code') == 'waiting' for item in failures):
+                    raise NodeSynchronizationWait(str(failures[0].get('reason') or '部分账号仍在处理请求，等待空闲后继续滚动'))
+                total_count = len(job.get('accounts', [])) + len(job.get('agy_accounts', []))
+                restored_count = (
+                    len(set(job.get('restored_accounts', [])))
+                    + len(set(job.get('agy_restored', [])) | set(job.get('agy_cleared', [])))
+                )
+                raise NodeAccountRestorePartialError(failures, restored_count, total_count)
+
+        # 3. 全部旧 sender 滚动完成后再激活节点 V2 内核、清理节点 rollout 文件并通知宿主移除中央 remote_nodes。
+        self._apply_tui_kernel(node, job)
+        self._clear_remote_node_rollout(node, row, installer.release)
+        self._verify_leases_released_before_complete(job)
+        notify_remote_node_completed(self.runtime.deployment, row['node_key'], installer.release)
+        job['account_failures'] = {}
+        job['phase'] = 'completed'
+        self._save(job)
+        control_result = job.get('control_result') or {}
+        return {
+            **control_result,
+            'phase': 'ready',
+            'current_release': installer.release,
+            'target_release': installer.release,
+        }
 
     def _prepare_tui_kernel(self, node, remote, row: dict, job: dict, target: dict) -> None:
         if 'old_account_reference' not in job:
@@ -2064,16 +2607,18 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
     def _restore_accounts(self, node, name: str, job: dict, *, preserve: bool = True,
                           checks: Sequence[Callable[[], None]] = (),
                           lease_checks: dict[tuple[str, str], Callable[[], None]] | None = None,
-                          release_lease: Callable[[str, str], None] | None = None) -> None:
+                          release_lease: Callable[[str, str], None] | None = None,
+                          only_account_keys: set[str] | None = None) -> None:
         """按方向隔离与单账号故障隔离编排恢复全部账号：正向时优先恢复不依赖 npm 的 AGY 账号。
 
         :param node: 原连接。
         :param name: 节点控制容器。
-        :param job: 原维护作业。
+        :param job: 原维护作业（始终保持完整账号集，供 `_save_job` 安全持久）。
         :param preserve: 正向换版为 True，失败回滚为 False。
         :param checks: 按原账号顺序持有的租约或门禁复核（兼容旧单测调用）。
         :param lease_checks: 按 ``(kind, account_key)`` 索引的逐账号租约核对回调。
         :param release_lease: 独立同步时单账号恢复成功后即刻释放租约的回调。
+        :param only_account_keys: 可选单号滚动范围限定集合；传入时仅处理指定 Claude 账号且不在此处抛出整批部分失败异常。
         :return: None；存在任一失败账号时保留已成功结果并抛出 ``NodeAccountRestorePartialError``。
         """
         cc_done_key = 'restored_accounts' if preserve else 'rollback_restored_accounts'
@@ -2086,8 +2631,9 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             agy_kwargs['lease_checks'] = lease_checks
         if release_lease is not None:
             agy_kwargs['release_lease'] = release_lease
-        # 正向恢复时优先恢复不依赖外网 npm 的 AGY 账号，确保单 Claude CLI 异常不拖垮同节点 AGY。
-        if preserve:
+        # 正向恢复时优先恢复不依赖外网 npm 的 AGY 账号，确保单 Claude CLI 异常不拖垮同节点 AGY；
+        # 逐号滚动显式传入 only_account_keys 时由外层分别调度 AGY 与 CC，避免越界恢复其他账号。
+        if preserve and only_account_keys is None:
             self._restore_agy_accounts(node, name, job, preserve=True, **agy_kwargs)
 
         # 未失败过的 Claude 账号优先于历史失败账号，缩短健康账号恢复接单时间。
@@ -2098,6 +2644,8 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         for index, item in indexed_accounts:
             account, environment = item['account'], item['environment']
             account_key = str(account['id'])
+            if only_account_keys is not None and account_key not in only_account_keys:
+                continue
             account_name = str(account.get('name') or f'claude#{account_key}')
             if account_key in job.get(cc_done_key, []):
                 continue
@@ -2191,7 +2739,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             self._restore_agy_accounts(node, name, job, preserve=False, **agy_kwargs)
 
         failures = list((job.get('account_failures') or {}).values())
-        if failures:
+        if failures and only_account_keys is None:
             if all(item.get('code') == 'waiting' for item in failures):
                 raise NodeSynchronizationWait(str(failures[0].get('reason') or '节点账号仍在等待原操作收口'))
             total_count = len(job.get('accounts', [])) + len(job.get('agy_accounts', []))
@@ -2288,7 +2836,8 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
 
     def _restore_agy_accounts(self, node, name: str, job: dict, *, preserve: bool = True,
                               lease_checks: dict[tuple[str, str], Callable[[], None]] | None = None,
-                              release_lease: Callable[[str, str], None] | None = None) -> None:
+                              release_lease: Callable[[str, str], None] | None = None,
+                              only_account_keys: set[str] | None = None) -> None:
         """在节点组件切换或回滚后撤销 AGY 隔离并按单账号故障隔离原地恢复运行角色。
 
         :param node: 远程 SSH 连接。
@@ -2318,6 +2867,8 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         for item in agy_accounts:
             account_id = item['account_id']
             account_key = str(account_id)
+            if only_account_keys is not None and account_key not in only_account_keys:
+                continue
             account_name = f'AGY #{account_id}'
             environment = item['environment']
             revision = item['assignment_revision']

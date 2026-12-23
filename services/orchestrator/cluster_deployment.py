@@ -377,12 +377,14 @@ class NodeDeployment:
         finally:
             transfer.close()
 
-    def prepare(self, node_id: int, revision: int, *, prefetched: tuple[str, Image, Image] | None = None) -> dict:
+    def prepare(self, node_id: int, revision: int, *, prefetched: tuple[str, Image, Image] | None = None,
+                allow_running_accounts: bool = False) -> dict:
         """检查平台后流式交付镜像并创建私有控制容器。
 
         :param node_id: 管理员指定的节点。
         :param revision: 请求发起时节点版本。
         :param prefetched: 同一节点作业之前核验的镜像。
+        :param allow_running_accounts: 热换 node-control 时允许 API 账号容器保持运行。
         :return: 本次安装回执。
         """
         row = self.service.store.get(node_id)
@@ -398,11 +400,15 @@ class NodeDeployment:
         try:
             if remote.images.get(self.account_image).id != account.id:
                 raise ValueError('节点账号镜像在准备后发生变化')
-            return self._prepare_control(remote, node, row, config, account_release, control)
+            return self._prepare_control(
+                remote, node, row, config, account_release, control,
+                allow_running_accounts=allow_running_accounts,
+            )
         finally:
             remote.close()
 
-    def _prepare_control(self, remote, node, row: dict, config: NodeConfiguration, account_release: str, control) -> dict:
+    def _prepare_control(self, remote, node, row: dict, config: NodeConfiguration, account_release: str, control, *,
+                         allow_running_accounts: bool = False) -> dict:
         labels = {'vibebench.product': 'v3', 'vibebench.deployment': self.deployment,
             'vibebench.cluster-node': row['node_key']}
         network_name = node_network_name(self.deployment, row['node_key'])
@@ -428,7 +434,7 @@ class NodeDeployment:
             running=remote.containers.list(filters={'label':[key+'='+value for key,value in labels.items()]})
             programs=remote.containers.list(filters={'label':['vibebench.project-verifier=native',
                 'vibebench.node-key='+row['node_key']]})
-            if container.status=='running' or running or programs:
+            if container.status=='running' or programs or (not allow_running_accounts and running):
                 raise ValueError('节点升级需要先排空并停止本Node全部角色，请按集群升级操作单执行')
             # 管理员明确准备新批次时只替换已停止的控制实例；HOME及账号角色由原生命周期核验和重建。
             container.remove()

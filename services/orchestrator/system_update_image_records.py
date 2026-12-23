@@ -131,7 +131,7 @@ def container_labels(container: dict) -> dict:
 
 def _managed_control(labels: dict) -> bool:
     return (labels.get('vibebench.product') == 'v3'
-            and labels.get('vibebench.role') in ('gateway', 'orchestrator', 'node-control'))
+            and labels.get('vibebench.role') in ('gateway', 'orchestrator', 'ingress', 'node-control'))
 
 
 def container_inventory(list_containers, inspect_control) -> list[dict]:

@@ -517,6 +517,33 @@ async fn plan_database(
     )
 }
 
+/// 核验待机槽（Standby）零迁移只读 schema 计划是否完全就绪，拒绝任何存在待执行 DDL 步骤的数据库。
+/// @param plan `database_migrations::plan(&pool, None)` 返回的只读计划对象。
+/// @return 无待执行迁移时返回 `Ok(())`，否则返回明确中文原因。
+pub fn verify_standby_schema_plan(plan: &Value) -> Result<(), String> {
+    let state = plan["state"].as_str().unwrap_or("");
+    if state == "compatible_newer" {
+        return Ok(());
+    }
+    if state != "ready" {
+        return Err(format!("数据库状态不可直接待机启动: state={state}"));
+    }
+    let current = plan["current_version"].as_u64();
+    let target = plan["target_version"].as_u64();
+    if current.is_none() || current != target {
+        return Err(format!(
+            "待机槽检测到待执行数据库迁移: current={current:?}, target={target:?}"
+        ));
+    }
+    let all_completed = plan["steps"]
+        .as_array()
+        .is_some_and(|steps| steps.iter().all(|step| step["state"] == "completed"));
+    if !all_completed {
+        return Err("待机槽存在未完成的迁移步骤，请走离线迁移路径".into());
+    }
+    Ok(())
+}
+
 /// 沿兼容调用入口执行原初始化，SQLite 完成后登记版本。
 /// @param pool 当前数据库池。
 /// @param driver 当前数据库驱动。
@@ -2431,5 +2458,47 @@ mod tests {
         }
         // 7. 拒绝反序列化已退役的 2.1.321 写入值。
         assert!(serde_json::from_str::<TuiCliVersion>("\"2.1.321\"").is_err());
+    }
+
+    /// P0-01 回归：真实已迁移 SQLite 在 `plan()` 返回 `state="ready"` 且全部步骤 completed 时通过待机校验，
+    /// 未迁移或缺少步骤的数据库被拒绝，防止零迁移待机启动崩溃。
+    #[tokio::test]
+    async fn standby_schema_plan_accepts_migrated_sqlite_and_rejects_pending() {
+        use super::verify_standby_schema_plan;
+        use serde_json::json;
+
+        install_default_drivers();
+        let dir = std::env::temp_dir().join(format!("v3-standby-mig-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("gateway.sqlite");
+        let _cleanup = scopeguard::guard(dir, |p| {
+            let _ = std::fs::remove_dir_all(p);
+        });
+        let dsn = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect(&dsn)
+            .await
+            .unwrap();
+
+        // 1. 全新空库存在 pending 步骤：待机校验必须拒绝。
+        let pending_plan = plan(&pool, None).await.unwrap();
+        assert_eq!(pending_plan["state"], "ready");
+        assert!(
+            verify_standby_schema_plan(&pending_plan).is_err(),
+            "存在待执行迁移步骤的库绝不可直接待机启动"
+        );
+
+        // 2. 执行完整迁移后再次只读 plan()：返回 state="ready" 且 current==target，待机校验必须通过！
+        migrate(&pool, "sqlite").await.unwrap();
+        let ready_plan = plan(&pool, None).await.unwrap();
+        assert_eq!(ready_plan["state"], "ready");
+        assert_eq!(ready_plan["current_version"], ready_plan["target_version"]);
+        verify_standby_schema_plan(&ready_plan)
+            .expect("已迁移至目标版本的真实 SQLite 必须通过 Standby 校验");
+
+        // 3. 兼容更新版本（compatible_newer）亦允许通过。
+        let newer = json!({"state": "compatible_newer", "current_version": 99, "target_version": 32, "steps": []});
+        verify_standby_schema_plan(&newer).expect("compatible_newer 应放行");
     }
 }

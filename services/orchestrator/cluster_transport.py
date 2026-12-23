@@ -23,7 +23,7 @@ from starlette.responses import StreamingResponse
 
 from cluster_store import ClusterStore
 from system_update_gate import UPDATE_GATE
-from system_update_rollout import tui_install_node, tui_install_record
+from system_update_rollout import remote_node_environment_rollout, tui_install_node, tui_install_record
 
 
 _TUI_METHODS = {
@@ -192,6 +192,23 @@ class NodeTransports:
             return None
         return entry
 
+    def existing_agy(self, node_key: str, environment_id: str, revision: int, generation: int,
+                     gateway_id: int) -> NodeTransport | None:
+        """读取仍有效的远端 AGY 传输登记，供 node-control 热换窗直接复用运行中隧道。
+        @param node_key 节点键。@param environment_id 环境 ID。@param revision 分配版本。
+        @param generation 环境代次。@param gateway_id 网关账号 ID。@return 存活绑定或 None。
+        """
+        with self.store.lock:
+            with self.lock:
+                entry = self.entries.get((node_key, environment_id, revision))
+            if (entry is None or not entry.agy or entry.account_id != gateway_id
+                    or entry.generation != generation or not entry.release_id):
+                return None
+            entry = self.authorize(node_key, environment_id, revision, 'Bearer ' + entry.secret, path='internal/status')
+        if self.connection is not None and not self.connection(entry.node_id).tunnel_alive(entry.environment_id):
+            return None
+        return entry
+
     def acquire(self, node_key: str, environment_id: str, revision: int, authorization: str, *,
                 path: str = '', cancel: Callable[[], None] | None = None) -> NodeTransport:
         """与迁移关闭准入共用短锁，原子核对绑定并计入实际流。
@@ -212,7 +229,7 @@ class NodeTransports:
                 account = os.environ.get('V3_ACCOUNT_RELEASE') or control
                 node = self.store.get(entry.node_id)
                 prepared = json.loads(node.get('preparation_json') or '{}')
-                # 复用账号镜像时，节点也会实际停止旧角色并核对后启动；部分恢复中已确认恢复且释放租约的账号允许提前接单。
+                # 复用账号镜像时，节点也会实际停止旧角色并核对后启动；部分恢复与跨版本预热/滚动放行账号允许接单。
                 node_ready = prepared.get('state') == 'prepared' and prepared.get('release') == control
                 account_ready = (
                     not node_ready
@@ -227,7 +244,18 @@ class NodeTransports:
                         check_tui_install=True,
                     )
                 )
-                if entry.release_id != account or not (node_ready or account_ready):
+                remote_env = remote_node_environment_rollout(None, node['node_key'], entry.environment_id)
+                allowed_prev = (
+                    remote_env.get('release_id')
+                    if isinstance(remote_env, dict)
+                    and remote_env.get('generation') == entry.generation
+                    and remote_env.get('gateway_account_id') == entry.gateway_account_id
+                    else None
+                )
+                release_ok = entry.release_id == account or (
+                    allowed_prev is not None and entry.release_id == allowed_prev
+                )
+                if not release_ok or not (node_ready or account_ready):
                     record = tui_install_record()
                     if record and tui_install_node(record, node):
                         raise ValueError('原节点正在安装系统更新')
