@@ -24,6 +24,11 @@ runtime-build/agy-registration/**
 !cc2api/craftls/**
 !cc2api/web
 !cc2api/web/**
+!sender
+!sender/Cargo.toml
+!sender/Cargo.lock
+!sender/crates
+!sender/crates/**
 !images
 !images/pi-agent
 !images/pi-agent/package.json
