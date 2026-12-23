@@ -928,7 +928,21 @@ impl GatewayService {
         } else {
             None
         };
-        let agent_account = if method == "POST"
+        let has_tool_result = tui_tool_history::has_result(&body_map);
+        // 仅官方 Claude Code 子代理（非摘要/搜索/分类/辅助轮）满足独立历史或无工具独立执行资格；
+        // 断流重放（replay_route）保留优先权以避开旧 #A 400，但重放期间仍严格禁止换号。
+        let agent_portable = tui_subagent
+            && scheduling_request.is_some()
+            && summary.is_none()
+            && !web_search
+            && !permission_classifier
+            && auxiliary_session_prefix.is_none()
+            && if has_tool_result {
+                history_verified && fork_input.is_some()
+            } else {
+                tui_format == Some("claude_code")
+            };
+        let mut agent_account = if method == "POST"
             && path == "/v1/messages"
             && client_type == ClientType::ClaudeCode
             && runtime_transport::tui_runtime_configured()
@@ -937,15 +951,27 @@ impl GatewayService {
                 .get("x-claude-code-agent-id")
                 .and_then(|value| value.to_str().ok())
         {
-            active_agent_account(self.account_svc.tui_database(), principal.id, session, hint)
-                .await?
+            match active_agent_account(self.account_svc.tui_database(), principal.id, session, hint)
+                .await
+            {
+                Ok(account) => account,
+                // 主会话切号窗口内若双账号同时留有开放轮且无有效绑定，可独立执行的子代理交由调度池或 tool_owner 裁决。
+                Err(AppError::ServiceUnavailable(_)) if agent_portable => None,
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
         if agent_account.is_some() && tool_owner.is_some() && agent_account != tool_owner {
-            return Err(AppError::BadRequest(
-                "V2 子代理和工具结果的原账号不符".into(),
-            ));
+            if agent_portable {
+                // 切号后的第 2 轮工具回填及 V2/native293 断流重放（replay_route）以已核验的 tool_owner 为准，
+                // 避免旧账号残留的 1 小时 #A 路由线索误报 400。
+                agent_account = tool_owner;
+            } else {
+                return Err(AppError::BadRequest(
+                    "V2 子代理和工具结果的原账号不符".into(),
+                ));
+            }
         }
         let search_account = if web_search
             && runtime_transport::tui_runtime_configured()
@@ -967,11 +993,23 @@ impl GatewayService {
             && !web_search
             && !permission_classifier
             && auxiliary_session_prefix.is_none();
-        let history_can_move =
-            history_can_restart && agent_account.is_none() && search_account.is_none();
+        let history_can_move = history_can_restart
+            && (agent_account.is_none() || agent_portable)
+            && search_account.is_none();
         let mut history_fallback = false;
         let mut source_distinct = false;
         let mut preserved_reconnect = None;
+        if tool_owner.is_none()
+            && search_account.is_none()
+            && agent_portable
+            && replay_route.is_none()
+            && let Some(owner) = agent_account
+            && (blocked_ids.contains(&owner)
+                || (!allowed_ids.is_empty() && !allowed_ids.contains(&owner)))
+        {
+            // 原账号已被移出令牌白名单或拉黑时，无工具归属的可迁移子代理在当前授权池重新选号，不被旧 #A 回执锁死 400。
+            agent_account = None;
+        }
         let forced_owner = tool_owner.or(agent_account).or(search_account);
         if let Some(owner) = forced_owner {
             if blocked_ids.contains(&owner)
@@ -1009,14 +1047,19 @@ impl GatewayService {
         let mut scheduling_conflict_retries: u8 = 0;
 
         loop {
-            // 仅在原轮没有可用的准备路径时，按令牌的常规范围选择完整历史的执行账号。
-            let portable_fork =
-                history_can_move && replay_route.is_none() && (history_fallback || fork.is_some());
-            let can_reselect = agent_account.is_none()
+            let agent_can_move = agent_portable && replay_route.is_none();
+            // 存在有效子代理归属时先尝试原账号，确认失败进入 history_fallback 后再扩大历史分叉候选池，保留原账号优先契约。
+            let portable_fork = history_can_move
+                && replay_route.is_none()
+                && (history_fallback || (fork.is_some() && agent_account.is_none()));
+            let owner_excluded = forced_owner.is_some_and(|owner| exclude_ids.contains(&owner));
+            let owner_released = portable_fork
+                || (agent_can_move && (owner_excluded || scheduling_conflict_retries > 0));
+            let can_reselect = (agent_account.is_none() || agent_can_move)
                 && search_account.is_none()
                 && (tool_owner.is_none() || portable_fork);
             let candidates = match forced_owner.as_ref() {
-                Some(owner) if !portable_fork => std::slice::from_ref(owner),
+                Some(owner) if !owner_released => std::slice::from_ref(owner),
                 _ => allowed_ids.as_slice(),
             };
             let attempt = exclude_ids.len().saturating_sub(blocked_ids.len());
@@ -1050,44 +1093,66 @@ impl GatewayService {
                 | AppError::TooManyRequests(_)
                 | AppError::AdmissionLimited { .. }),
             ) = &selection
-                && let Some(owner) = tool_owner
             {
                 let deadline_exhausted = matches!(error, AppError::AdmissionLimited { .. })
                     && scheduling_request
                         .as_ref()
                         .is_some_and(|request| request.check_deadline().is_err());
-                if preserved_reconnect.is_none()
-                    && let Some(key) = reconnect_key.as_ref()
-                {
-                    if replay_route.is_none()
-                        && let Some(route) = self.tui_reconnects.route(key)
-                        && route.0 == owner
+                if let Some(owner) = tool_owner {
+                    if preserved_reconnect.is_none()
+                        && let Some(key) = reconnect_key.as_ref()
                     {
-                        // 并发请求在选号期间取得原轮后，仅在期限内再核验一次原账号。
-                        replay_route = Some(route);
-                        if !deadline_exhausted {
-                            continue;
+                        if replay_route.is_none()
+                            && let Some(route) = self.tui_reconnects.route(key)
+                            && route.0 == owner
+                        {
+                            // 并发请求在选号期间取得原轮后，仅在期限内再核验一次原账号。
+                            replay_route = Some(route);
+                            if !deadline_exhausted {
+                                continue;
+                            }
+                        }
+                        if replay_route.is_some()
+                            && let Some(existing) = self.tui_reconnects.existing(key)
+                        {
+                            let response = existing.subscribe(false).await;
+                            diagnostics::selected_account(
+                                existing.authorized_account(&allowed_ids, &blocked_ids)?,
+                            );
+                            return response;
                         }
                     }
-                    if replay_route.is_some()
-                        && let Some(existing) = self.tui_reconnects.existing(key)
+                    if history_can_move
+                        && !portable_fork
+                        && replay_route.is_none()
+                        && !deadline_exhausted
                     {
-                        let response = existing.subscribe(false).await;
-                        diagnostics::selected_account(
-                            existing.authorized_account(&allowed_ids, &blocked_ids)?,
-                        );
-                        return response;
+                        diagnostics::retry_reason(match error {
+                            AppError::TooManyRequests(_) => "tui_tool_account_usage_limit",
+                            AppError::AdmissionLimited { .. } => {
+                                "tui_tool_account_admission_limited"
+                            }
+                            _ => "tui_tool_account_unavailable",
+                        });
+                        if matches!(
+                            error,
+                            AppError::TooManyRequests(_) | AppError::AdmissionLimited { .. }
+                        ) {
+                            last_selection_error = selection.err();
+                        }
+                        history_fallback = true;
+                        exclude_ids.push(owner);
+                        continue;
                     }
-                }
-                if history_can_move
-                    && !portable_fork
-                    && replay_route.is_none()
+                } else if let Some(owner) = agent_account
+                    && agent_can_move
+                    && !owner_released
                     && !deadline_exhausted
                 {
                     diagnostics::retry_reason(match error {
-                        AppError::TooManyRequests(_) => "tui_tool_account_usage_limit",
-                        AppError::AdmissionLimited { .. } => "tui_tool_account_admission_limited",
-                        _ => "tui_tool_account_unavailable",
+                        AppError::TooManyRequests(_) => "tui_agent_account_usage_limit",
+                        AppError::AdmissionLimited { .. } => "tui_agent_account_admission_limited",
+                        _ => "tui_agent_account_unavailable",
                     });
                     if matches!(
                         error,
@@ -1095,7 +1160,6 @@ impl GatewayService {
                     ) {
                         last_selection_error = selection.err();
                     }
-                    history_fallback = true;
                     exclude_ids.push(owner);
                     continue;
                 }
@@ -1171,6 +1235,7 @@ impl GatewayService {
                         messages_request
                             && !native_summary
                             && (history_fallback
+                                || owner_released
                                 || agent_account.is_none()
                                     && (portable_fork || !tui_tool_history::has_result(&body_map)))
                     })
@@ -1185,8 +1250,10 @@ impl GatewayService {
                         | AppError::TuiSenderUnavailable(_)
                         | AppError::AdmissionLimited { .. }
                         | AppError::NotFound,
-                    ) if history_can_move && replay_route.is_none() => {
-                        history_fallback = true;
+                    ) if (history_can_move || agent_can_move) && replay_route.is_none() => {
+                        if history_can_move {
+                            history_fallback = true;
+                        }
                         exclude_ids.push(account_id);
                         continue;
                     }
@@ -1232,7 +1299,10 @@ impl GatewayService {
                     "WebSearch 的原执行路径已退场".into(),
                 ));
             }
-            if (agent_account.is_some() || native_summary) && account.request_backend != TUI_V2 {
+            if ((agent_account.is_some() && !agent_can_move && !replay_native_fork)
+                || native_summary)
+                && account.request_backend != TUI_V2
+            {
                 return Err(AppError::ServiceUnavailable(
                     "V2 子代理的原执行路径已退场".into(),
                 ));
@@ -1271,6 +1341,9 @@ impl GatewayService {
                 let local_fork = fork
                     .as_ref()
                     .filter(|fork| !history_fallback && fork.account == account.id);
+                // 命中健康原账号的 local_fork 后，原账号优先契约已履行；若后续准备容量不足或上游 429，允许撤回并切向健康备用账号。
+                let can_reselect = can_reselect
+                    || (local_fork.is_some() && history_can_move && replay_route.is_none());
                 // 独立历史只用调用方提供的正文，在备用账号按新一轮准备。
                 let mut fresh = if !auxiliary
                     && (history_fallback
@@ -1294,11 +1367,13 @@ impl GatewayService {
                     return Err(AppError::ServiceUnavailable("V2 工具轮暂不可接续".into()));
                 }
                 if route.binding.is_empty() {
-                    if history_can_move && replay_route.is_none() {
-                        if history_fallback || !returning_tool {
+                    if (history_can_move || agent_can_move) && replay_route.is_none() {
+                        if history_fallback || !returning_tool || !history_can_move {
                             exclude_ids.push(account.id);
                         }
-                        history_fallback = true;
+                        if history_can_move {
+                            history_fallback = true;
+                        }
                         diagnostics::retry_reason("tui_sender_unbound");
                         continue;
                     }
@@ -1380,10 +1455,14 @@ impl GatewayService {
                 {
                     Ok(wake) => wake,
                     Err(AppError::AdmissionLimited { .. })
-                        if history_can_move && !returning_tool && replay_route.is_none() =>
+                        if (history_can_move || agent_can_move)
+                            && !returning_tool
+                            && replay_route.is_none() =>
                     {
                         exclude_ids.push(account.id);
-                        history_fallback = true;
+                        if history_can_move {
+                            history_fallback = true;
+                        }
                         preserved_reconnect = reconnect;
                         continue;
                     }
@@ -1403,13 +1482,17 @@ impl GatewayService {
                     Ok(sender) => sender,
                     Err(AppError::ServiceUnavailable(_) | AppError::TuiSenderUnavailable(_))
                         if replay_route.is_none()
-                            && (history_can_move || (history_can_restart && returning_tool)) =>
+                            && (history_can_move
+                                || agent_can_move
+                                || (history_can_restart && returning_tool)) =>
                     {
                         diagnostics::retry_reason("tui_sender_unavailable");
-                        if !returning_tool || history_fallback {
+                        if !returning_tool || history_fallback || !history_can_move {
                             exclude_ids.push(account.id);
                         }
-                        history_fallback = true;
+                        if history_can_restart {
+                            history_fallback = true;
+                        }
                         preserved_reconnect = reconnect;
                         continue;
                     }
@@ -1451,6 +1534,7 @@ impl GatewayService {
                         returning_tool,
                         recovery,
                         fork,
+                        reconnect_key.as_ref(),
                     )
                     .await;
                 if matches!(
@@ -1481,6 +1565,7 @@ impl GatewayService {
                             true,
                             Some(row),
                             None,
+                            reconnect_key.as_ref(),
                         )
                         .await;
                 }
@@ -1495,22 +1580,30 @@ impl GatewayService {
                         continue;
                     }
                     Err(AppError::AdmissionLimited { .. })
-                        if history_can_move && !returning_tool && replay_route.is_none() =>
+                        if (history_can_move || agent_can_move)
+                            && !returning_tool
+                            && replay_route.is_none() =>
                     {
                         exclude_ids.push(account.id);
-                        history_fallback = true;
+                        if history_can_move {
+                            history_fallback = true;
+                        }
                         preserved_reconnect = reconnect;
                         continue;
                     }
                     Err(AppError::TuiSenderUnavailable(_))
                         if replay_route.is_none()
-                            && (portable_fork || (history_can_restart && returning_tool)) =>
+                            && (portable_fork
+                                || agent_can_move
+                                || (history_can_restart && returning_tool)) =>
                     {
                         diagnostics::retry_reason("tui_sender_binding_changed");
-                        if !returning_tool || history_fallback {
+                        if !returning_tool || history_fallback || !history_can_move {
                             exclude_ids.push(account.id);
                         }
-                        history_fallback = true;
+                        if history_can_restart {
+                            history_fallback = true;
+                        }
                         preserved_reconnect = reconnect;
                         continue;
                     }
@@ -1616,7 +1709,7 @@ impl GatewayService {
                             ..
                         })
                     );
-                    if draining && history_can_move {
+                    if draining && history_can_move && replay_route.is_none() {
                         exclude_ids.push(account.id);
                     }
                     diagnostics::retry_reason("tui_tool_history_fallback");
@@ -1625,7 +1718,8 @@ impl GatewayService {
                     preserved_reconnect = reconnect;
                     continue;
                 }
-                let can_reselect = can_reselect || (history_fallback && history_can_move);
+                let can_reselect =
+                    can_reselect || (history_fallback && history_can_move && replay_route.is_none());
                 let prepared = prepared
                 .map_err(|error| match error {
                     AppError::TuiInputUnsupported if checking_recovery => AppError::TuiInput {
@@ -1648,7 +1742,7 @@ impl GatewayService {
                         if let Some(turn) = turn.take() {
                             turn.release_rejected_prepare().await?;
                         }
-                        if owned_tool_group || returning_tool {
+                        if owned_tool_group || returning_tool || local_fork.is_some() {
                             history_fallback = true;
                         }
                         last_selection_error = Some(error);
@@ -1658,35 +1752,59 @@ impl GatewayService {
                         continue;
                     }
                     Err(error @ AppError::TuiSubagentCapacity)
-                        if can_reselect
-                            && !auxiliary
-                            && !owned_tool_group
-                            && !returning_tool
-                            && replay_route.is_none() =>
+                        if !auxiliary
+                            && replay_route.is_none()
+                            && request.check_deadline().is_ok()
+                            && ((!owned_tool_group && !returning_tool && can_reselect)
+                                || ((owned_tool_group || returning_tool) && history_can_move)) =>
                     {
-                        // 只在未投递且没有原账号约束时尝试其他候选，保留原容量错误作为兜底。
+                        // 尚未投递且满足普通重选或完整历史迁移条件时尝试其他候选，保留原容量错误作为兜底。
                         if let Some(turn) = turn.take() {
                             turn.release_rejected_prepare().await?;
+                        }
+                        if owned_tool_group || returning_tool || local_fork.is_some() {
+                            history_fallback = true;
                         }
                         diagnostics::retry_reason("tui_subagent_capacity");
                         last_resp = Some(error.into_response());
                         exclude_ids.push(account.id);
+                        preserved_reconnect = reconnect;
                         continue;
                     }
                     Err(AppError::TuiSenderUnavailable(_))
-                        if replay_route.is_none()
+                        if !auxiliary
+                            && replay_route.is_none()
                             && (history_fallback
                                 || portable_fork
-                                || (history_can_restart && owned_tool_group)) =>
+                                || (history_can_restart && owned_tool_group)
+                                || agent_can_move) =>
                     {
                         if let Some(turn) = turn.take() {
                             turn.release_rejected_prepare().await?;
                         }
                         diagnostics::retry_reason("tui_sender_prepare_unavailable");
-                        if !owned_tool_group || history_fallback {
+                        if !owned_tool_group || history_fallback || !history_can_move {
                             exclude_ids.push(account.id);
                         }
-                        history_fallback = true;
+                        if history_can_restart {
+                            history_fallback = true;
+                        }
+                        preserved_reconnect = reconnect;
+                        continue;
+                    }
+                    Err(AppError::ServiceUnavailable(_))
+                        if !auxiliary && replay_route.is_none() && agent_can_move =>
+                    {
+                        // 仅可迁移子代理在投递前准备通道 503 时排除故障原账号并切往健康备用账号，
+                        // 保留主会话既有 receipt-prepare-unavailable 直接返回 503 的契约。
+                        if let Some(turn) = turn.take() {
+                            turn.release_rejected_prepare().await?;
+                        }
+                        diagnostics::retry_reason("tui_sender_prepare_unavailable");
+                        exclude_ids.push(account.id);
+                        if history_can_move {
+                            history_fallback = true;
+                        }
                         preserved_reconnect = reconnect;
                         continue;
                     }
@@ -1754,7 +1872,7 @@ impl GatewayService {
                         if let Some(turn) = turn.take() {
                             turn.release_rejected_prepare().await?;
                         }
-                        if owned_tool_group {
+                        if (owned_tool_group || local_fork.is_some()) && history_can_move {
                             history_fallback = true;
                         }
                         last_selection_error = Some(error);
@@ -1769,6 +1887,9 @@ impl GatewayService {
                         // 选号后才关闭接收。私有预留尚未提交，可归还登记并走原候选集。
                         if let Some(turn) = turn.take() {
                             turn.release_rejected_prepare().await?;
+                        }
+                        if local_fork.is_some() && history_can_move {
+                            history_fallback = true;
                         }
                         exclude_ids.push(account.id);
                         preserved_reconnect = reconnect;
@@ -1797,6 +1918,9 @@ impl GatewayService {
                         scheduling_conflict_retries += 1;
                         if let Some(turn) = turn.take() {
                             turn.release_rejected_prepare().await?;
+                        }
+                        if local_fork.is_some() && history_can_move {
+                            history_fallback = true;
                         }
                         // 下轮读取刚提交的会话绑定，并按绑定账号继续准备。
                         preserved_reconnect = reconnect;
@@ -2254,6 +2378,9 @@ impl GatewayService {
                         .await?
                     {
                         return Ok(response);
+                    }
+                    if history_can_move && tool_owner.is_some() {
+                        history_fallback = true;
                     }
                     self.account_svc.notify_tui_response_retired(account.id);
                     preserved_reconnect = reconnect;

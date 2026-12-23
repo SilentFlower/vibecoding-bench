@@ -1101,3 +1101,806 @@ async fn tui_submitted_active_claim_receipt_mismatch_vs_claimed_conflict_roundtr
         }
     }
 }
+
+/// 端到端验证 CC V2 子代理原账号满额/容量不足/准备期 503/白名单摘除/双活歧义切号、切号后第 2 轮与 V2/native293 断流重放、
+/// 已有分叉原账号优先、跨网关逆序互斥防双投及全部负向安全边界。@return 无。
+#[test]
+fn tui_subagent_failover_across_quota_capacity_prepare_replay_and_security_boundaries() {
+    use std::env;
+    use std::process::Command;
+
+    let fixture = r#"
+import base64
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from http.server import ThreadingHTTPServer
+
+from native_rate_limit_fixture import TuiQuotaHandler
+
+class SubagentFailoverHandler(TuiQuotaHandler):
+    """支持双 V2 账号、原生 native293 备份、子代理容量/准备 503/绑定拒绝及跨网关竞态门控的回环测试桩。"""
+
+    def do_POST(self):
+        """按账号与测试标签返回准备结果或原生消息响应。@return None。"""
+        if '/internal/tui-v2/prepare' in self.path:
+            identity = json.loads(base64.b64decode(self.headers['x-v3-tui-reservation']))
+            body = json.loads(self.rfile.read(int(self.headers['content-length'])))
+            label = body['messages'][0]['content']
+            account = identity['account_id']
+            reservation = identity['reservation_id']
+            cont = identity['continuation_only']
+            agent_hint = identity.get('agent_hint')
+            with self.lock:
+                self.receipt_prepares.append({
+                    'label': label,
+                    'account_id': account,
+                    'continuation_only': cont,
+                    'agent_hint': agent_hint,
+                    'reservation': reservation,
+                })
+            if account == 1 and label.startswith('subagent-prepare503-'):
+                self.reply(503, {}, {'x-v3-tui-error-source': 'tui_prepare_exchange'})
+                return
+            if account == 1 and label.startswith(('subagent-parked-cap-', 'subagent-localfork-cap-')):
+                self.reply(503, {}, {'x-v3-tui-prepare-reason': 'subagent_capacity'})
+                return
+            if account == 1 and label.startswith('subagent-binding400-'):
+                self.reply(400, {}, {'x-v3-tui-prepare-reason': 'subagent_binding'})
+                return
+            handoff = 'continuation' if cont else 'new'
+            with self.lock:
+                self.pending[reservation] = (label, body, handoff)
+            self.send_response(204)
+            headers = {
+                'x-v3-tui-handoff-kind': handoff,
+                'x-v3-tui-managed-oauth': '1',
+                'x-v3-tui-oauth-file': '1',
+                'x-v3-tui-direct-https': '1',
+                'x-v3-tui-preferred-cli': '2.1.293',
+                'x-v3-tui-input-policy': '1',
+                'x-v3-tui-body-policy': '1',
+            }
+            if agent_hint is not None:
+                headers['x-v3-tui-agent-session'] = f'v3-tui-session:{reservation}'
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.end_headers()
+            return
+        if '/internal/tui-v2/send' in self.path:
+            identity = json.loads(base64.b64decode(self.headers['x-v3-tui-reservation']))
+            account = identity['account_id']
+            reservation = identity['reservation_id']
+            with self.lock:
+                label, body, handoff = self.pending.pop(reservation)
+                self.records.append({
+                    'label': label,
+                    'account_id': account,
+                    'reservation': reservation,
+                    'handoff': handoff,
+                    'agent_hint': identity.get('agent_hint'),
+                })
+                release = None
+                if label.startswith('subagent-xrw-race-') and account == 2:
+                    release = self.receipt_release.setdefault(label, threading.Event())
+                    self.receipt_started.setdefault(label, threading.Event()).set()
+            if release is not None and not release.wait(15):
+                self.reply(504, {})
+                return
+            headers = {'x-v3-tui-message-id-mode': 'gateway'}
+            if (account == 2 and label.startswith('subagent-fork429-')) or (
+                account == 1 and label.startswith('subagent-localfork-429-')
+            ):
+                headers.update({
+                    'x-v3-tui-error-source': 'managed_oauth_http',
+                    'anthropic-ratelimit-unified-5h-status': 'rejected',
+                    'anthropic-ratelimit-unified-5h-utilization': '1',
+                    'anthropic-ratelimit-unified-5h-reset': str(int(time.time()) + 3600),
+                })
+                self.reply(
+                    429,
+                    {'type': 'error', 'error': {'type': 'rate_limit_error', 'message': '合成模型 429'}},
+                    headers,
+                )
+                return
+            if label.startswith('subagent-tool-t1-') and account == 2 and handoff == 'new':
+                self.reply(200, {
+                    'id': f'msg_acct{account}_{label}',
+                    'type': 'message',
+                    'role': 'assistant',
+                    'model': body['model'],
+                    'content': [{
+                        'type': 'tool_use',
+                        'id': 'tool_on_b',
+                        'name': 'Read',
+                        'input': {'file_path': 'b.txt'},
+                    }],
+                    'stop_reason': 'tool_use',
+                    'usage': {'input_tokens': 2, 'output_tokens': 1},
+                }, headers)
+                return
+            self.reply(200, {
+                'id': f'msg_acct{account}_{label}',
+                'type': 'message',
+                'role': 'assistant',
+                'model': body['model'],
+                'content': [{'type': 'text', 'text': f'ok-acct-{account}'}],
+                'stop_reason': 'end_turn',
+                'usage': {'input_tokens': 2, 'output_tokens': 1},
+            }, headers)
+            return
+        super().do_POST()
+
+with ThreadingHTTPServer(('127.0.0.1', 0), SubagentFailoverHandler) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = dict(
+        os.environ,
+        V3_RUNTIME_URL=f'http://127.0.0.1:{server.server_port}',
+        V3_INTERNAL_TOKEN='synthetic-control-token' * 2,
+        V3_DEPLOYMENT_ID='native-repair-fixture',
+        V3_RELEASE='native-repair-fixture',
+        V3_UPDATE_GATE_DIR='',
+    )
+    raise SystemExit(subprocess.call(
+        [
+            sys.argv[1],
+            'tui_subagent_failover_roundtrip',
+            '--ignored',
+            '--nocapture',
+            '--test-threads=1',
+        ],
+        env=env,
+    ))
+"#;
+    let status = Command::new("python3")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests"))
+        .args(["-B", "-c", fixture])
+        .arg(env::current_exe().unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// 真实网关入口端到端验证 CC V2 子代理全场景切号、重放、跨网关逆序防双投与负向安全边界。@return 无。
+#[tokio::test]
+#[ignore = "由 tui_subagent_failover_across_quota_capacity_prepare_replay_and_security_boundaries 启动回环发送器"]
+async fn tui_subagent_failover_roundtrip() {
+    use crate::service::agent_summary::{AGENT_SUMMARY_EXAMPLES, AGENT_SUMMARY_HEADER};
+    use crate::service::request_session::claude_explicit_key;
+    use crate::service::runtime_transport::tui_account_status;
+    use crate::service::tui_backend::TUI_V2;
+    use crate::service::tui_native_drain::TUI_V2_RECEIPT_VERSION;
+    use axum::body::to_bytes;
+    use reqwest::Client;
+    use sha2::{Digest, Sha256};
+    use std::env;
+
+    let client = Client::builder().no_proxy().build().unwrap();
+    let runtime = env::var("V3_RUNTIME_URL").unwrap();
+    let (service, account_store) = test_gateway_service_with_scheduling(
+        Arc::new(MemoryStore::new()),
+        runtime.clone(),
+        "http://127.0.0.1:1".into(),
+        true,
+    )
+    .await;
+
+    let setup_v2 = |idx: i64, prio: i32| {
+        let service = &service;
+        async move {
+            let mut account = create_oauth_gateway_account_with_credentials(
+                service,
+                &format!("subagent-v2-{idx}@example.invalid"),
+                &format!("synthetic-v2-access-{idx}"),
+                &format!("synthetic-v2-refresh-{idx}"),
+                Utc::now() + ChronoDuration::hours(1),
+                10,
+            )
+            .await;
+            account.priority = prio;
+            account.proxy_url = "http://127.0.0.1:1".into();
+            service.account_svc.update_account(&account).await.unwrap();
+            let (binding, idle) = tui_account_status(&account).await.unwrap();
+            assert!(idle);
+            let state = service.account_svc.tui_backend(account.id).await.unwrap();
+            service
+                .account_svc
+                .update_tui_backend(account.id, &state, TUI_V2, "", &binding)
+                .await
+                .unwrap();
+            (account, binding)
+        }
+    };
+    let (acct_a, binding_a) = setup_v2(1, 10).await;
+    let (acct_b, binding_b) = setup_v2(2, 20).await;
+    let mut acct_v1 = create_oauth_gateway_account_with_credentials(
+        &service,
+        "subagent-v1-3@example.invalid",
+        "synthetic-v1-access-3",
+        "synthetic-v1-refresh-3",
+        Utc::now() + ChronoDuration::hours(1),
+        10,
+    )
+    .await;
+    acct_v1.priority = 30;
+    service.account_svc.update_account(&acct_v1).await.unwrap();
+    let v1_state = service.account_svc.tui_backend(acct_v1.id).await.unwrap();
+    service
+        .account_svc
+        .update_tui_backend(acct_v1.id, &v1_state, "native293", "", "")
+        .await
+        .unwrap();
+
+    let pool = service.account_svc.tui_database();
+    let make_token = |id: i64, allowed: &str| ApiToken {
+        id,
+        name: format!("token-{id}"),
+        token: format!("secret-{id}"),
+        allowed_accounts: allowed.into(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let token_ab = make_token(401, "1,2");
+    let token_a_only = make_token(402, "1");
+    let token_av1 = make_token(403, "1,3");
+
+    let sha256_hex = |value: &str| format!("{:x}", Sha256::digest(value.as_bytes()));
+    let future_ms = || (Utc::now() + ChronoDuration::hours(1)).timestamp_millis();
+
+    let set_rate_limit = |account_id: i64, limited: bool| {
+        let account_store = &account_store;
+        async move {
+            if limited {
+                account_store
+                    .set_rate_limit(account_id, Utc::now() + ChronoDuration::hours(1))
+                    .await
+                    .unwrap();
+            } else {
+                account_store.clear_rate_limit(account_id).await.unwrap();
+            }
+        }
+    };
+
+    async fn insert_agent_receipt(
+        pool: &sqlx::AnyPool,
+        account_id: i64,
+        token_id: i64,
+        session: &str,
+        binding: &str,
+        agent_id: &str,
+        expires_ms: i64,
+    ) {
+        let marker = format!(
+            "#{:020}A{:x}",
+            expires_ms,
+            Sha256::digest(agent_id.as_bytes())
+        );
+        sqlx::query("INSERT INTO tui_native_turns VALUES($1,$2,$3,$4,$5,$6,$7)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(account_id)
+            .bind(token_id)
+            .bind(session)
+            .bind(binding)
+            .bind(TUI_V2_RECEIPT_VERSION)
+            .bind(marker)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    let build_payload = |session: &str, label: &str, extra_msgs: Vec<Value>| {
+        let mut messages = vec![json!({"role": "user", "content": label})];
+        messages.extend(extra_msgs);
+        json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 128,
+            "stream": false,
+            "system": [{"type": "text", "text": CLAUDE_CODE_SYSTEM_PROMPT}],
+            "metadata": {
+                "user_id": json!({
+                    "device_id": "a".repeat(64),
+                    "account_uuid": "",
+                    "session_id": session
+                }).to_string()
+            },
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": messages
+        })
+    };
+
+    async fn send_req(
+        svc: &GatewayService,
+        tok: &ApiToken,
+        session: &str,
+        agent_id: &str,
+        ua: &str,
+        payload: &Value,
+    ) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("content-type", "application/json")
+            .header("user-agent", ua)
+            .header("x-claude-code-session-id", session)
+            .header("x-claude-code-agent-id", agent_id)
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let resp = svc.handle_request(req, Some(tok)).await;
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 16384).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)}));
+        (status, body)
+    }
+
+    let fetch_observations = || {
+        let client = &client;
+        let runtime = &runtime;
+        async move {
+            client
+                .get(format!("{runtime}/observations"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Vec<Value>>()
+                .await
+                .unwrap()
+        }
+    };
+
+    let ua_293 = "claude-cli/2.1.293 (external, cli)";
+    let agent_id = "ab5683dca17ef1410";
+
+    // 1. 首轮子代理满额切号：账号 1 有 #A 回执且 5h 满额，账号 2 健康 -> 自动切账号 2 成功（200）。
+    set_rate_limit(acct_a.id, true).await;
+    let s1 = Uuid::new_v4().to_string();
+    insert_agent_receipt(&pool, acct_a.id, token_ab.id, &s1, &binding_a, agent_id, future_ms()).await;
+    let label_t1 = format!("subagent-turn1-{s1}");
+    let p_t1 = build_payload(&s1, &label_t1, vec![]);
+    let (st, body) = send_req(&service, &token_ab, &s1, agent_id, ua_293, &p_t1).await;
+    assert_eq!(st, StatusCode::OK, "场景1首轮切号失败: {body}");
+    assert_eq!(body["id"], format!("msg_acct2_{label_t1}"));
+
+    // 2. 工具历史子代理满额切号 + P1-1 真实断流重放（V2 replay_route 命中账号 2）+ 切号后第 2 轮在账号 2 热续（账号 1 仍留未过期 #A）。
+    let s2 = Uuid::new_v4().to_string();
+    insert_agent_receipt(&pool, acct_a.id, token_ab.id, &s2, &binding_a, agent_id, future_ms()).await;
+    sqlx::query("INSERT INTO tui_native_turns VALUES($1,$2,$3,$4,$5,$6,$7)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(acct_a.id)
+        .bind(token_ab.id)
+        .bind(&s2)
+        .bind(&binding_a)
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(r#"["tool_on_a"]"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let label_tool = format!("subagent-tool-t1-{s2}");
+    let p_tool1 = build_payload(
+        &s2,
+        &label_tool,
+        vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "tool_on_a", "name": "Read", "input": {"file_path": "a.txt"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_on_a", "content": "A结果"}]}),
+        ],
+    );
+    // 2a. 首个客户端切到账号 2 收到 200 后模拟断流（drop 响应体未读），保留 tui_reconnects 缓存。
+    let req_2a = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .header("user-agent", ua_293)
+        .header("x-claude-code-session-id", &s2)
+        .header("x-claude-code-agent-id", agent_id)
+        .body(Body::from(p_tool1.to_string()))
+        .unwrap();
+    let resp_2a = service.handle_request(req_2a, Some(&token_ab)).await;
+    assert_eq!(resp_2a.status(), StatusCode::OK, "场景2a工具历史切号失败");
+    drop(resp_2a);
+    // 2b. P1-1 V2 断流原样重连（replay_route 命中账号 2，同时账号 1 仍有旧 #A）：直接重放原响应，零新增投递且不报 400。
+    let obs_before_replay = fetch_observations().await.len();
+    let (st_rep, body_rep) = send_req(&service, &token_ab, &s2, agent_id, ua_293, &p_tool1).await;
+    assert_eq!(st_rep, StatusCode::OK, "场景2b V2 断流重放失败: {body_rep}");
+    assert_eq!(body_rep["id"], format!("msg_acct2_{label_tool}"));
+    assert_eq!(fetch_observations().await.len(), obs_before_replay);
+    // 2c. 账号 2 返回了 tool_on_b，第 2 轮携 tool_result(tool_on_b) 与同 agent_id 到达：直达账号 2 热续，不报 400。
+    let p_tool2 = build_payload(
+        &s2,
+        &label_tool,
+        vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "tool_on_a", "name": "Read", "input": {"file_path": "a.txt"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_on_a", "content": "A结果"}]}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "tool_on_b", "name": "Read", "input": {"file_path": "b.txt"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_on_b", "content": "B结果"}]}),
+        ],
+    );
+    let (st2, body2) = send_req(&service, &token_ab, &s2, agent_id, ua_293, &p_tool2).await;
+    assert_eq!(st2, StatusCode::OK, "场景2c第2轮热续失败: {body2}");
+    assert_eq!(body2["id"], format!("msg_acct2_{label_tool}"));
+    let obs = fetch_observations().await;
+    let last_rec = obs.iter().rev().find(|r| r["label"] == label_tool).unwrap();
+    assert_eq!(last_rec["account_id"], 2);
+    assert_eq!(last_rec["handoff"], "continuation");
+
+    // 3. P1-1 native293 切号与真实断流重放：账号 1 满额（有 #A），切到 native293 账号 3 后断流，原样重放仍 200 且零新增投递。
+    let s_v1 = Uuid::new_v4().to_string();
+    insert_agent_receipt(&pool, acct_a.id, token_av1.id, &s_v1, &binding_a, agent_id, future_ms()).await;
+    sqlx::query("INSERT INTO tui_native_turns VALUES($1,$2,$3,$4,$5,$6,$7)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(acct_a.id)
+        .bind(token_av1.id)
+        .bind(&s_v1)
+        .bind(&binding_a)
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(r#"["tool_to_v1"]"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let label_v1 = format!("subagent-v1-{s_v1}");
+    let p_v1 = build_payload(
+        &s_v1,
+        &label_v1,
+        vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "tool_to_v1", "name": "Read", "input": {"file_path": "v.txt"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_to_v1", "content": "V1结果"}]}),
+        ],
+    );
+    let req_v1 = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .header("user-agent", ua_293)
+        .header("x-claude-code-session-id", &s_v1)
+        .header("x-claude-code-agent-id", agent_id)
+        .body(Body::from(p_v1.to_string()))
+        .unwrap();
+    let resp_v1 = service.handle_request(req_v1, Some(&token_av1)).await;
+    assert_eq!(resp_v1.status(), StatusCode::OK, "场景3a native293 切号失败");
+    drop(resp_v1);
+    let obs_v1_before = fetch_observations().await.len();
+    let (st_v1_rep, body_v1_rep) = send_req(&service, &token_av1, &s_v1, agent_id, ua_293, &p_v1).await;
+    assert_eq!(st_v1_rep, StatusCode::OK, "场景3b native293 断流重放失败: {body_v1_rep}");
+    assert_eq!(body_v1_rep["id"], "msg_rate_limit");
+    let obs_v1_after = fetch_observations().await;
+    assert_eq!(obs_v1_after.len(), obs_v1_before);
+    assert_eq!(obs_v1_after.last().unwrap()["account_id"], 3);
+
+    // 4. 单账号池保护 + 负向安全边界（账号 1 仍满额）：
+    // 4a. 单账号池仅授权满额的账号 1 -> 直接返回 503，不误转 429 all accounts are busy。
+    let s_alone = Uuid::new_v4().to_string();
+    insert_agent_receipt(&pool, acct_a.id, token_a_only.id, &s_alone, &binding_a, agent_id, future_ms()).await;
+    let p_alone = build_payload(&s_alone, &format!("subagent-alone-{s_alone}"), vec![]);
+    let (st_alone, body_alone) = send_req(&service, &token_a_only, &s_alone, agent_id, ua_293, &p_alone).await;
+    assert_eq!(st_alone, StatusCode::SERVICE_UNAVAILABLE, "场景4a单账号池不应转429: {body_alone}");
+    // 4b. claude_code_280 无工具子代理不切号（仍 503）。
+    let (st_280, _) = send_req(&service, &token_ab, &s1, agent_id, "claude-cli/2.1.280 (external, cli)", &p_t1).await;
+    assert_eq!(st_280, StatusCode::SERVICE_UNAVAILABLE);
+    // 4c. 未配对 tool_result（history_verified=false）不得切号至健康账号 2（锁定满额账号 1 返回 503，零新增投递）。
+    let obs_unp_before = fetch_observations().await.len();
+    let p_unpaired = build_payload(
+        &s1,
+        &format!("subagent-unpaired-{s1}"),
+        vec![json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_missing", "content": "孤儿"}]})],
+    );
+    let (st_unp, _) = send_req(&service, &token_ab, &s1, agent_id, ua_293, &p_unpaired).await;
+    assert_eq!(st_unp, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fetch_observations().await.len(), obs_unp_before);
+    // 4d. native_summary 进度摘要仍锁定原工具账号 1，不切账号 2。
+    let s_sum = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO tui_native_turns VALUES($1,$2,$3,$4,$5,$6,$7)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(acct_a.id)
+        .bind(token_ab.id)
+        .bind(&s_sum)
+        .bind(&binding_a)
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(r#"["tool_sum"]"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut p_sum = build_payload(
+        &s_sum,
+        &format!("subagent-sum-{s_sum}"),
+        vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "tool_sum", "name": "Read", "input": {"file_path": "s.txt"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_sum", "content": "摘要材料"}]}),
+            json!({"role": "user", "content": format!("{AGENT_SUMMARY_HEADER}{AGENT_SUMMARY_EXAMPLES}")}),
+        ],
+    );
+    p_sum.as_object_mut().unwrap().remove("tools");
+    p_sum.as_object_mut().unwrap().remove("system");
+    assert!(crate::service::agent_summary::messages_summary(&p_sum).is_some());
+    let (st_sum, _) = send_req(&service, &token_ab, &s_sum, agent_id, ua_293, &p_sum).await;
+    assert_eq!(st_sum, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 4e. 凭证交接保护（!gateway_ready()）：主会话绑定账号 1 且账号 1 处于本地管理/交接中 -> 拒绝切号返回 503。
+    let s_hand = Uuid::new_v4().to_string();
+    insert_agent_receipt(&pool, acct_a.id, token_ab.id, &s_hand, &binding_a, agent_id, future_ms()).await;
+    let hand_key = claude_explicit_key(token_ab.id, &s_hand);
+    sqlx::query("INSERT INTO gateway_session_bindings VALUES($1,$2,'rev-hand',$3,$3,$4)")
+        .bind(&hand_key)
+        .bind(acct_a.id)
+        .bind(Utc::now().timestamp_millis())
+        .bind(future_ms())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO oauth_account_ownerships(account_id, record_json) VALUES($1, $2)")
+        .bind(acct_a.id)
+        .bind(json!({"schema_version": 1, "owner": "local", "updated_at_ms": Utc::now().timestamp_millis()}).to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let p_hand = build_payload(&s_hand, &format!("subagent-handoff-{s_hand}"), vec![]);
+    let (st_hand, _) = send_req(&service, &token_ab, &s_hand, agent_id, ua_293, &p_hand).await;
+    assert_eq!(st_hand, StatusCode::SERVICE_UNAVAILABLE);
+    sqlx::query("DELETE FROM oauth_account_ownerships WHERE account_id=$1")
+        .bind(acct_a.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 恢复账号 1 健康，验证以下场景：
+    set_rate_limit(acct_a.id, false).await;
+
+    // 5. P1-2 准备通道 503 切号 + P1-3 停放工具冷续 subagent_capacity 切号 + subagent_binding 400 不切号。
+    let s5 = Uuid::new_v4().to_string();
+    insert_agent_receipt(&pool, acct_a.id, token_ab.id, &s5, &binding_a, agent_id, future_ms()).await;
+    let label_p503 = format!("subagent-prepare503-{s5}");
+    let (st_p503, body_p503) = send_req(&service, &token_ab, &s5, agent_id, ua_293, &build_payload(&s5, &label_p503, vec![])).await;
+    assert_eq!(st_p503, StatusCode::OK, "场景5a准备期503切号失败: {body_p503}");
+    assert_eq!(body_p503["id"], format!("msg_acct2_{label_p503}"));
+
+    let s5_cap = Uuid::new_v4().to_string();
+    insert_agent_receipt(&pool, acct_a.id, token_ab.id, &s5_cap, &binding_a, agent_id, future_ms()).await;
+    sqlx::query("INSERT INTO tui_native_turns VALUES($1,$2,$3,$4,$5,$6,$7)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(acct_a.id)
+        .bind(token_ab.id)
+        .bind(&s5_cap)
+        .bind(&binding_a)
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(r#"["tool_parked_cap"]"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let label_cap = format!("subagent-parked-cap-{s5_cap}");
+    let p_cap = build_payload(
+        &s5_cap,
+        &label_cap,
+        vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "tool_parked_cap", "name": "Read", "input": {"file_path": "c.txt"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_parked_cap", "content": "停放结果"}]}),
+        ],
+    );
+    let (st_cap, body_cap) = send_req(&service, &token_ab, &s5_cap, agent_id, ua_293, &p_cap).await;
+    assert_eq!(st_cap, StatusCode::OK, "场景5b停放容量不足切号失败: {body_cap}");
+    assert_eq!(body_cap["id"], format!("msg_acct2_{label_cap}"));
+
+    let label_bind400 = format!("subagent-binding400-{s5}");
+    let (st_b400, _) = send_req(&service, &token_ab, &s5, agent_id, ua_293, &build_payload(&s5, &label_bind400, vec![])).await;
+    assert_eq!(st_b400, StatusCode::BAD_REQUEST, "场景5c subagent_binding 400 不应切号");
+    let (st_unp_healthy, _) = send_req(&service, &token_ab, &s1, agent_id, ua_293, &p_unpaired).await;
+    assert_eq!(st_unp_healthy, StatusCode::BAD_REQUEST, "场景5d 原账号健康时未配对工具结果应报 400");
+
+    // 6. P1-4 已有历史分叉保留健康原账号优先：主会话已绑账号 2，但账号 1 健康且持 #A 与已完成 #E -> 优先命中账号 1。
+    let s6 = Uuid::new_v4().to_string();
+    insert_agent_receipt(&pool, acct_a.id, token_ab.id, &s6, &binding_a, agent_id, future_ms()).await;
+    let done_marker = format!("#{:020}E{}", future_ms(), sha256_hex(r#"["tool_done_a"]"#));
+    sqlx::query("INSERT INTO tui_native_turns VALUES($1,$2,$3,$4,$5,$6,$7)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(acct_a.id)
+        .bind(token_ab.id)
+        .bind(&s6)
+        .bind(&binding_a)
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(done_marker)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let s6_key = claude_explicit_key(token_ab.id, &s6);
+    sqlx::query("INSERT INTO gateway_session_bindings VALUES($1,$2,'rev-s6',$3,$3,$4)")
+        .bind(&s6_key)
+        .bind(acct_b.id)
+        .bind(Utc::now().timestamp_millis())
+        .bind(future_ms())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let label_p14 = format!("subagent-p14-{s6}");
+    let p_p14 = build_payload(
+        &s6,
+        &label_p14,
+        vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "tool_done_a", "name": "Read", "input": {"file_path": "d.txt"}}]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tool_done_a", "content": "已完成结果"},
+                {"type": "text", "text": "继续追问"}
+            ]}),
+        ],
+    );
+    let (st_p14, body_p14) = send_req(&service, &token_ab, &s6, agent_id, ua_293, &p_p14).await;
+    assert_eq!(st_p14, StatusCode::OK, "场景6已有分叉原账号优先失败: {body_p14}");
+    assert_eq!(body_p14["id"], format!("msg_acct1_{label_p14}"));
+
+    // 7. 双活开放轮歧义自愈 + 原账号移出白名单自愈。
+    let s7 = Uuid::new_v4().to_string();
+    for (aid, b) in [(acct_a.id, &binding_a), (acct_b.id, &binding_b)] {
+        sqlx::query("INSERT INTO tui_native_turns VALUES($1,$2,$3,$4,$5,$6,$7)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(aid)
+            .bind(token_ab.id)
+            .bind(&s7)
+            .bind(b)
+            .bind(TUI_V2_RECEIPT_VERSION)
+            .bind(r#"["tool_other_live"]"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let label_amb = format!("subagent-ambig-{s7}");
+    let (st_amb, body_amb) = send_req(&service, &token_ab, &s7, "fresh-agent-ambig", ua_293, &build_payload(&s7, &label_amb, vec![])).await;
+    assert_eq!(st_amb, StatusCode::OK, "场景7a双活歧义自愈失败: {body_amb}");
+
+    let token_b_only = make_token(404, "2");
+    let s7_wl = Uuid::new_v4().to_string();
+    insert_agent_receipt(&pool, acct_a.id, token_b_only.id, &s7_wl, &binding_a, agent_id, future_ms()).await;
+    let label_wl = format!("subagent-whitelist-{s7_wl}");
+    let (st_wl, body_wl) = send_req(&service, &token_b_only, &s7_wl, agent_id, ua_293, &build_payload(&s7_wl, &label_wl, vec![])).await;
+    assert_eq!(st_wl, StatusCode::OK, "场景7b白名单摘除自愈失败: {body_wl}");
+    assert_eq!(body_wl["id"], format!("msg_acct2_{label_wl}"));
+
+    // 8. P0-1 端到端跨网关逆序竞争（两台独立 GatewayService 共享同一 SQLite，G1 先切 B 在途，A 恢复后 G2 同请求重试必被 409 拦住、仅投递 1 次）。
+    let store2 = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+    let usage2 = Arc::new(UsageStore::new(pool.clone()));
+    let diag2 = Arc::new(DiagnosticsStore::new(pool.clone()));
+    let settings2 = Arc::new(SettingsStore::new(pool.clone()));
+    let sched2 = Arc::new(V3Scheduler::new(Arc::new(SchedulingStore::new(pool.clone()))));
+    sched2.reload(&settings2).await.unwrap();
+    let acct_svc2 = Arc::new(
+        AccountService::new_with_oauth_token_url(
+            store2,
+            Arc::new(MemoryStore::new()),
+            settings2.clone(),
+            "http://127.0.0.1:1".into(),
+        )
+        .with_scheduler(sched2),
+    );
+    let mut service2 = GatewayService::new(acct_svc2, Arc::new(Rewriter::new()), settings2, usage2)
+        .with_diagnostics(diag2);
+    service2.upstream_base = runtime.clone();
+
+    set_rate_limit(acct_a.id, true).await;
+    let s8 = Uuid::new_v4().to_string();
+    insert_agent_receipt(&pool, acct_a.id, token_ab.id, &s8, &binding_a, agent_id, future_ms()).await;
+    sqlx::query("INSERT INTO tui_native_turns VALUES($1,$2,$3,$4,$5,$6,$7)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(acct_a.id)
+        .bind(token_ab.id)
+        .bind(&s8)
+        .bind(&binding_a)
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(r#"["tool_xrw"]"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let label_xrw = format!("subagent-xrw-race-{s8}");
+    let p_xrw = build_payload(
+        &s8,
+        &label_xrw,
+        vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "tool_xrw", "name": "Read", "input": {"file_path": "x.txt"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_xrw", "content": "跨网关结果"}]}),
+        ],
+    );
+    let (res_g1, res_g2) = tokio::join!(
+        send_req(&service, &token_ab, &s8, agent_id, ua_293, &p_xrw),
+        async {
+            client
+                .get(format!("{runtime}/receipt-started/{label_xrw}"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            // A 此时恢复健康，独立网关 G2 收到完全相同请求尝试热续 A，必须被双向互斥拦截 409。
+            set_rate_limit(acct_a.id, false).await;
+            let g2 = send_req(&service2, &token_ab, &s8, agent_id, ua_293, &p_xrw).await;
+            client
+                .post(format!("{runtime}/receipt-release/{label_xrw}"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            g2
+        }
+    );
+    assert_eq!(res_g1.0, StatusCode::OK, "场景8 G1 分叉至 B 应成功: {}", res_g1.1);
+    assert_eq!(res_g2.0, StatusCode::CONFLICT, "场景8 G2 逆序热续 A 必须报 409: {}", res_g2.1);
+    let final_obs = fetch_observations().await;
+    let xrw_sent: Vec<_> = final_obs.iter().filter(|r| r["label"] == label_xrw).collect();
+    assert_eq!(xrw_sent.len(), 1, "跨网关逆序竞争下实际模型只能投递 1 次: {xrw_sent:?}");
+    assert_eq!(xrw_sent[0]["account_id"], 2);
+
+    // 9. P1-1 独立分叉收到明确 HTTP 429 耗尽后不得落 1 小时终态：A 满额 -> 分叉至 B 收 429 ->
+    //    随后 A 恢复（B 仍在 429 冷却中），客户端原样重试必须命中原账号 A 成功 200，绝不误报 409。
+    set_rate_limit(acct_a.id, true).await;
+    let s9 = Uuid::new_v4().to_string();
+    insert_agent_receipt(&pool, acct_a.id, token_ab.id, &s9, &binding_a, agent_id, future_ms()).await;
+    sqlx::query("INSERT INTO tui_native_turns VALUES($1,$2,$3,$4,$5,$6,$7)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(acct_a.id)
+        .bind(token_ab.id)
+        .bind(&s9)
+        .bind(&binding_a)
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(r#"["tool_fork429"]"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let label_f429 = format!("subagent-fork429-{s9}");
+    let p_f429 = build_payload(
+        &s9,
+        &label_f429,
+        vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "tool_fork429", "name": "Read", "input": {"file_path": "f.txt"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_fork429", "content": "限流测试"}]}),
+        ],
+    );
+    let (st_f429_1, body_f429_1) = send_req(&service, &token_ab, &s9, agent_id, ua_293, &p_f429).await;
+    assert_eq!(st_f429_1, StatusCode::TOO_MANY_REQUESTS, "场景9首次全池429应返回429: {body_f429_1}");
+    // 恢复 A 健康，B 因 5h 429 仍处于限流状态 -> 原样重试必须直接热续 A 返回 200。
+    set_rate_limit(acct_a.id, false).await;
+    let (st_f429_2, body_f429_2) = send_req(&service, &token_ab, &s9, agent_id, ua_293, &p_f429).await;
+    assert_eq!(st_f429_2, StatusCode::OK, "场景9分叉429后原账号恢复重试不应被误杀409: {body_f429_2}");
+    assert_eq!(body_f429_2["id"], format!("msg_acct1_{label_f429}"));
+    set_rate_limit(acct_b.id, false).await;
+
+    // 10. P1-2 健康原账号命中 local_fork 后，准备期 subagent_capacity 与上游 429 均须撤回原准备并切向备用账号 B。
+    for (prefix, tool_id) in [
+        ("subagent-localfork-cap", "tool_lf_cap"),
+        ("subagent-localfork-429", "tool_lf_429"),
+    ] {
+        set_rate_limit(acct_a.id, false).await;
+        set_rate_limit(acct_b.id, false).await;
+        let s10 = Uuid::new_v4().to_string();
+        insert_agent_receipt(&pool, acct_a.id, token_ab.id, &s10, &binding_a, agent_id, future_ms()).await;
+        let done_lf = format!(
+            "#{:020}E{}",
+            future_ms(),
+            sha256_hex(&serde_json::to_string(&[tool_id]).unwrap())
+        );
+        sqlx::query("INSERT INTO tui_native_turns VALUES($1,$2,$3,$4,$5,$6,$7)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(acct_a.id)
+            .bind(token_ab.id)
+            .bind(&s10)
+            .bind(&binding_a)
+            .bind(TUI_V2_RECEIPT_VERSION)
+            .bind(done_lf)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let label_lf = format!("{prefix}-{s10}");
+        let p_lf = build_payload(
+            &s10,
+            &label_lf,
+            vec![
+                json!({"role": "assistant", "content": [{"type": "tool_use", "id": tool_id, "name": "Read", "input": {"file_path": "lf.txt"}}]}),
+                json!({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": tool_id, "content": "已完成工具"},
+                    {"type": "text", "text": "继续分析"}
+                ]}),
+            ],
+        );
+        let (st_lf, body_lf) = send_req(&service, &token_ab, &s10, agent_id, ua_293, &p_lf).await;
+        assert_eq!(st_lf, StatusCode::OK, "场景10 local_fork({prefix})切号失败: {body_lf}");
+        assert_eq!(body_lf["id"], format!("msg_acct2_{label_lf}"));
+    }
+}

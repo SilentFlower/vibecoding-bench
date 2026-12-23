@@ -63,7 +63,9 @@ impl TuiRequestRoute {
     /// 登记已核验 sender 上的本轮。@param service 账号服务。@param account 当前账号。
     /// @param owner 要登记的入口主体与会话。@param body 公开 Messages。@param sender 已核验 sender。
     /// @param continuation 是否带工具回执。@param recovery 原轮恢复证明。@param fork 分叉的原绑定。
+    /// @param request_key 可选请求摘要，用于与独立历史分叉建立跨网关双向原子互斥。
     /// @return 冻结的绑定、轮次和当前排空状态。
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn begin_v2(
         &self,
         service: &AccountService,
@@ -74,6 +76,7 @@ impl TuiRequestRoute {
         continuation: bool,
         recovery: Option<tui_native_drain::ReceiptRow>,
         fork: Option<&tui_native_drain::ReceiptFork>,
+        request_key: Option<&[u8; 32]>,
     ) -> Result<(String, Option<NativeTurn>, bool), AppError> {
         let _config = self.queue.tui_config.lock().await;
         let mut state = service.tui_backend(account.id).await?;
@@ -121,7 +124,16 @@ impl TuiRequestRoute {
             None
         };
         let turn = if let (Some((binding, generation)), Some(owner)) = (old_receipt, owner) {
-            let turn = tui_native_drain::claim(service.tui_database(), account.id, owner, body, binding, draining).await?;
+            let turn = tui_native_drain::claim_with_request_key(
+                service.tui_database(),
+                account.id,
+                owner,
+                body,
+                binding,
+                draining,
+                request_key,
+            )
+            .await?;
             Some(turn.with_install_handoff(generation, state.binding.clone()))
         } else if let (Some(fork), Some(owner)) = (fork, owner) {
             Some(fork.claim(service.tui_database(), account.id, &state.binding, owner).await?)
@@ -132,16 +144,18 @@ impl TuiRequestRoute {
                 &state.binding,
                 owner,
                 body,
+                request_key,
             )?)
         } else if let Some(owner) = owner {
             Some(
-                tui_native_drain::claim(
+                tui_native_drain::claim_with_request_key(
                     service.tui_database(),
                     account.id,
                     owner,
                     body,
                     state.binding.clone(),
                     draining,
+                    request_key,
                 )
                 .await
                 .inspect_err(|error| {

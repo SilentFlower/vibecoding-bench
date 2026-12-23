@@ -856,6 +856,7 @@ impl PrimePollerService {
                     false,
                     None,
                     None,
+                    None,
                 )
                 .await?;
             let session = format!("{SERVER_SESSION_PREFIX}prime-{}", Uuid::new_v4());

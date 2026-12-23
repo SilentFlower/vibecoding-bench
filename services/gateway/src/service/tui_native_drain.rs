@@ -77,9 +77,15 @@ pub(super) struct Delivery {
     open: String,
     next_tools: OnceLock<String>,
     pub(super) verified: AtomicBool,
+    retired: AtomicBool,
 }
 
 impl Delivery {
+    /// 撤销本次共享交付凭证对数据库的后续修改权限（用于明确拒绝释放占位前防复用 ID 误覆写）。@return 无。
+    pub(super) fn revoke_mutation(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
     /// 相同请求的完整纯回复可以直接重读。@return 是否已确认结束且未产生下一组工具。
     pub(super) fn completed_answer(&self) -> bool {
         self.verified.load(Ordering::Acquire) && self.next_tools.get().is_none()
@@ -103,7 +109,7 @@ impl Delivery {
 
     /// 按原步骤 ID 核销仅等待交付的终态。@return 对账结果。
     pub(super) async fn acknowledge(&self) -> Result<(), AppError> {
-        if self.next_tools.get().is_some() {
+        if self.retired.load(Ordering::Acquire) || self.next_tools.get().is_some() {
             return Ok(());
         }
         sqlx::query(
@@ -120,6 +126,9 @@ impl Delivery {
 
     /// 封存已结束但缺少可读回复的独立生成。@return 无。
     pub(super) async fn retire_unreadable_fork(&self) {
+        if self.retired.load(Ordering::Acquire) {
+            return;
+        }
         if self.open.starts_with("!fork:")
             // 保留旧行和提交事实。只有下一条公开请求能领用新的分支生成。
             && let Err(error) = sqlx::query(
@@ -141,6 +150,9 @@ impl Delivery {
 
     /// 管理取消后封存原回执和本次生成身份。@param key 原请求摘要。@return 持久收口结果。
     pub(super) async fn cancel(&self, key: &[u8; 32]) -> Result<(), AppError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut tx = self.pool.begin().await?;
         let changed = sqlx::query("UPDATE tui_native_turns SET version=$1,tools=$2 WHERE id=$3 AND (tools=$4 OR (version=$5 AND tools=$2))")
             .bind(TUI_V2_RECEIPT_VERSION).bind(&self.marker).bind(&self.id).bind(&self.open).bind(UNDELIVERED)
@@ -185,8 +197,71 @@ pub(super) struct NativeTurn {
     upstream_pool: TurnPool,
     live: Option<LiveTurn>,
     recovery: Option<ReceiptRow>,
+    recovery_request_key: Option<[u8; 32]>,
     delivery: Option<Arc<Delivery>>,
     install_handoff: Option<(u64, String)>,
+}
+
+/// 构造原轮认领/恢复与独立历史分叉之间的双向互斥查询参数。
+/// @param request_key 可选请求摘要。@param explicit 是否有显式客户端会话。
+/// @return `(fork_claim, fork_digest, fork_separator, now_marker)` 元组。
+fn fork_mutex_params(
+    request_key: Option<&[u8; 32]>,
+    explicit: Option<&str>,
+) -> (String, String, &'static str, String) {
+    let (fork_claim, fork_digest) = match request_key {
+        Some(key) => {
+            let intent = format!("fork:{}", hex::encode(key));
+            let digest = tool_digest(&intent);
+            (format!("!{intent}"), digest)
+        }
+        None => (String::new(), String::new()),
+    };
+    let separator = if explicit.is_some() { "E" } else { ":" };
+    (fork_claim, fork_digest, separator, format!("{:020}", now_ms()))
+}
+
+/// 检查事务内是否存在同请求摘要的活跃分叉或在途/已交付终态分叉，用于区分 409 互斥与普通并发失配。
+/// @param conn 当前数据库事务连接。@param principal 入口令牌主体。@param explicit 显式会话过滤。
+/// @param fork_claim `!fork:<hex>` 占位串。@param fork_digest 分叉意图摘要。
+/// @param fork_separator 终态分隔符（`E` 或 `:`）。@param now_marker 当前时间戳字符串。
+/// @return 是否命中同请求分叉冲突。
+async fn has_conflicting_fork(
+    conn: &mut sqlx::AnyConnection,
+    principal: i64,
+    explicit: Option<&str>,
+    fork_claim: &str,
+    fork_digest: &str,
+    fork_separator: &str,
+    now_marker: &str,
+) -> Result<bool, AppError> {
+    if fork_claim.is_empty() {
+        return Ok(false);
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tui_native_turns f
+         WHERE f.principal_id=$1
+           AND ($2='' OR f.session_id=$2)
+           AND (f.tools=$3
+                OR (f.version IN ($4,$5,$6,$7)
+                    AND f.tools LIKE '#%'
+                    AND substr(f.tools,2,20)>$8
+                    AND substr(f.tools,22,1)=$9
+                    AND substr(f.tools,23)=$10))",
+    )
+    .bind(principal)
+    .bind(explicit.unwrap_or(""))
+    .bind(fork_claim)
+    .bind(TUI_V2_RECEIPT_VERSION)
+    .bind(NATIVE_FORK_VERSION)
+    .bind(UNDELIVERED)
+    .bind(ORPHANED_UNKNOWN)
+    .bind(now_marker)
+    .bind(fork_separator)
+    .bind(fork_digest)
+    .fetch_one(conn)
+    .await?;
+    Ok(count != 0)
 }
 
 /// 判断账号的 V2 进程是否仍有在途轮次。@param pool 数据库。@param account 账号。@return 有待回执或未知提交。
@@ -828,6 +903,29 @@ impl ReceiptFork {
             .into_uuid()
             .to_string();
         let mut tx = pool.begin().await?;
+        if let Some(source_tools) = self.source_claim.strip_prefix('!') {
+            // 与原账号热续/恢复事务共同锁定同一原工具行，确保 PostgreSQL READ COMMITTED 与 SQLite WAL 下
+            // 下一语句均在对方提交后的最新快照上判定互斥，消除并发双投窗口。
+            sqlx::query(
+                "UPDATE tui_native_turns SET version=version
+                 WHERE principal_id=$1
+                   AND (($2<>'' AND session_id=$2)
+                        OR ($2='' AND EXISTS (SELECT 1 FROM tui_stateless_turn_proofs p WHERE p.turn_id=tui_native_turns.id)))
+                   AND (tools IN ($3,$4)
+                        OR (version IN ($5,$6,$7) AND tools LIKE '#%'
+                            AND substr(tools,22,1) IN ('E',':') AND substr(tools,23)=$8))",
+            )
+            .bind(principal)
+            .bind(if stateless { "" } else { session.as_str() })
+            .bind(source_tools)
+            .bind(&self.source_claim)
+            .bind(ORPHANED_WAITING)
+            .bind(ORPHANED_UNKNOWN)
+            .bind(UNDELIVERED)
+            .bind(tool_digest(source_tools))
+            .execute(&mut *tx)
+            .await?;
+        }
         let inserted = sqlx::query(
             "INSERT INTO tui_native_turns (id,account_id,principal_id,session_id,binding,version,tools)
              SELECT $1,$2,$3,$4,$5,$6,$7 WHERE NOT EXISTS (SELECT 1 FROM tui_native_turns
@@ -885,6 +983,7 @@ impl ReceiptFork {
             submitted: AtomicBool::new(false),
             upstream_pool: TurnPool::None,
             recovery: None,
+            recovery_request_key: None,
             delivery: None,
             install_handoff: None,
         })
@@ -1008,7 +1107,8 @@ pub(super) async fn recovery_row(
 
 impl ReceiptRow {
     /// 在原路由锁内生成只读预留。@param pool 数据库。@param account 原账号。@param binding 当前绑定。
-    /// @param owner 当前主体与会话。@param body 已匹配的数据。@return 等待源端证明的预留。
+    /// @param owner 当前主体与会话。@param body 已匹配的数据。@param request_key 可选请求重连摘要。
+    /// @return 等待源端证明的预留。
     pub(super) fn pending(
         self,
         pool: AnyPool,
@@ -1016,6 +1116,7 @@ impl ReceiptRow {
         binding: &str,
         owner: (i64, Option<&str>),
         body: &Value,
+        request_key: Option<&[u8; 32]>,
     ) -> Result<NativeTurn, AppError> {
         if self.principal_id != owner.0
             || (self.stateless == 0 && owner.1 != Some(self.session_id.as_str()))
@@ -1048,6 +1149,7 @@ impl ReceiptRow {
             upstream_pool: TurnPool::None,
             live: None,
             recovery: Some(self),
+            recovery_request_key: request_key.copied(),
             delivery: None,
             install_handoff: None,
         })
@@ -1082,10 +1184,11 @@ pub(super) async fn install_waiting_binding(
     Ok(source_generation(binding).map(|generation| (binding.clone(), generation)))
 }
 
-/// 认领受信的 V2 工具组或登记新 V2 请求。调用方已持原账号配置锁。
+/// 认领受信的 V2 工具组或登记新 V2 请求（仅单元测试兼容包装）。
 /// @param pool 数据库。@param account 账号。@param owner 真实主体与可选的客户端会话。
 /// @param body 公开 Messages。@param binding 已核验代次。@param draining 是否只允许旧轮。
 /// @return 生命周期凭证。
+#[cfg(test)]
 pub(super) async fn claim(
     pool: AnyPool,
     account: i64,
@@ -1093,6 +1196,23 @@ pub(super) async fn claim(
     body: &Value,
     binding: String,
     draining: bool,
+) -> Result<NativeTurn, AppError> {
+    claim_with_request_key(pool, account, owner, body, binding, draining, None).await
+}
+
+/// 认领受信的 V2 工具组或登记新 V2 请求，并按可选请求摘要与独立历史分叉建立双向原子互斥。
+/// @param pool 数据库。@param account 账号。@param owner 真实主体与可选的客户端会话。
+/// @param body 公开 Messages。@param binding 已核验代次。@param draining 是否只允许旧轮。
+/// @param request_key 可选请求重连摘要，用于跨网关拦住“先分叉切号、后原账号热续”的双投竞争。
+/// @return 生命周期凭证。
+pub(super) async fn claim_with_request_key(
+    pool: AnyPool,
+    account: i64,
+    owner: (i64, Option<&str>),
+    body: &Value,
+    binding: String,
+    draining: bool,
+    request_key: Option<&[u8; 32]>,
 ) -> Result<NativeTurn, AppError> {
     let (principal, explicit) = owner;
     let rejected = || AppError::BadRequest(RECEIPT_MISMATCH.into());
@@ -1157,18 +1277,67 @@ pub(super) async fn claim(
             let session_id: String = row.try_get("session_id")?;
             // CAS 生效时，对账需要识别本轮的活跃持有者。
             let live = LiveTurn::register(&id);
-            // 保留正在消费的 ID 供并发归属查询，CAS 只接受尚未认领的工具组。
-            let claimed =
-                sqlx::query("UPDATE tui_native_turns SET tools=$1 WHERE id=$2 AND tools=$3")
-                    .bind(format!("!{tools}"))
-                    .bind(&id)
-                    .bind(&tools)
-                    .execute(&pool)
-                    .await?;
+            let (fork_claim, fork_digest, fork_separator, now_marker) =
+                fork_mutex_params(request_key, explicit);
+            let mut tx = pool.begin().await?;
+            // 先在事务内锁定原工具行，再在独立语句的 post-lock 快照上执行互斥检查与 CAS，
+            // 确保 PostgreSQL READ COMMITTED 下与 ReceiptFork::claim 严格串行，零并发双投。
+            sqlx::query("UPDATE tui_native_turns SET version=version WHERE id=$1")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            let claimed = sqlx::query(
+                "UPDATE tui_native_turns SET tools=$1
+                 WHERE id=$2 AND tools=$3
+                   AND ($4='' OR NOT EXISTS (
+                       SELECT 1 FROM tui_native_turns f
+                       WHERE f.principal_id=$5
+                         AND ($6='' OR f.session_id=$6)
+                         AND (f.tools=$4
+                              OR (f.version IN ($7,$8,$9,$10)
+                                  AND f.tools LIKE '#%'
+                                  AND substr(f.tools,2,20)>$11
+                                  AND substr(f.tools,22,1)=$12
+                                  AND substr(f.tools,23)=$13))
+                   ))",
+            )
+            .bind(format!("!{tools}"))
+            .bind(&id)
+            .bind(&tools)
+            .bind(&fork_claim)
+            .bind(principal)
+            .bind(explicit.unwrap_or(""))
+            .bind(TUI_V2_RECEIPT_VERSION)
+            .bind(NATIVE_FORK_VERSION)
+            .bind(UNDELIVERED)
+            .bind(ORPHANED_UNKNOWN)
+            .bind(&now_marker)
+            .bind(fork_separator)
+            .bind(&fork_digest)
+            .execute(&mut *tx)
+            .await?;
             if claimed.rows_affected() != 1 {
+                let conflict = has_conflicting_fork(
+                    &mut tx,
+                    principal,
+                    explicit,
+                    &fork_claim,
+                    &fork_digest,
+                    fork_separator,
+                    &now_marker,
+                )
+                .await?;
+                // 本次 CAS 影响 0 行、无业务写入；显式提交空锁事务以保持与单句提交一致的触发器可见性。
+                tx.commit().await?;
+                if conflict {
+                    return Err(AppError::Conflict(
+                        "原工具轮或本次历史分支仍待收口，请稍后重试".into(),
+                    ));
+                }
                 // 抢占中的原回执仍由原请求持有，由调用方复查本归属的恢复或终态。
                 return Err(AppError::TuiReceiptChanged(RECEIPT_MISMATCH.into()));
             }
+            tx.commit().await?;
             return Ok(NativeTurn {
                 pool,
                 live: Some(live),
@@ -1185,6 +1354,7 @@ pub(super) async fn claim(
                 submitted: AtomicBool::new(false),
                 upstream_pool: TurnPool::None,
                 recovery: None,
+                recovery_request_key: None,
                 delivery: None,
                 install_handoff: None,
             });
@@ -1227,6 +1397,7 @@ pub(super) async fn claim(
         submitted: AtomicBool::new(false),
         upstream_pool: TurnPool::None,
         recovery: None,
+        recovery_request_key: None,
         delivery: None,
         install_handoff: None,
     })
@@ -1240,6 +1411,9 @@ impl Drop for NativeTurn {
         if !self.submitted.load(Ordering::Acquire)
             && let Ok(runtime) = Handle::try_current()
         {
+            if let Some(delivery) = self.delivery.take() {
+                delivery.revoke_mutation();
+            }
             let (pool, id, previous) = (
                 self.pool.clone(),
                 self.id.clone(),
@@ -1330,6 +1504,7 @@ impl NativeTurn {
             marker,
             open: self.open_tools(),
             verified: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
             next_tools: OnceLock::new(),
         });
         self.delivery = Some(delivery.clone());
@@ -1372,13 +1547,66 @@ impl NativeTurn {
                 "原步骤仍在交付，请稍后接回".into(),
             ));
         }
+        let explicit = (row.stateless == 0).then_some(row.session_id.as_str());
+        let (fork_claim, fork_digest, fork_separator, now_marker) =
+            fork_mutex_params(self.recovery_request_key.as_ref(), explicit);
         let mut tx = self.pool.begin().await?;
-        let inserted=sqlx::query("INSERT INTO tui_native_turns(id,account_id,principal_id,session_id,binding,version,tools)
+        // 与 ReceiptFork::claim 共同锁定原待恢复行，保证冷恢复与旧轮热接管均受同一跨网关双向分叉互斥保护。
+        sqlx::query("UPDATE tui_native_turns SET version=version WHERE id=$1")
+            .bind(&row.id)
+            .execute(&mut *tx)
+            .await?;
+        let inserted = sqlx::query(
+            "INSERT INTO tui_native_turns(id,account_id,principal_id,session_id,binding,version,tools)
              SELECT $1,account_id,principal_id,session_id,binding,$2,$3 FROM tui_native_turns
-             WHERE id=$4 AND binding=$5 AND tools=$6 AND version=$7")
-            .bind(&self.id).bind(TUI_V2_RECEIPT_VERSION).bind(self.open_tools()).bind(&row.id).bind(&row.binding)
-            .bind(&row.tools).bind(&row.version).execute(&mut *tx).await?;
+             WHERE id=$4 AND binding=$5 AND tools=$6 AND version=$7
+               AND ($8='' OR NOT EXISTS (
+                   SELECT 1 FROM tui_native_turns f
+                   WHERE f.principal_id=$9
+                     AND ($10='' OR f.session_id=$10)
+                     AND (f.tools=$8
+                          OR (f.version IN ($11,$12,$13,$14)
+                              AND f.tools LIKE '#%'
+                              AND substr(f.tools,2,20)>$15
+                              AND substr(f.tools,22,1)=$16
+                              AND substr(f.tools,23)=$17))
+               ))",
+        )
+        .bind(&self.id)
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(self.open_tools())
+        .bind(&row.id)
+        .bind(&row.binding)
+        .bind(&row.tools)
+        .bind(&row.version)
+        .bind(&fork_claim)
+        .bind(row.principal_id)
+        .bind(explicit.unwrap_or(""))
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(NATIVE_FORK_VERSION)
+        .bind(UNDELIVERED)
+        .bind(ORPHANED_UNKNOWN)
+        .bind(&now_marker)
+        .bind(fork_separator)
+        .bind(&fork_digest)
+        .execute(&mut *tx)
+        .await?;
         if inserted.rows_affected() != 1 {
+            if has_conflicting_fork(
+                &mut tx,
+                row.principal_id,
+                explicit,
+                &fork_claim,
+                &fork_digest,
+                fork_separator,
+                &now_marker,
+            )
+            .await?
+            {
+                return Err(AppError::Conflict(
+                    "原工具轮或本次历史分支仍待收口，请稍后重试".into(),
+                ));
+            }
             return Err(AppError::AdmissionLimited { retry_after: 1 });
         }
         sqlx::query("UPDATE tui_stateless_turn_proofs SET turn_id=$1 WHERE turn_id=$2")
@@ -1401,6 +1629,7 @@ impl NativeTurn {
         tx.commit().await?;
         self.live = Some(live);
         self.recovery = None;
+        self.recovery_request_key = None;
         Ok(())
     }
 
@@ -1416,6 +1645,10 @@ impl NativeTurn {
 
     /// 在 Sender 确认工具尚未交付时归还原回执。@return 已条件恢复原可领状态。
     pub(super) async fn release_tui_before_model(&self) -> Result<(), AppError> {
+        if let Some(delivery) = &self.delivery {
+            // 在删除 !fork 或归还原轮占位前先撤销共享 Delivery 的写库权，避免并发复领同 ID 后被迟到回调误覆写。
+            delivery.revoke_mutation();
+        }
         release_open_turn(&self.pool, &self.id, self.previous_tools.as_deref(), self.fork).await
     }
 
@@ -1450,10 +1683,18 @@ impl NativeTurn {
     /// 收口已返回的明确 HTTP 拒绝。@return 记录后的结果。
     pub(super) async fn retire_rejection(&mut self) -> Result<(), AppError> {
         self.background_agents.clear();
-        self.delivery = None;
         if matches!(self.upstream_pool, TurnPool::Unpooled { .. }) {
             self.upstream_pool = TurnPool::None;
         }
+        if self.fork {
+            // 独立分叉收到明确 HTTP 4xx（如 429/403）时模型未执行任何生成，先撤销已共享 Delivery 的封存权
+            // 再释放本次 !fork 占位而不落 1 小时终态摘要，避免原账号恢复重试误报 409 或旧回调覆写新认领。
+            self.release_tui_before_model().await?;
+            self.delivery = None;
+            self.live = None;
+            return Ok(());
+        }
+        self.delivery = None;
         self.finish(Some((Vec::new(), None))).await
     }
 
@@ -2035,8 +2276,10 @@ mod tests {
             );
         }
         let candidate = || super::recovery_row(&pool, 7, Some("scope"), &body);
-        let pending =
-            |r: super::ReceiptRow| r.pending(pool.clone(), 1, "binding", owner, &body).unwrap();
+        let pending = |r: super::ReceiptRow| {
+            r.pending(pool.clone(), 1, "binding", owner, &body, None)
+                .unwrap()
+        };
         let mut first = pending(candidate().await.unwrap().unwrap());
         let mut other = pending(candidate().await.unwrap().unwrap());
         assert!(!is_turn_live(first.pool_turn_id()));
@@ -2099,8 +2342,10 @@ mod tests {
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"tool_a","content":"done"}]}]});
         let owner = (7, Some("scope"));
         let candidate = || super::recovery_row(&pool, 7, Some("scope"), &body);
-        let pending =
-            |r: super::ReceiptRow| r.pending(pool.clone(), 1, "binding", owner, &body).unwrap();
+        let pending = |r: super::ReceiptRow| {
+            r.pending(pool.clone(), 1, "binding", owner, &body, None)
+                .unwrap()
+        };
 
         // 场景 1：原轮 mark_submitted 后因 send 502 直接 drop，库内保留 !["tool_a"] 但已不再存活。
         sqlx::query("INSERT INTO tui_native_turns VALUES('dropped-502',1,7,'scope','binding',$1,$2)")
@@ -2172,6 +2417,7 @@ mod tests {
             open: "!tools".into(),
             next_tools: Default::default(),
             verified: true.into(),
+            retired: false.into(),
         });
         let source = Response::new(Body::from("原回复"));
         let mut slow = writer
@@ -2231,6 +2477,7 @@ mod tests {
                 open: "!tools".into(),
                 next_tools: Default::default(),
                 verified: (!cancel).into(),
+                retired: false.into(),
             });
             let mut response = writer
                 .publish(
@@ -3382,5 +3629,393 @@ mod tests {
             .unwrap();
         assert!(!stateless_branch.owns_continuation());
         stateless_branch.release_rejected_prepare().await.unwrap();
+    }
+
+    /// 跨网关双向原子互斥：B 先分叉认领/完成后，另一网关 G2 携同请求摘要尝试热续 A 必被 409 拦截；
+    /// B 若在投递前撤回准备或 G2 为不同请求摘要，则不误伤原账号认领。@return 无。
+    #[tokio::test]
+    async fn cross_gateway_fork_then_original_claim_is_mutually_exclusive() {
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate(&pool, "sqlite").await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts(id,name,email,token,device_id,request_backend)
+             VALUES(1,'acct-a','a@test.invalid','fixture','dev-a',$1),
+                   (2,'acct-b','b@test.invalid','fixture','dev-b',$1)",
+        )
+        .bind(super::TUI_V2)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let body = json!({
+            "messages": [
+                {"role": "user", "content": "子代理跨网关互斥"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "tool_race", "name": "Read", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_race", "content": "已读取"}]}
+            ]
+        });
+        let owner = (7, Some("session-race"));
+        let key_same = [0x11u8; 32];
+        let key_other = [0x22u8; 32];
+
+        sqlx::query("INSERT INTO tui_native_turns VALUES('orig-1',1,7,'session-race','binding-a',$1,$2)")
+            .bind(TUI_V2_RECEIPT_VERSION)
+            .bind(r#"["tool_race"]"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 1. G1 先因 A 不可用分叉至 B 认领（!fork:<key_same> 在途）；A 恢复后 G2 同摘要热续 A 必报 409 Conflict。
+        let mut fork_b = super::ReceiptFork::from_history(2, 7, Some("session-race"), &key_same, &body)
+            .claim(pool.clone(), 2, "binding-b", owner)
+            .await
+            .unwrap();
+        assert!(matches!(
+            super::claim_with_request_key(
+                pool.clone(),
+                1,
+                owner,
+                &body,
+                "binding-a".into(),
+                false,
+                Some(&key_same),
+            )
+            .await,
+            Err(AppError::Conflict(_))
+        ));
+
+        // 2. B 完成提交后写入终态 #E<fork_digest>，G2 同摘要再次热续 A 仍被 409 Conflict 拦截（零双投）。
+        fork_b.mark_submitted();
+        fork_b.finish(Some((vec![], None))).await.unwrap();
+        assert!(matches!(
+            super::claim_with_request_key(
+                pool.clone(),
+                1,
+                owner,
+                &body,
+                "binding-a".into(),
+                false,
+                Some(&key_same),
+            )
+            .await,
+            Err(AppError::Conflict(_))
+        ));
+
+        // 3. B 若在投递前撤回准备或收到明确 HTTP 4xx 拒绝（retire_rejection），均不得残留终态摘要；
+        //    A 恢复后用同请求摘要热续可正常成功，且一旦 A 持有 !["tool_race"]，反向 B 再分叉同样被 409 拦截。
+        let aborted_fork =
+            super::ReceiptFork::from_history(2, 7, Some("session-race"), &key_other, &body)
+                .claim(pool.clone(), 2, "binding-b", owner)
+                .await
+                .unwrap();
+        aborted_fork.release_rejected_prepare().await.unwrap();
+
+        let mut rejected_fork =
+            super::ReceiptFork::from_history(2, 7, Some("session-race"), &key_other, &body)
+                .claim(pool.clone(), 2, "binding-b", owner)
+                .await
+                .unwrap();
+        let rejected_id = rejected_fork.pool_turn_id().to_owned();
+        let stale_delivery = rejected_fork.track_delivery();
+        rejected_fork.mark_submitted();
+        rejected_fork.retire_rejection().await.unwrap();
+        let leaked_terminal: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tui_native_turns WHERE principal_id=7 AND session_id='session-race' AND tools LIKE '#%' AND substr(tools,23)=$1",
+        )
+        .bind(super::tool_digest(&format!("fork:{}", hex::encode(key_other))))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(leaked_terminal, 0, "分叉收到明确 4xx 拒绝后不得残留 1 小时终态摘要");
+
+        // 3b. 明确拒绝释放占位后，跨网关重试 G2 复用同一确定性行 ID；旧 Delivery 的迟到封存或维护取消
+        //     均不得覆写 G2 活跃分叉，第三次并发认领须命中 409，且 G2 产生的下一组工具可正常登记。
+        let mut reclaimed_g2 =
+            super::ReceiptFork::from_history(2, 7, Some("session-race"), &key_other, &body)
+                .claim(pool.clone(), 2, "binding-b", owner)
+                .await
+                .unwrap();
+        assert_eq!(reclaimed_g2.pool_turn_id(), rejected_id);
+        stale_delivery.retire_unreadable_fork().await;
+        stale_delivery.cancel(&key_other).await.unwrap();
+        let (active_version, active_tools): (String, String) = sqlx::query_as(
+            "SELECT version, tools FROM tui_native_turns WHERE id=$1",
+        )
+        .bind(&rejected_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(active_version, TUI_V2_RECEIPT_VERSION);
+        assert_eq!(active_tools, format!("!fork:{}", hex::encode(key_other)));
+        assert!(matches!(
+            super::ReceiptFork::from_history(2, 7, Some("session-race"), &key_other, &body)
+                .claim(pool.clone(), 2, "binding-b", owner)
+                .await,
+            Err(AppError::Conflict(_))
+        ));
+        reclaimed_g2.mark_submitted();
+        reclaimed_g2
+            .finish(Some((vec!["tool_next_after_4xx".into()], None)))
+            .await
+            .unwrap();
+        let next_tools: String = sqlx::query_scalar(
+            "SELECT tools FROM tui_native_turns WHERE id=$1",
+        )
+        .bind(&rejected_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(next_tools, r#"["tool_next_after_4xx"]"#);
+        // 清理 G2 测试分支行，继续验证原账号 A 在无分叉占位时恢复认领与反向互斥。
+        sqlx::query("DELETE FROM tui_native_turns WHERE principal_id=7 AND session_id='session-race' AND id<>'orig-1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let claimed_a = super::claim_with_request_key(
+            pool.clone(),
+            1,
+            owner,
+            &body,
+            "binding-a".into(),
+            false,
+            Some(&key_other),
+        )
+        .await
+        .unwrap();
+        assert!(claimed_a.owns_continuation());
+        assert!(matches!(
+            super::ReceiptFork::from_history(2, 7, Some("session-race"), &key_other, &body)
+                .claim(pool.clone(), 2, "binding-b", owner)
+                .await,
+            Err(AppError::Conflict(_))
+        ));
+        claimed_a.release_rejected_prepare().await.unwrap();
+    }
+
+    /// 在指定数据库驱动上验证 confirm_recovery（冷恢复与热接管）及多连接真并发下的跨网关双向互斥。
+    /// @param driver 数据库驱动（`sqlite` 或 `postgres`）。@param dsn 隔离测试数据库连接串。@return 无。
+    async fn verify_confirm_recovery_and_concurrent_fork_claim_mutex(driver: &str, dsn: &str) {
+        use crate::store::db::init_db;
+
+        install_default_drivers();
+        let pool = init_db(driver, dsn).await.unwrap();
+        migrate(&pool, driver).await.unwrap();
+        let run_tag = uuid::Uuid::new_v4().simple().to_string();
+        let mut account_ids = Vec::new();
+        for suffix in ["a", "b"] {
+            let name = format!("drain-mutex-{run_tag}-{suffix}");
+            let account_id: i64 = sqlx::query_scalar(
+                "INSERT INTO accounts(name,email,token,device_id,request_backend)
+                 VALUES($1,$2,'fixture',$3,$4) RETURNING id",
+            )
+            .bind(&name)
+            .bind(format!("{name}@test.invalid"))
+            .bind(format!("dev-{name}"))
+            .bind(super::TUI_V2)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            account_ids.push(account_id);
+        }
+        let (acct_a, acct_b) = (account_ids[0], account_ids[1]);
+
+        let body = json!({
+            "messages": [
+                {"role": "user", "content": "恢复路径互斥"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "tool_rec", "name": "Read", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_rec", "content": "ok"}]}
+            ]
+        });
+        let rec_session = format!("session-rec-{run_tag}");
+        let owner = (7, Some(rec_session.as_str()));
+        let key_same = [0x33u8; 32];
+        let key_clean = [0x44u8; 32];
+
+        // 1. 原轮落盘为 ORPHANED_WAITING 时，B 先活跃分叉或终态完成 -> A 冷恢复与热接管均须返回 409 Conflict。
+        let orphan_marker = format!(
+            "#{:020}E{}",
+            super::now_ms() + 60_000,
+            super::tool_digest(r#"["tool_rec"]"#)
+        );
+        sqlx::query("INSERT INTO tui_native_turns VALUES($1,$2,7,$3,'binding-a',$4,$5)")
+            .bind(format!("rec-1-{run_tag}"))
+            .bind(acct_a)
+            .bind(&rec_session)
+            .bind(super::ORPHANED_WAITING)
+            .bind(&orphan_marker)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut fork_b =
+            super::ReceiptFork::from_history(acct_b, 7, Some(rec_session.as_str()), &key_same, &body)
+                .claim(pool.clone(), acct_b, "binding-b", owner)
+                .await
+                .unwrap();
+        let fetch_row = || async {
+            super::recovery_row(&pool, 7, Some(rec_session.as_str()), &body)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let mut cold_pending = fetch_row()
+            .await
+            .pending(pool.clone(), acct_a, "binding-a", owner, &body, Some(&key_same))
+            .unwrap();
+        assert!(matches!(
+            cold_pending.confirm_recovery(true, false).await,
+            Err(AppError::Conflict(_))
+        ));
+        let mut live_pending = fetch_row()
+            .await
+            .pending(pool.clone(), acct_a, "binding-a", owner, &body, Some(&key_same))
+            .unwrap();
+        assert!(matches!(
+            live_pending.confirm_recovery(false, true).await,
+            Err(AppError::Conflict(_))
+        ));
+
+        // B 完成后写入终态标记 -> confirm_recovery 仍拦截 409 Conflict。
+        fork_b.mark_submitted();
+        fork_b.finish(Some((vec![], None))).await.unwrap();
+        let mut after_finish = fetch_row()
+            .await
+            .pending(pool.clone(), acct_a, "binding-a", owner, &body, Some(&key_same))
+            .unwrap();
+        assert!(matches!(
+            after_finish.confirm_recovery(true, false).await,
+            Err(AppError::Conflict(_))
+        ));
+
+        // B 收到 4xx 拒绝并调用 retire_rejection() 后，A 使用同一摘要恢复可正常成功。
+        let mut rejected_b =
+            super::ReceiptFork::from_history(acct_b, 7, Some(rec_session.as_str()), &key_clean, &body)
+                .claim(pool.clone(), acct_b, "binding-b", owner)
+                .await
+                .unwrap();
+        rejected_b.mark_submitted();
+        rejected_b.retire_rejection().await.unwrap();
+        let mut clean_pending = fetch_row()
+            .await
+            .pending(pool.clone(), acct_a, "binding-a", owner, &body, Some(&key_clean))
+            .unwrap();
+        clean_pending.confirm_recovery(true, false).await.unwrap();
+        clean_pending.release_rejected_prepare().await.unwrap();
+
+        // 2. 多连接真并发竞态：ReceiptFork::claim 与 claim_with_request_key / confirm_recovery 同毫秒竞争，
+        //    每轮必须且仅有一方胜出，败方命中 Conflict。
+        for round in 0..8u8 {
+            let tool_id = format!("tool_par_{run_tag}_{round}");
+            let session_id = format!("session-par-{run_tag}-{round}");
+            let row_id = format!("par-{run_tag}-{round}");
+            let par_body = json!({
+                "messages": [
+                    {"role": "user", "content": format!("并发轮次 {round}")},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": &tool_id, "name": "Read", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": &tool_id, "content": "done"}]}
+                ]
+            });
+            let par_owner = (7, Some(session_id.as_str()));
+            let key = [0x80u8.wrapping_add(round); 32];
+            let tools_json = serde_json::to_string(&[&tool_id]).unwrap();
+            let fork = super::ReceiptFork::from_history(acct_b, 7, Some(session_id.as_str()), &key, &par_body);
+            if round % 2 == 0 {
+                sqlx::query("INSERT INTO tui_native_turns VALUES($1,$2,7,$3,'binding-a',$4,$5)")
+                    .bind(&row_id)
+                    .bind(acct_a)
+                    .bind(&session_id)
+                    .bind(TUI_V2_RECEIPT_VERSION)
+                    .bind(&tools_json)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                let (fork_res, orig_res) = tokio::join!(
+                    fork.claim(pool.clone(), acct_b, "binding-b", par_owner),
+                    super::claim_with_request_key(
+                        pool.clone(),
+                        acct_a,
+                        par_owner,
+                        &par_body,
+                        "binding-a".into(),
+                        false,
+                        Some(&key),
+                    )
+                );
+                let wins = usize::from(fork_res.is_ok()) + usize::from(orig_res.is_ok());
+                assert_eq!(wins, 1, "并发热续与分叉 round={round} 必须严格仅有一方胜出");
+                match (fork_res, orig_res) {
+                    (Ok(turn), Err(AppError::Conflict(_))) | (Err(AppError::Conflict(_)), Ok(turn)) => {
+                        turn.release_rejected_prepare().await.unwrap();
+                    }
+                    (f, o) => panic!("round={round} 出现非预期竞争结果: fork={:?}, orig={:?}", f.err(), o.err()),
+                }
+            } else {
+                let marker = format!(
+                    "#{:020}E{}",
+                    super::now_ms() + 60_000,
+                    super::tool_digest(&tools_json)
+                );
+                sqlx::query("INSERT INTO tui_native_turns VALUES($1,$2,7,$3,'binding-a',$4,$5)")
+                    .bind(&row_id)
+                    .bind(acct_a)
+                    .bind(&session_id)
+                    .bind(super::ORPHANED_WAITING)
+                    .bind(&marker)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                let rec = super::recovery_row(&pool, 7, Some(session_id.as_str()), &par_body)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut pending = rec
+                    .pending(pool.clone(), acct_a, "binding-a", par_owner, &par_body, Some(&key))
+                    .unwrap();
+                let (fork_res, rec_res) = tokio::join!(
+                    fork.claim(pool.clone(), acct_b, "binding-b", par_owner),
+                    pending.confirm_recovery(true, false),
+                );
+                let wins = usize::from(fork_res.is_ok()) + usize::from(rec_res.is_ok());
+                assert_eq!(wins, 1, "并发恢复与分叉 round={round} 必须严格仅有一方胜出");
+                match (fork_res, rec_res) {
+                    (Ok(turn), Err(AppError::Conflict(_))) => {
+                        turn.release_rejected_prepare().await.unwrap();
+                    }
+                    (Err(AppError::Conflict(_)), Ok(())) => {
+                        pending.release_rejected_prepare().await.unwrap();
+                    }
+                    (f, r) => panic!("round={round} 出现非预期恢复竞争结果: fork={:?}, rec={:?}", f.err(), r.err()),
+                }
+            }
+        }
+        pool.close().await;
+    }
+
+    /// 跨网关恢复与分叉互斥（SQLite WAL 多连接真并发）。@return 无。
+    #[tokio::test]
+    async fn confirm_recovery_and_concurrent_fork_claim_are_mutually_exclusive() {
+        let db_path = std::env::temp_dir().join(format!(
+            "tui-native-drain-mutex-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let dsn = format!("sqlite://{}?mode=rwc", db_path.display());
+        verify_confirm_recovery_and_concurrent_fork_claim_mutex("sqlite", &dsn).await;
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    /// 跨网关恢复与分叉互斥（PostgreSQL 多连接行锁与 READ COMMITTED 快照验证）。@return 无。
+    #[tokio::test]
+    #[ignore = "需要 FLOWER_TUI_DRAIN_MUTEX_TEST_PG_DSN 指向独立临时 PostgreSQL 数据库"]
+    async fn confirm_recovery_and_concurrent_fork_claim_are_mutually_exclusive_postgres() {
+        let dsn = std::env::var("FLOWER_TUI_DRAIN_MUTEX_TEST_PG_DSN")
+            .expect("须指定一次性 PostgreSQL 测试库");
+        verify_confirm_recovery_and_concurrent_fork_claim_mutex("postgres", &dsn).await;
     }
 }
