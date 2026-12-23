@@ -480,6 +480,7 @@ pub(super) async fn drive(
     let mut confirmed_history = None;
     let mut published_batch = None;
     let mut finalized = false;
+    let mut stream_ended = false;
     let mut tui_terminal_reported = false;
     let mut input_rejected = false;
     let mut unsent_rejection = false;
@@ -523,6 +524,7 @@ pub(super) async fn drive(
         });
     let resend_generation = async |current_attempt: &mut String,
                                    current_finalized: &mut bool,
+                                   current_stream_ended: &mut bool,
                                    credentials: &AgyAccessSnapshot,
                                    policy: &AgySystemPromptPolicy,
                                    attempt: &mut Option<AgyAttemptTrace>,
@@ -532,6 +534,7 @@ pub(super) async fn drive(
                                    output: &GeminiOutput,
                                    original_contents: Option<&Value>,
                                    independent: bool,
+                                   fork_detail: Option<HistoryForkDiagnostic>,
                                    rejection: &'static str|
            -> Result<EventReader, AppError> {
         let mut wire_body = body.clone();
@@ -562,6 +565,9 @@ pub(super) async fn drive(
                             true,
                             Some("tui_history_fork"),
                         );
+                        if let Some(detail) = fork_detail.clone() {
+                            observer.history_fork_detail(detail);
+                        }
                     }
                 }
                 // 每个实际重发有独立尝试编号，替换记录器时收口上一笔已观察的用量。
@@ -575,6 +581,7 @@ pub(super) async fn drive(
                 // 等待失败时仍保留旧尝试的身份，避免向未提交的尝试发送取消。
                 *current_attempt = id;
                 *current_finalized = false;
+                *current_stream_ended = false;
                 permit.submitted();
                 transport.send_agy(
                     current_attempt, token_id, credentials.clone(), &model.resolved, native_model.clone(),
@@ -664,7 +671,19 @@ pub(super) async fn drive(
                 next_tui_ping = Some(Instant::now() + AGY_TUI_PROGRESS_INTERVAL);
                 continue;
             }
-            event = reader.next() => event?,
+            event = reader.next() => match event {
+                Ok(Some(event)) => Some(event),
+                Ok(None) => {
+                    stream_ended = true;
+                    None
+                }
+                Err(error) => {
+                    if !matches!(&error, AppError::BadGateway(message) if message == "AGY原截止到期") {
+                        stream_ended = true;
+                    }
+                    return Err(error);
+                }
+            },
         };
         let Some(event) = event else {
             break;
@@ -868,10 +887,11 @@ pub(super) async fn drive(
                     attempted_recovery = true;
                     // 第一笔已确认未登记。修正后的尝试沿同一工具回执取得唯一发送权。
                     reader = resend_generation(
-                        &mut attempt_id, &mut finalized, &corrected, &system_prompt_policy, &mut observation,
+                        &mut attempt_id, &mut finalized, &mut stream_ended, &corrected, &system_prompt_policy, &mut observation,
                         &mut usage_recorder, previous_tui_tool.filter(|_| !history_fork), Some((claim, &mut unsent_rejection)), output,
                         client_contents.as_ref(),
                         history_fork,
+                        claim.history_fork_detail.clone(),
                         "AGY凭据修正提交失败",
                     ).await?;
                     if let Some(observer) = observation.as_mut() {
@@ -912,8 +932,9 @@ pub(super) async fn drive(
                         observer.finish("local_rejected", Some("agy_tui_session"));
                     }
                     reader = resend_generation(
-                        &mut attempt_id, &mut finalized, &snapshot, &system_prompt_policy, &mut observation,
+                        &mut attempt_id, &mut finalized, &mut stream_ended, &snapshot, &system_prompt_policy, &mut observation,
                         &mut usage_recorder, None, None, output, client_contents.as_ref(), history_fork,
+                        claim.as_ref().and_then(|c| c.history_fork_detail.clone()),
                         "AGY 原系统段续接提交失败",
                     ).await?;
                     unsent_rejection = false;
@@ -1039,10 +1060,11 @@ pub(super) async fn drive(
                     }
                     history_fork = !parked;
                     reader = resend_generation(
-                        &mut attempt_id, &mut finalized, &snapshot, &system_prompt_policy, &mut observation,
+                        &mut attempt_id, &mut finalized, &mut stream_ended, &snapshot, &system_prompt_policy, &mut observation,
                         &mut usage_recorder, None,
                         claim.as_deref().map(|claim| (claim, &mut unsent_rejection)),
                         output, client_contents.as_ref(), history_fork,
+                        history_fork.then(|| HistoryForkDiagnostic::with_kind("runtime_before_send_fork", code)),
                         "AGY 历史接续提交失败",
                     ).await?;
                     if parked && let Some(observer) = observation.as_mut() {
@@ -1350,8 +1372,9 @@ pub(super) async fn drive(
                         ));
                     }
                     reader = resend_generation(
-                        &mut attempt_id, &mut finalized, &refreshed, &system_prompt_policy, &mut observation,
+                        &mut attempt_id, &mut finalized, &mut stream_ended, &refreshed, &system_prompt_policy, &mut observation,
                         &mut usage_recorder, None, None, output, client_contents.as_ref(), history_fork,
+                        claim.as_ref().and_then(|c| c.history_fork_detail.clone()),
                         "AGY认证恢复提交失败",
                     ).await?;
                     tracing::info!(
@@ -1800,143 +1823,229 @@ pub(super) async fn drive(
     }
     let cancel_pending = first_output_timed_out
         || downstream_closed
-        || claim.is_some() && !text_history
+        || claim.is_some() && (!text_history || stream_ended)
         || published_batch.is_some()
         || early_tool.is_some();
-    if result.is_err()
+    let reconcile_normal = result.is_err()
         && !finalized
         && !cutting_over
         && !unsent_rejection
-        && (cancel_pending || tui_terminal_reported)
-    {
-        // 原生失败可以先回给调用方。保留原私有流核对独立的物理收口。
-        if tui_terminal_reported
-            && !cancel_pending
-            && let Err(error) = &result
-        {
-            output.fail(error.clone()).await;
-        }
-        reader.deadline = Instant::now() + AGY_JOB_CLOSE_LIMIT;
-        if cancel_pending {
-            let cancel_transport = transport.clone();
-            let cancel_id = attempt_id.clone();
-            let cancel_deadline = reader.deadline;
-            let text_timeout = first_output_timed_out
-                && (claim.is_none()
-                    || text_history
-                    || claim.as_ref().is_some_and(|claim| {
-                        claim.used_history && claim.receipt.scope.starts_with(TUI_PARKED_SCOPE)
-                    }))
-                && matches!(protocol, ResponseProtocol::Messages);
-            tokio::spawn(async move {
-                let _ = cancel_transport
-                    .cancel_agy(&cancel_id, token_id, cancel_deadline, text_timeout)
-                    .await;
-            });
-        }
-        while let Ok(Some(event)) = reader.next().await {
-            let job_closed = job_close_matches(&event, &attempt_id, account.id, location.as_ref());
-            if !job_closed {
-                if event["type"] == "rejected"
-                    && event["before_send"] == true
-                    && event_environment_matches(&event, location.as_ref())
-                {
-                    if let Some(observer) = observation.as_mut() {
-                        observer.source(&event);
-                        observer.tui_diagnostic(&event);
-                    }
-                    if let Some(report) = event["tui_diagnostic"].as_object() {
-                        tracing::warn!(
-                            account_id = account.id,
-                            attempt_id = %attempt_id,
-                            code = event["code"].as_str().unwrap_or(""),
-                            pre_write_stage = report.get("pre_write_stage").and_then(|v| v.as_str()).unwrap_or(""),
-                            ready_ms = report.get("ready_ms").and_then(|v| v.as_u64()),
-                            mcp_listed_ms = report.get("mcp_listed_ms").and_then(|v| v.as_u64()),
-                            history_seed_ms = report.get("history_seed_ms").and_then(|v| v.as_u64()),
-                            shadow_fork = report.get("shadow_fork").and_then(|v| v.as_str()).unwrap_or(""),
-                            shadow_clone_ms = report.get("shadow_clone_ms").and_then(|v| v.as_u64()),
-                            seed_ready_ms = report.get("seed_ready_ms").and_then(|v| v.as_u64()),
-                            seed_mcp_listed_ms = report.get("seed_mcp_listed_ms").and_then(|v| v.as_u64()),
-                            cli_process_state = report.get("cli_process_state").and_then(|v| v.as_str()).unwrap_or(""),
-                            pty_pending_input_bytes = report.get("pty_pending_input_bytes").and_then(|v| v.as_u64()),
-                            "AGY V2 写前阶段中止诊断"
-                        );
-                    }
-                }
-                if let Some(observer) = observation.as_mut() {
-                    observer.tui_diagnostic(&event);
-                }
-            }
-            maybe_disable_agy_account(
-                &account_service,
-                &event,
-                &attempt_id,
-                account.id,
-                location.as_ref(),
-                snapshot.credential_generation,
-            )
-            .await;
-            if first_output_timed_out
-                && !output.first_output_ready
-                && event["type"] == "native_event"
-                && event["request_id"] == attempt_id
-                && event["account_id"].as_i64() == Some(account.id)
-                && tui_adapter_revision(&event).is_some()
-                && event["credential_generation"].as_i64() == Some(snapshot.credential_generation)
-                && event_environment_matches(&event, location.as_ref())
-                && let Some(observer) = observation.as_mut()
+        && (cancel_pending || tui_terminal_reported);
+    let reconcile_cutover_eof =
+        cutting_over && !parking_for_update && stream_ended && !finalized && !unsent_rejection;
+    if reconcile_normal || reconcile_cutover_eof {
+        let text_timeout = first_output_timed_out
+            && (claim.is_none()
+                || text_history
+                || claim.as_ref().is_some_and(|claim| {
+                    claim.used_history && claim.receipt.scope.starts_with(TUI_PARKED_SCOPE)
+                }))
+            && matches!(protocol, ResponseProtocol::Messages);
+        if reconcile_normal {
+            // 原生失败可以先回给调用方。保留原私有流核对独立的物理收口。
+            if tui_terminal_reported
+                && !cancel_pending
+                && let Err(error) = &result
             {
-                let native = &event["event"];
-                let deliverable = match native["type"].as_str() {
-                    Some("gemini_response") => decode_native_frame(native)
-                        .is_ok_and(|(frame, _)| response_ready(&frame, protocol)),
-                    Some("tool_start")
-                        if streaming && matches!(protocol, ResponseProtocol::Messages) =>
-                    {
-                        tui_tool_owner(&event, location.as_ref(), snapshot.credential_generation)
-                            .is_some()
-                            && ["id", "name"].iter().all(|&key| {
-                                native["call"][key]
-                                    .as_str()
-                                    .is_some_and(|value| !value.is_empty())
-                            })
-                    }
-                    _ => false,
-                };
-                if deliverable {
-                    observer.agy_tui_progress("late_output");
-                }
+                output.fail(error.clone()).await;
             }
-            // 下游可能先于已提交作业的回执断开。只用原作业回执补写执行身份，保留取消时刻。
-            if downstream_closed
-                && (job_closed
-                    || (event["type"] == "native_event"
+            if stream_ended && let Some(replay) = &output.replay {
+                // 进入 EOF/断流对账等待窗口前立即标记重放收口，避免并发同文重试订阅即将失败的原流。
+                replay.mark_closing();
+            }
+            reader.deadline = Instant::now() + AGY_JOB_CLOSE_LIMIT;
+            if !stream_ended {
+                if cancel_pending {
+                    let cancel_transport = transport.clone();
+                    let cancel_id = attempt_id.clone();
+                    let cancel_deadline = reader.deadline;
+                    tokio::spawn(async move {
+                        let _ = cancel_transport
+                            .cancel_agy(&cancel_id, token_id, cancel_deadline, text_timeout)
+                            .await;
+                    });
+                }
+                loop {
+                    let event = match reader.next().await {
+                        Ok(Some(event)) => event,
+                        Ok(None) => {
+                            stream_ended = true;
+                            break;
+                        }
+                        Err(error) => {
+                            if !matches!(&error, AppError::BadGateway(message) if message == "AGY原截止到期")
+                            {
+                                stream_ended = true;
+                            }
+                            break;
+                        }
+                    };
+                    let job_closed = job_close_matches(&event, &attempt_id, account.id, location.as_ref());
+                    if !job_closed {
+                        if event["type"] == "rejected"
+                            && event["before_send"] == true
+                            && event_environment_matches(&event, location.as_ref())
+                        {
+                            if let Some(observer) = observation.as_mut() {
+                                observer.source(&event);
+                                observer.tui_diagnostic(&event);
+                            }
+                            if let Some(report) = event["tui_diagnostic"].as_object() {
+                                tracing::warn!(
+                                    account_id = account.id,
+                                    attempt_id = %attempt_id,
+                                    code = event["code"].as_str().unwrap_or(""),
+                                    pre_write_stage = report.get("pre_write_stage").and_then(|v| v.as_str()).unwrap_or(""),
+                                    ready_ms = report.get("ready_ms").and_then(|v| v.as_u64()),
+                                    mcp_listed_ms = report.get("mcp_listed_ms").and_then(|v| v.as_u64()),
+                                    history_seed_ms = report.get("history_seed_ms").and_then(|v| v.as_u64()),
+                                    shadow_fork = report.get("shadow_fork").and_then(|v| v.as_str()).unwrap_or(""),
+                                    shadow_clone_ms = report.get("shadow_clone_ms").and_then(|v| v.as_u64()),
+                                    seed_ready_ms = report.get("seed_ready_ms").and_then(|v| v.as_u64()),
+                                    seed_mcp_listed_ms = report.get("seed_mcp_listed_ms").and_then(|v| v.as_u64()),
+                                    cli_process_state = report.get("cli_process_state").and_then(|v| v.as_str()).unwrap_or(""),
+                                    pty_pending_input_bytes = report.get("pty_pending_input_bytes").and_then(|v| v.as_u64()),
+                                    "AGY V2 写前阶段中止诊断"
+                                );
+                            }
+                        }
+                        if let Some(observer) = observation.as_mut() {
+                            observer.tui_diagnostic(&event);
+                        }
+                    }
+                    maybe_disable_agy_account(
+                        &account_service,
+                        &event,
+                        &attempt_id,
+                        account.id,
+                        location.as_ref(),
+                        snapshot.credential_generation,
+                    )
+                    .await;
+                    if first_output_timed_out
+                        && !output.first_output_ready
+                        && event["type"] == "native_event"
                         && event["request_id"] == attempt_id
                         && event["account_id"].as_i64() == Some(account.id)
-                        && event_environment_matches(&event, location.as_ref())))
-                && let Some(observer) = observation.as_mut()
-            {
-                observer.source(&event);
-                if event["event"]["type"] == "cancelled" {
-                    observer.tui_execution_identity(&event, None);
+                        && tui_adapter_revision(&event).is_some()
+                        && event["credential_generation"].as_i64() == Some(snapshot.credential_generation)
+                        && event_environment_matches(&event, location.as_ref())
+                        && let Some(observer) = observation.as_mut()
+                    {
+                        let native = &event["event"];
+                        let deliverable = match native["type"].as_str() {
+                            Some("gemini_response") => decode_native_frame(native)
+                                .is_ok_and(|(frame, _)| response_ready(&frame, protocol)),
+                            Some("tool_start")
+                                if streaming && matches!(protocol, ResponseProtocol::Messages) =>
+                            {
+                                tui_tool_owner(&event, location.as_ref(), snapshot.credential_generation)
+                                    .is_some()
+                                    && ["id", "name"].iter().all(|&key| {
+                                        native["call"][key]
+                                            .as_str()
+                                            .is_some_and(|value| !value.is_empty())
+                                    })
+                            }
+                            _ => false,
+                        };
+                        if deliverable {
+                            observer.agy_tui_progress("late_output");
+                        }
+                    }
+                    // 下游可能先于已提交作业的回执断开。只用原作业回执补写执行身份，保留取消时刻。
+                    if downstream_closed
+                        && (job_closed
+                            || (event["type"] == "native_event"
+                                && event["request_id"] == attempt_id
+                                && event["account_id"].as_i64() == Some(account.id)
+                                && event_environment_matches(&event, location.as_ref())))
+                        && let Some(observer) = observation.as_mut()
+                    {
+                        observer.source(&event);
+                        if event["event"]["type"] == "cancelled" {
+                            observer.tui_execution_identity(&event, None);
+                        }
+                    }
+                    if job_closed {
+                        if let Some(observer) = observation.as_mut() {
+                            observer.source(&event);
+                            observer.tui_diagnostic(&event);
+                            observer.finalized(event["status"].as_str().unwrap_or("error"));
+                        }
+                        finalized = true;
+                        tui_tool_history_ready =
+                            tui_recovery_exit(&event, snapshot.credential_generation, previous_tui_tool);
+                        if (!cutting_over || parking_for_update) && completed {
+                            confirmed_history = history_closure
+                                .take()
+                                .filter(|closure| closure.confirmed(&event, &attempt_id));
+                        }
+                        break;
+                    }
                 }
             }
-            if job_closed {
-                if let Some(observer) = observation.as_mut() {
-                    observer.source(&event);
-                    observer.tui_diagnostic(&event);
-                    observer.finalized(event["status"].as_str().unwrap_or("error"));
+        }
+        // 原私有事件流已提前 EOF（含升级排空取消途中 EOF）或在收口等待途中中断，经既有 `/internal/agy/cancel` 短步长对账取回终态。
+        if !finalized && Instant::now() < reader.deadline {
+            if let Some(replay) = &output.replay {
+                replay.mark_closing();
+            }
+            if let Some(proof) = transport
+                .reconcile_agy_closure(&attempt_id, token_id, reader.deadline, text_timeout)
+                .await
+            {
+                maybe_disable_agy_account(
+                    &account_service,
+                    &proof.event,
+                    &attempt_id,
+                    account.id,
+                    location.as_ref(),
+                    snapshot.credential_generation,
+                )
+                .await;
+                if job_close_matches(&proof.event, &attempt_id, account.id, location.as_ref()) {
+                    // 热续轮在收到 tool_results_delivered 前断流时，凭发送器保留的已核验送达事件补齐送达证明。
+                    if !tui_results_delivered
+                        && let Some(delivery) = proof.tool_delivery_event.as_ref()
+                        && let Some(previous) = previous_tui_tool
+                        && tui_tool_delivery_matches(
+                            delivery,
+                            previous,
+                            location.as_ref(),
+                            snapshot.credential_generation,
+                        )
+                    {
+                        tui_results_delivered = true;
+                        if let Some(replay) = output.replay.as_ref() {
+                            replay.mark_tool_results_delivered(&attempt_id);
+                        }
+                        if let Some(observer) = observation.as_mut() {
+                            observer.agy_tui_progress("tool_results_delivered");
+                        }
+                    }
+                    if let Some(observer) = observation.as_mut() {
+                        observer.source(&proof.event);
+                        observer.tui_diagnostic(&proof.event);
+                        observer.finalized(proof.event["status"].as_str().unwrap_or("error"));
+                    }
+                    finalized = true;
+                    tui_tool_history_ready = tui_recovery_exit(
+                        &proof.event,
+                        snapshot.credential_generation,
+                        previous_tui_tool,
+                    );
+                    tui_cancelled_finalized = tui_cancelled_exit(
+                        &proof.event,
+                        snapshot.credential_generation,
+                        previous_tui_tool.filter(|_| !history_fork),
+                    );
+                    if (!cutting_over || parking_for_update) && completed {
+                        confirmed_history = history_closure
+                            .take()
+                            .filter(|closure| closure.confirmed(&proof.event, &attempt_id));
+                    }
                 }
-                finalized = true;
-                tui_tool_history_ready =
-                    tui_recovery_exit(&event, snapshot.credential_generation, previous_tui_tool);
-                if (!cutting_over || parking_for_update) && completed {
-                    confirmed_history = history_closure
-                        .take()
-                        .filter(|closure| closure.confirmed(&event, &attempt_id));
-                }
-                break;
             }
         }
     }
@@ -2054,8 +2163,13 @@ pub(super) async fn drive(
             // V1 与 Gemini 沿原有单次恢复额度。
             let spent = !claim.receipt.scope.starts_with("tui:")
                 && (claim.receipt.recovered || claim.receipt.phase == "retry");
-            // 旧批次及可见帧归原尝试。收口后才允许使用已核对的完整历史重新认领。
-            let recoverable = finalized && !spent && published_batch.is_none();
+            // 旧批次及可见帧归原尝试。已交付可见帧后发生私有流中断时严禁转入 orphaned/retry 重复生成。
+            let partial_visible_stream_break =
+                stream_ended && (output.first_output_ready || forwarded > 0);
+            let recoverable = finalized
+                && !spent
+                && published_batch.is_none()
+                && !partial_visible_stream_break;
             let tui_transient = transient
                 || first_output_timed_out
                 || generation_timed_out

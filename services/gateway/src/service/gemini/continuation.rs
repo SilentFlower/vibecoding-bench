@@ -144,6 +144,7 @@ pub(super) struct ContinuationClaim {
     pub(super) followup_system: Option<ClientSystemInput>,
     pub(super) history_only: bool,
     pub(super) independent_history: bool,
+    pub(super) history_fork_detail: Option<HistoryForkDiagnostic>,
     pub(super) settled: bool,
     pub(super) configured_mode: AgyToolContinuationMode,
     pub(super) mode: AgyToolContinuationMode,

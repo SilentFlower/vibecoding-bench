@@ -63,7 +63,7 @@ use crate::model::account::{
     Account, AccountPromptPlacement, AccountStatus, AgyClientExtensions, AgyProgressPrompt,
 };
 use crate::model::api_token::{ApiToken, ApiTokenStatus};
-use crate::model::request_diagnostics::{ExecutionLocation, RequestLogMode};
+use crate::model::request_diagnostics::{ExecutionLocation, HistoryForkDiagnostic, RequestLogMode};
 use crate::service::account::{
     AGY_ELIGIBILITY_ERROR_MESSAGE, AGY_INELIGIBLE_ERROR_MESSAGE, AGY_TOS_DISABLED_ERROR_MESSAGE,
     AccountService, AccountSlotPermit, AgyRefreshReason, AgySelectionRequest, CredentialActivity,

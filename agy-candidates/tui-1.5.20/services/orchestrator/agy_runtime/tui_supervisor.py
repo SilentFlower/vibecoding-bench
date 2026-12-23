@@ -1342,6 +1342,12 @@ class TuiSupervisor:
                     value['history_origin'] = scope
             single_turn_full_key = None
             single_turn_guard_keys = None
+            single_turn_messages = bool(
+                checkpoint_scope and value['messages_history'] and not history
+                and not followup and not cold_receipt and original is None
+            )
+            tools_scope = _digest([scope, 'tools', value['model']]) if single_turn_messages else None
+            model_scope = _digest([scope, 'model', value['model']]) if single_turn_messages else None
             if checkpoint_scope and not history:
                 # 单轮无历史请求在持锁路径仅计算一次完整输入摘要，供公开会话防重指针核对与停放隔离复用。
                 single_turn_full_key = _history_key(body['contents'])
@@ -1351,11 +1357,16 @@ class TuiSupervisor:
                     *(['recovery-' + value['plain_input_key']] if value['plain_input_key'] is not None else ()),
                 )
                 self._guard_parked_new_dialogue(scope, single_turn_full_key, single_turn_guard_keys)
-            if side_candidate and any(
-                    job.scope == scope and job.side_query and _same_side_query_input(value, job.value)
+            if single_turn_messages and any(
+                    job.scope == scope and _same_side_query_input(value, job.value)
                     for job in self.jobs.values()):
-                # 临时工作区不占会话锁，同一公开会话的在途侧路仍保留同文互斥。
+                # 公开会话下主工作区、工具隔离工作区与临时侧路统一保持同文互斥，防止变更工具声明绕过防重。
                 raise InputError('agy_tui_session_busy')
+            if single_turn_messages and checkpoint_scope == scope:
+                # 反向核对同模型工具隔离工作区的防重回执与崩溃遗留 active 状态。
+                self._guard_cross_workspace_single_turn(
+                    tools_scope, value, single_turn_full_key, single_turn_guard_keys,
+                )
             if checkpoint_scope in self.attached:
                 prior = [job for job in self.jobs.values() if job.checkpoint_scope == checkpoint_scope]
                 # 并行的 Messages 网页摘要可以共用模型和系统词，按各笔正文区分独立输入。
@@ -1367,6 +1378,24 @@ class TuiSupervisor:
                     # 独立请求使用临时工作区，原作业保留会话占用和工具回填。
                     _guard_prompt_receipts(self.sessions / checkpoint_scope, single_turn_guard_keys)
                     checkpoint_scope, auxiliary = None, 'side_query'
+                elif (single_turn_messages and not side_candidate and checkpoint_scope == scope and prior
+                        and all(not job.has_prior_history and not job.calls
+                                and not job.value.get('tool_definitions')
+                                and not _same_side_query_input(value, job.value)
+                                for job in prior)):
+                    # 主作用域仅被先到的无工具单轮侧路占用时，带工具主首轮迁至专属工具工作区并行启动，
+                    # 避免首轮连环 409 与后续 mcp_upgrade 污染，第 2 轮起经 history-workspaces 自动回接热进程。
+                    self._guard_cross_workspace_single_turn(
+                        scope, value, single_turn_full_key, single_turn_guard_keys,
+                    )
+                    # 同步核对同模型专属工作区，防止切模型失败留下的 unresolved/active 被工具工作区绕过。
+                    self._guard_cross_workspace_single_turn(
+                        model_scope, value, single_turn_full_key, single_turn_guard_keys,
+                    )
+                    if tools_scope in self.attached or model_scope in self.attached:
+                        raise InputError('agy_tui_session_busy')
+                    checkpoint_scope = tools_scope
+                    value['history_origin'] = scope
                 elif value['can_fork_plain_input'] and prior and all(
                         job.value['plain_input_key'] != value['plain_input_key'] for job in prior):
                     # 已登记的原作业保留占用。待重放的旧输入仍按原会话回执拦截。
@@ -1408,6 +1437,27 @@ class TuiSupervisor:
                         previous = upgrade[1]
                         chosen = (previous, *chosen[1:])
             uncertain_attempt = previous.pop('uncertain_attempt', None)
+            if (shadow_fork is None and single_turn_messages and not side_candidate
+                    and checkpoint_scope == scope and chosen[4] is None
+                    and previous.get('phase') == 'ready' and not uncertain_attempt
+                    and 'timed_out_input' not in previous
+                    and self._ready_without_mcp(checkpoint_scope, previous)):
+                # 主作用域已被先前的无工具单轮写为 ready(inherit_mcp=False)；无历史带工具 Messages 新首轮
+                # 迁至工具专属工作区独立起势，避免经 mcp_upgrade 把无关侧路历史注入主对话。
+                self._guard_cross_workspace_single_turn(
+                    scope, value, single_turn_full_key, single_turn_guard_keys,
+                )
+                self._guard_cross_workspace_single_turn(
+                    model_scope, value, single_turn_full_key, single_turn_guard_keys,
+                )
+                if tools_scope in self.attached or model_scope in self.attached:
+                    raise InputError('agy_tui_session_busy')
+                checkpoint_scope = tools_scope
+                value['history_origin'] = scope
+                chosen = self._choose(checkpoint_scope, value, history, verified_history=verified_history,
+                                      side_candidate=False)
+                previous = chosen[0] or {}
+                uncertain_attempt = previous.pop('uncertain_attempt', None)
             cold_followup = verified_history and (chosen[0] is None or uncertain_attempt is not None)
             parked = previous.get('parked_tool')
             parked_side_query = side_candidate and 'parked_tool' in previous
@@ -2147,6 +2197,56 @@ class TuiSupervisor:
             model = value.get('model')
             route_key = _digest(['model', model, key]) if isinstance(model, str) and model else key
             atomic_json(routes / (route_key + '.json'), {'scope': scope})
+
+    def _ready_without_mcp(self, target_scope, previous):
+        """判断已就绪检查点是否明确冻结为无工具模式（inherit_mcp=False）。
+        @param target_scope 目标工作区散列。
+        @param previous 已读取的 session.json 字典。
+        @return 明确确认无 MCP 工具能力时返回 True。
+        """
+        inherit_mcp = previous.get('inherit_mcp')
+        if type(inherit_mcp) is not bool and target_scope not in getattr(self, 'shadow_attached', ()):
+            folder = self.sessions / target_scope
+            workspace = previous.get('workspace')
+            home = (folder / 'workspaces' / workspace if workspace else folder) / 'home'
+            inherit_mcp = tui_caller_tools.session_mcp_capability(
+                home, previous.get('session'), previous.get('step'), interactive.AGENT_NAME,
+            )
+        return inherit_mcp is False
+
+    def _guard_cross_workspace_single_turn(self, target_scope, value, full_key, guard_keys):
+        """核对跨工作区的防重回执、超时输入与崩溃遗留 active 状态，防止切分无工具工作区后经变更工具声明绕过防重。
+        @param target_scope 待核对的对向工作区散列。
+        @param value 当前单轮提交载荷。
+        @param full_key 本轮完整入站内容摘要。
+        @param guard_keys 本轮提示、完整内容及恢复防重键集合。
+        @return 无；命中防重回执、档案损坏或同文未决状态时抛出对应 InputError。
+        """
+        folder = self.sessions / target_scope
+        _guard_prompt_receipts(folder, guard_keys)
+        try:
+            saved = read_private(folder / 'session.json')
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            raise InputError('agy_tui_session_uncertain') from None
+        if not isinstance(saved, dict):
+            raise InputError('agy_tui_session_uncertain')
+        timed_out = saved.get('timed_out_input')
+        if isinstance(timed_out, dict) and timed_out.get('key') == full_key:
+            raise InputError('agy_tui_session_uncertain')
+        if saved.get('phase') == 'active':
+            # 正在执行的异文作业允许跨工作区并行（同文已由公开 scope 级在途互斥拦截）；
+            # 若无在途占用，则属于崩溃遗留的未决 active 状态，匹配同文或无法区分正文时必须阻断。
+            if target_scope in self.attached:
+                return
+            saved_prompt = saved.get('prompt_sha256')
+            if (saved_prompt in guard_keys
+                    or (value['plain_input_key'] is not None
+                        and saved.get('plain_input_key') == value['plain_input_key'])
+                    or not isinstance(saved_prompt, str)
+                    or not SESSION_KEY.fullmatch(saved_prompt)):
+                raise InputError('agy_tui_session_uncertain')
 
     def _guard_workspace_replay(self, target_scope, guard_keys):
         """核对目标工作区的在途占用、取消/未决回执及活动状态，防止跨工作区重复提交。

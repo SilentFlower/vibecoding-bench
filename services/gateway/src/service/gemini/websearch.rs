@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::future::{Future, pending};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -10,22 +10,100 @@ use axum::response::{IntoResponse, Response};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{
-    Admission, EventReader, GeminiService, PreparedTransport, agy_input_rejection, messages,
+    AGY_JOB_CLOSE_LIMIT, Admission, EventReader, GeminiService, PreparedTransport,
+    agy_input_rejection, job_close_matches, messages,
 };
 use crate::error::AppError;
 use crate::model::account::Account;
 use crate::model::api_token::ApiToken;
+use crate::model::request_diagnostics::ExecutionLocation;
 use crate::service::diagnostics;
 use crate::service::system_update::InferenceCutover;
 
 pub(super) const SEARCH_TOOL: &str = "web_search_20250305";
 const CLAUDE_QUERY_PREFIX: &str = "Perform a web search for the query: ";
 const GOOGLE_GROUNDING_REDIRECT_HOST: &str = "vertexaisearch.cloud.google.com";
+
+/// 客户端中途断开后用于无锁终态对账并释放搜索占位的受控上下文。
+pub(super) struct SearchCancelContext {
+    pub receipts: Weak<Mutex<Receipts>>,
+    pub transport: Arc<PreparedTransport>,
+    pub token_id: i64,
+    pub account_id: i64,
+    pub location: Option<ExecutionLocation>,
+}
+
+/// 守卫单次搜索提交的防重占位：一旦进入实际发送阶段（即使尚未收到 HTTP 响应头，发送器也可能已写入监督器），
+/// Drop 绝不直接同步清占位；仅在未观察到 `search_result` 时异步复用发送器终态对账，
+/// 确认非成功终态且未发出 `search_result` 后才清除占位，杜绝已成功搜索被重复执行。
+struct SearchDropGuard<'a> {
+    receipts: Option<&'a mut Receipts>,
+    query: String,
+    request_id: String,
+    deadline: Instant,
+    cancel_context: Option<SearchCancelContext>,
+    inserted: bool,
+    accepted: bool,
+    result_observed: bool,
+    armed: bool,
+}
+
+impl Drop for SearchDropGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed || !self.inserted {
+            return;
+        }
+        if self.result_observed {
+            // 已观察到 search_result 但尚未收到 job_finalized 时，保留防重占位杜绝重复执行。
+            return;
+        }
+        let Some(ctx) = self.cancel_context.take() else {
+            return;
+        };
+        let Ok(handle) = Handle::try_current() else {
+            return;
+        };
+        let close_deadline = self.deadline.min(Instant::now() + AGY_JOB_CLOSE_LIMIT);
+        let request_id = self.request_id.clone();
+        let query = self.query.clone();
+        handle.spawn(async move {
+            let Some(proof) = ctx
+                .transport
+                .reconcile_agy_closure(&request_id, ctx.token_id, close_deadline, false)
+                .await
+            else {
+                return;
+            };
+            // 仅在发送器确认非成功终态且从未发出 search_result、且请求/账号/环境归属严格匹配时才清除占位。
+            let confirmed_non_completed = !proof.search_result_emitted
+                && job_close_matches(
+                    &proof.event,
+                    &request_id,
+                    ctx.account_id,
+                    ctx.location.as_ref(),
+                )
+                && matches!(
+                    proof.event["status"].as_str(),
+                    Some("error" | "failed" | "cancelled")
+                );
+            if !confirmed_non_completed {
+                return;
+            }
+            if let Some(receipts) = ctx.receipts.upgrade() {
+                let mut guard = receipts.lock().await;
+                if matches!(guard.get(&query), Some(None)) {
+                    guard.remove(&query);
+                }
+            }
+        });
+    }
+}
 
 /// 从单工具 Messages 请求取得搜索参数。
 pub(super) struct SearchRequest {
@@ -122,19 +200,30 @@ impl SearchRequest {
     }
 
     /// 提交一次搜索并收口同原工具查询的重读状态。
-    /// @param receipts 已串行锁定的原工具轮回执。@param closing 推理切流订阅。
-    /// @param request_id 私有提交 ID。@param account_id 冻结账号。@param deadline 原截止。
-    /// @param send 取得发送器响应的提交。@return 已核验回执或公开错误。
+    /// @param receipts 已串行锁定的原工具轮回执。@param cancel_context 客户端中途取消后的终态对账上下文。
+    /// @param closing 推理切流订阅。@param request_id 私有提交 ID。@param account_id 冻结账号。
+    /// @param deadline 原截止。@param send 取得发送器响应的提交。@return 已核验回执或公开错误。
     pub(super) async fn submit(
         &self,
-        mut receipts: Option<&mut Receipts>,
+        receipts: Option<&mut Receipts>,
+        cancel_context: Option<SearchCancelContext>,
         mut closing: Option<InferenceCutover>,
         request_id: &str,
         account_id: i64,
         deadline: Instant,
         send: impl Future<Output = Result<reqwest::Response, AppError>>,
     ) -> Result<SearchReceipt, AppError> {
-        let mut accepted = false;
+        let mut guard = SearchDropGuard {
+            receipts,
+            query: self.query.clone(),
+            request_id: request_id.to_owned(),
+            deadline,
+            cancel_context,
+            inserted: false,
+            accepted: false,
+            result_observed: false,
+            armed: true,
+        };
         let result = tokio::select! {
             biased;
             _ = async {
@@ -145,28 +234,37 @@ impl SearchRequest {
             } => {
                 let error = cutover_error();
                 // 发送器已受理时保留防重占位，防止切流后重复执行原查询。
-                Err(if accepted {
+                Err(if guard.accepted {
                     SearchFailure::KeepReceipt(error)
                 } else {
                     SearchFailure::ClearReceipt(error)
                 })
             },
             result = async {
-                if let Some(receipts) = receipts.as_deref_mut() {
-                    // 调用方断开时提交结果可能未知。保留占位以阻止同一原工具查询重复执行。
+                if let Some(receipts) = guard.receipts.as_deref_mut() {
+                    // 调用方断开时先登记占位；Drop 守卫依据受理状态与对账结果决定是否释放。
                     receipts.insert(self.query.clone(), None);
+                    guard.inserted = true;
                 }
                 let response = send.await.map_err(|error| {
                     diagnostics::error_stage("agy_search_transport");
                     SearchFailure::ClearReceipt(error)
                 })?;
-                accepted = response.status().is_success();
-                read_receipt(response, request_id, account_id, deadline).await
+                guard.accepted = response.status().is_success();
+                read_receipt(
+                    response,
+                    request_id,
+                    account_id,
+                    deadline,
+                    &mut guard.result_observed,
+                )
+                .await
             } => result,
         };
+        guard.armed = false;
         match result {
             Ok(receipt) => {
-                if let Some(receipts) = receipts.as_deref_mut() {
+                if let Some(receipts) = guard.receipts.as_deref_mut() {
                     receipts.insert(self.query.clone(), Some(receipt.clone()));
                 }
                 diagnostics::error_stage("agy_web_search");
@@ -174,7 +272,7 @@ impl SearchRequest {
                 Ok(receipt)
             }
             Err(SearchFailure::ClearReceipt(error)) => {
-                if let Some(receipts) = receipts.as_deref_mut() {
+                if let Some(receipts) = guard.receipts.as_deref_mut() {
                     receipts.remove(&self.query);
                 }
                 Err(error)
@@ -309,12 +407,14 @@ pub(super) fn cutover_error() -> AppError {
 }
 
 /// 仅在发送器回收搜索作业后使用结果。@param response 受信私有流。@param request_id 本次提交 ID。
-/// @param account_id 选中的账号。@param deadline 原截止。@return 已核验的回执或含重读状态的失败。
+/// @param account_id 选中的账号。@param deadline 原截止。@param result_observed 是否已观察到搜索结果事件。
+/// @return 已核验的回执或含重读状态的失败。
 async fn read_receipt(
     response: reqwest::Response,
     request_id: &str,
     account_id: i64,
     deadline: Instant,
+    result_observed: &mut bool,
 ) -> Result<SearchReceipt, SearchFailure> {
     let status = response.status();
     if !status.is_success() {
@@ -349,16 +449,25 @@ async fn read_receipt(
             return Err(unverified("AGY WebSearch 回执归属不符"));
         }
         match event["type"].as_str() {
-            Some("search_result") if result.is_none() => result = Some(event["result"].take()),
+            Some("search_result") if result.is_none() => {
+                *result_observed = true;
+                result = Some(event["result"].take());
+            }
             Some("search_result") => return Err(unverified("AGY WebSearch 收到重复结果")),
             Some("job_finalized") => {
                 diagnostics::error_stage("agy_search_finalized");
-                if event["status"] != "completed" {
-                    return Err(unverified("AGY WebSearch 原作业未成功完成"));
-                }
-                return result
-                    .and_then(|value| serde_json::from_value::<SearchReceipt>(value).ok())
-                    .ok_or_else(|| unverified("AGY WebSearch 缺少可核验的成功回执"));
+                return match event["status"].as_str() {
+                    Some("completed") => result
+                        .and_then(|value| serde_json::from_value::<SearchReceipt>(value).ok())
+                        .ok_or_else(|| unverified("AGY WebSearch 缺少可核验的成功回执")),
+                    // 监督器明确确认非成功终态且未产出任何结果时，释放原轮占位允许同查询重试（仍返回 502）。
+                    Some("error" | "failed" | "cancelled") if result.is_none() => {
+                        Err(SearchFailure::ClearReceipt(AppError::BadGateway(
+                            "AGY WebSearch 原作业未成功完成".into(),
+                        )))
+                    }
+                    _ => Err(unverified("AGY WebSearch 原作业未成功完成")),
+                };
             }
             Some("rejected") => {
                 diagnostics::error_stage("agy_search_rejected");
@@ -624,6 +733,7 @@ mod tests {
                 .submit(
                     Some(&mut receipts),
                     None,
+                    None,
                     REQUEST_ID,
                     ACCOUNT_ID,
                     Instant::now() + Duration::from_secs(1),
@@ -644,6 +754,7 @@ mod tests {
         let receipt = search
             .submit(
                 Some(&mut receipts),
+                None,
                 None,
                 REQUEST_ID,
                 ACCOUNT_ID,
@@ -686,7 +797,7 @@ mod tests {
         assert_eq!(delta["usage"]["server_tool_use"]["web_search_requests"], 1);
     }
 
-    /// 核对失败终态的防重占位，以及成功回执投影为空时的用量。@return 无。
+    /// 核对确认非成功终态释放占位、未知或异常终态保留防重占位，以及成功回执投影为空时的用量。@return 无。
     #[tokio::test]
     async fn only_verified_completed_jobs_produce_a_billable_response() {
         let search = request();
@@ -695,6 +806,7 @@ mod tests {
             let upstream = ndjson(&[search_result(sources), completed.clone()]);
             let receipt = search
                 .submit(
+                    None,
                     None,
                     None,
                     REQUEST_ID,
@@ -713,31 +825,78 @@ mod tests {
             assert_eq!(body["usage"]["server_tool_use"]["web_search_requests"], 1);
         }
 
-        let disconnect =
-            reqwest::Body::wrap_stream(stream::iter([Err::<Bytes, _>(IoError::other("合成断流"))]));
-        let stalled = reqwest::Body::wrap_stream(stream::pending::<Result<Bytes, IoError>>());
-        let mut wrong_account = search_result(json!([]));
-        wrong_account["account_id"] = json!(ACCOUNT_ID + 1);
-        let cases = [
+        // 监督器明确确认非成功终态且未产出任何 search_result：仍返回 502（绝不按 200 计费），同时释放占位允许同轮重试。
+        let clearable_cases = [
             ndjson(&[event("job_finalized", json!({"status":"failed"}))]),
             ndjson(&[
                 event("error", json!({"code":"search_result_unavailable"})),
                 event("job_finalized", json!({"status":"error"})),
             ]),
             ndjson(&[event("job_finalized", json!({"status":"cancelled"}))]),
+        ];
+        for upstream in clearable_cases {
+            let mut receipts = Receipts::new();
+            let error = search
+                .submit(
+                    Some(&mut receipts),
+                    None,
+                    None,
+                    REQUEST_ID,
+                    ACCOUNT_ID,
+                    Instant::now() + Duration::from_millis(50),
+                    ready(Ok(upstream)),
+                )
+                .await
+                .err()
+                .expect("确认非成功终态仍应返回 HTTP 错误");
+            assert_eq!(
+                messages::error_response(error).status(),
+                StatusCode::BAD_GATEWAY
+            );
+            assert!(receipts.is_empty(), "确认无结果非成功终态应释放 None 占位");
+            let retried = search
+                .submit(
+                    Some(&mut receipts),
+                    None,
+                    None,
+                    REQUEST_ID,
+                    ACCOUNT_ID,
+                    Instant::now() + Duration::from_secs(1),
+                    ready(Ok(ndjson(&[
+                        search_result(json!([{"url":SOURCE,"title":"重试成功"}])),
+                        completed.clone(),
+                    ]))),
+                )
+                .await
+                .expect("释放占位后同查询重试应成功");
+            assert_eq!(retried.sources.len(), 1);
+        }
+
+        // 未知终态、协议异常或已产出结果却未正常收口：返回 502 且严格保留 None 防重占位。
+        let disconnect =
+            reqwest::Body::wrap_stream(stream::iter([Err::<Bytes, _>(IoError::other("合成断流"))]));
+        let stalled = reqwest::Body::wrap_stream(stream::pending::<Result<Bytes, IoError>>());
+        let mut wrong_account = search_result(json!([]));
+        wrong_account["account_id"] = json!(ACCOUNT_ID + 1);
+        let keep_cases = [
             ndjson(&[completed.clone()]),
             ndjson(&[search_result(json!(null)), completed.clone()]),
+            ndjson(&[
+                search_result(json!([])),
+                event("job_finalized", json!({"status":"error"})),
+            ]),
             ndjson(&[wrong_account, completed]),
             ndjson(&[search_result(json!([]))]),
             upstream(StatusCode::OK, "无效事件\n"),
             upstream(StatusCode::OK, disconnect),
             upstream(StatusCode::OK, stalled),
         ];
-        for upstream in cases {
+        for upstream in keep_cases {
             let mut receipts = Receipts::new();
             let error = search
                 .submit(
                     Some(&mut receipts),
+                    None,
                     None,
                     REQUEST_ID,
                     ACCOUNT_ID,
@@ -764,6 +923,7 @@ mod tests {
             let (sender, signal) = watch::channel(None);
             let mut submitted = Box::pin(search.submit(
                 Some(&mut receipts),
+                None,
                 Some(InferenceCutover::new(signal)),
                 REQUEST_ID,
                 ACCOUNT_ID,
@@ -829,6 +989,7 @@ mod tests {
             .submit(
                 None,
                 None,
+                None,
                 REQUEST_ID,
                 ACCOUNT_ID,
                 Instant::now() + Duration::from_secs(1),
@@ -891,6 +1052,7 @@ mod tests {
             .submit(
                 None,
                 None,
+                None,
                 REQUEST_ID,
                 ACCOUNT_ID,
                 Instant::now() + Duration::from_secs(1),
@@ -926,6 +1088,7 @@ mod tests {
                 .submit(
                     None,
                     None,
+                    None,
                     REQUEST_ID,
                     ACCOUNT_ID,
                     Instant::now() + Duration::from_secs(1),
@@ -946,6 +1109,425 @@ mod tests {
             )
             .unwrap();
             assert_eq!(blank_body["content"].as_array().unwrap().len(), 2);
+        }
+    }
+
+    /// 核对客户端断开（Drop）三态防重：未受理立即清占位；已受理未见结果经终态对账确认非成功且未出结果后清占位；
+    /// 已观察到 search_result 或对账确认已出结果/已完成/旧发送器 204 时严格保留占位防重复执行。@return 无。
+    #[tokio::test]
+    async fn client_drop_three_state_reconciliation_protects_emitted_results_and_clears_confirmed_cancel() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use axum::Router;
+        use axum::http::HeaderMap;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use futures_util::StreamExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex;
+        use tokio::time::sleep;
+
+        use super::SearchCancelContext;
+        use crate::model::request_diagnostics::ExecutionLocation;
+        use crate::service::runtime_transport::PreparedTransport;
+
+        let search = request();
+
+        // 1. P0-3：服务端已收到搜索请求但延迟返回 HTTP 响应头期间客户端 Drop -> 绝不直接同步清占位；
+        //    对账确认 completed/search_result_emitted=true 时严守占位防重投，确认 cancelled 且未出结果时才释放占位。
+        async fn start_delayed_header_server(
+            reconcile_status: StatusCode,
+            reconcile_body: Value,
+        ) -> (String, Arc<AtomicUsize>, Arc<tokio::sync::Notify>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let received = Arc::new(tokio::sync::Notify::new());
+            let app = Router::new()
+                .route(
+                    "/internal/agy/search",
+                    post({
+                        let received = received.clone();
+                        move || {
+                            let received = received.clone();
+                            async move {
+                                received.notify_waiters();
+                                pending::<StatusCode>().await
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/internal/agy/cancel",
+                    post({
+                        let calls = calls.clone();
+                        let reconcile_body = reconcile_body.clone();
+                        move || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            let reconcile_body = reconcile_body.clone();
+                            async move {
+                                if reconcile_status == StatusCode::NO_CONTENT {
+                                    reconcile_status.into_response()
+                                } else {
+                                    (reconcile_status, axum::Json(reconcile_body)).into_response()
+                                }
+                            }
+                        }
+                    }),
+                );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://{addr}"), calls, received)
+        }
+
+        let env_id = "env-search-drop".to_owned();
+        let location = ExecutionLocation {
+            node_key: "synthetic".into(),
+            environment_id: env_id.clone(),
+            generation: 3,
+            assignment_revision: None,
+        };
+
+        for (expect_cleared, reconcile_body) in [
+            (
+                false,
+                json!({
+                    "state": "finalized",
+                    "event": {
+                        "type": "job_finalized",
+                        "request_id": REQUEST_ID,
+                        "account_id": ACCOUNT_ID,
+                        "environment_id": env_id,
+                        "environment_generation": 3,
+                        "status": "completed"
+                    },
+                    "search_result_emitted": true
+                }),
+            ),
+            (
+                true,
+                json!({
+                    "state": "finalized",
+                    "event": {
+                        "type": "job_finalized",
+                        "request_id": REQUEST_ID,
+                        "account_id": ACCOUNT_ID,
+                        "environment_id": env_id,
+                        "environment_generation": 3,
+                        "status": "cancelled"
+                    },
+                    "search_result_emitted": false
+                }),
+            ),
+        ] {
+            let (endpoint, calls, received) =
+                start_delayed_header_server(StatusCode::OK, reconcile_body).await;
+            let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+                ACCOUNT_ID,
+                endpoint.clone(),
+                env_id.clone(),
+                3,
+                false,
+            ));
+            let shared = Arc::new(Mutex::new(Receipts::new()));
+            let client = reqwest::Client::new();
+            let send_fut = async {
+                client
+                    .post(format!("{endpoint}/internal/agy/search"))
+                    .send()
+                    .await
+                    .map_err(|_| crate::error::AppError::BadGateway("连接失败".into()))
+            };
+            {
+                let mut guard = shared.lock().await;
+                let ctx = SearchCancelContext {
+                    receipts: Arc::downgrade(&shared),
+                    transport: transport.clone(),
+                    token_id: 5,
+                    account_id: ACCOUNT_ID,
+                    location: Some(location.clone()),
+                };
+                let mut submitted = Box::pin(search.submit(
+                    Some(&mut guard),
+                    Some(ctx),
+                    None,
+                    REQUEST_ID,
+                    ACCOUNT_ID,
+                    Instant::now() + Duration::from_secs(3),
+                    send_fut,
+                ));
+                let arrived = received.notified();
+                tokio::pin!(arrived);
+                tokio::select! {
+                    _ = &mut submitted => panic!("延迟响应头服务端不应提前完成"),
+                    _ = &mut arrived => {}
+                }
+                drop(submitted);
+                assert!(
+                    matches!(guard.get(&search.query), Some(None)),
+                    "响应头前 Drop 绝不可同步直接删除占位"
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while calls.load(Ordering::SeqCst) == 0 {
+                    sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+            if expect_cleared {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !shared.lock().await.is_empty() {
+                        sleep(Duration::from_millis(15)).await;
+                    }
+                })
+                .await
+                .expect("响应头前 Drop 经对账确认取消且未出结果后应释放占位");
+            } else {
+                sleep(Duration::from_millis(60)).await;
+                assert!(
+                    matches!(shared.lock().await.get(&search.query), Some(None)),
+                    "响应头前 Drop 对账确认已完成时必须保留占位防重复执行"
+                );
+            }
+        }
+
+        // 2. 已受理且未见 search_result 时 Drop：后台经 /internal/agy/cancel 对账（先 202 后 200 cancelled + search_result_emitted=false）清除占位。
+        async fn start_cancel_server(
+            handler: impl Fn(usize, HeaderMap) -> (StatusCode, Value) + Send + Sync + 'static,
+        ) -> (String, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let handler = Arc::new(handler);
+            let app = Router::new().route(
+                "/internal/agy/cancel",
+                post({
+                    let calls = calls.clone();
+                    let handler = handler.clone();
+                    move |headers: HeaderMap| {
+                        let count = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let handler = handler.clone();
+                        async move {
+                            let (status, body) = handler(count, headers);
+                            if status == StatusCode::NO_CONTENT {
+                                status.into_response()
+                            } else {
+                                (status, axum::Json(body)).into_response()
+                            }
+                        }
+                    }
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://{addr}"), calls)
+        }
+
+        // 2a. 对账确认 cancelled 且 search_result_emitted=false -> 清除占位。
+        {
+            let env_for_srv = env_id.clone();
+            let (endpoint, calls) = start_cancel_server(move |attempt, headers| {
+                assert_eq!(
+                    headers
+                        .get("x-v3-agy-await-finalized")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("1")
+                );
+                if attempt == 1 {
+                    (StatusCode::ACCEPTED, json!({"state": "closing"}))
+                } else {
+                    (
+                        StatusCode::OK,
+                        json!({
+                            "state": "finalized",
+                            "event": {
+                                "type": "job_finalized",
+                                "request_id": REQUEST_ID,
+                                "account_id": ACCOUNT_ID,
+                                "environment_id": env_for_srv,
+                                "environment_generation": 3,
+                                "status": "cancelled"
+                            },
+                            "tool_delivery_event": null,
+                            "search_result_emitted": false
+                        }),
+                    )
+                }
+            })
+            .await;
+            let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+                ACCOUNT_ID,
+                endpoint,
+                env_id.clone(),
+                3,
+                false,
+            ));
+            let shared = Arc::new(Mutex::new(Receipts::new()));
+            {
+                let mut guard = shared.lock().await;
+                let ctx = SearchCancelContext {
+                    receipts: Arc::downgrade(&shared),
+                    transport: transport.clone(),
+                    token_id: 5,
+                    account_id: ACCOUNT_ID,
+                    location: Some(location.clone()),
+                };
+                let stalled = stream::pending::<Result<Bytes, IoError>>();
+                let mut submitted = Box::pin(search.submit(
+                    Some(&mut guard),
+                    Some(ctx),
+                    None,
+                    REQUEST_ID,
+                    ACCOUNT_ID,
+                    Instant::now() + Duration::from_secs(3),
+                    ready(Ok(upstream(
+                        StatusCode::OK,
+                        reqwest::Body::wrap_stream(stalled),
+                    ))),
+                ));
+                assert!(poll!(&mut submitted).is_pending());
+                drop(submitted);
+                // 同步 Drop 瞬间仍保留占位，待后台对账确认后再释放。
+                assert!(matches!(guard.get(&search.query), Some(None)));
+            }
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !shared.lock().await.is_empty() {
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("对账确认非成功且未出结果后应自动释放占位");
+            assert!(calls.load(Ordering::SeqCst) >= 2);
+        }
+
+        // 2b. 已观察到 search_result 但尚未收到 job_finalized 时 Drop -> 严禁清除占位（也不发无意义清理）。
+        {
+            let (endpoint, calls) = start_cancel_server(|_, _| {
+                (
+                    StatusCode::OK,
+                    json!({
+                        "state": "finalized",
+                        "event": {"type": "job_finalized", "request_id": REQUEST_ID, "account_id": ACCOUNT_ID,
+                                  "environment_id": "env-search-drop", "environment_generation": 3, "status": "cancelled"},
+                        "search_result_emitted": false
+                    }),
+                )
+            })
+            .await;
+            let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+                ACCOUNT_ID,
+                endpoint,
+                env_id.clone(),
+                3,
+                false,
+            ));
+            let shared = Arc::new(Mutex::new(Receipts::new()));
+            {
+                let mut guard = shared.lock().await;
+                let ctx = SearchCancelContext {
+                    receipts: Arc::downgrade(&shared),
+                    transport: transport.clone(),
+                    token_id: 5,
+                    account_id: ACCOUNT_ID,
+                    location: Some(location.clone()),
+                };
+                let first_chunk = format!(
+                    "{}\n",
+                    search_result(json!([{"url": SOURCE, "title": "已出结果"}]))
+                );
+                let partial_then_stall = stream::iter([Ok::<Bytes, IoError>(Bytes::from(first_chunk))])
+                    .chain(stream::pending());
+                let mut submitted = Box::pin(search.submit(
+                    Some(&mut guard),
+                    Some(ctx),
+                    None,
+                    REQUEST_ID,
+                    ACCOUNT_ID,
+                    Instant::now() + Duration::from_secs(3),
+                    ready(Ok(upstream(
+                        StatusCode::OK,
+                        reqwest::Body::wrap_stream(partial_then_stall),
+                    ))),
+                ));
+                assert!(poll!(&mut submitted).is_pending());
+                drop(submitted);
+            }
+            sleep(Duration::from_millis(80)).await;
+            assert!(
+                matches!(shared.lock().await.get(&search.query), Some(None)),
+                "已收到 search_result 的 Drop 必须保留 None 防重占位"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 2c. 远端对账回报 search_result_emitted=true 或旧发送器返回 204 -> 严格保留占位。
+        for (status, body) in [
+            (
+                StatusCode::OK,
+                json!({
+                    "state": "finalized",
+                    "event": {
+                        "type": "job_finalized",
+                        "request_id": REQUEST_ID,
+                        "account_id": ACCOUNT_ID,
+                        "environment_id": env_id,
+                        "environment_generation": 3,
+                        "status": "cancelled"
+                    },
+                    "search_result_emitted": true
+                }),
+            ),
+            (StatusCode::NO_CONTENT, Value::Null),
+        ] {
+            let (endpoint, calls) = start_cancel_server(move |_, _| (status, body.clone())).await;
+            let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+                ACCOUNT_ID,
+                endpoint,
+                env_id.clone(),
+                3,
+                false,
+            ));
+            let shared = Arc::new(Mutex::new(Receipts::new()));
+            {
+                let mut guard = shared.lock().await;
+                let ctx = SearchCancelContext {
+                    receipts: Arc::downgrade(&shared),
+                    transport: transport.clone(),
+                    token_id: 5,
+                    account_id: ACCOUNT_ID,
+                    location: Some(location.clone()),
+                };
+                let stalled = stream::pending::<Result<Bytes, IoError>>();
+                let mut submitted = Box::pin(search.submit(
+                    Some(&mut guard),
+                    Some(ctx),
+                    None,
+                    REQUEST_ID,
+                    ACCOUNT_ID,
+                    Instant::now() + Duration::from_secs(3),
+                    ready(Ok(upstream(
+                        StatusCode::OK,
+                        reqwest::Body::wrap_stream(stalled),
+                    ))),
+                ));
+                assert!(poll!(&mut submitted).is_pending());
+                drop(submitted);
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while calls.load(Ordering::SeqCst) == 0 {
+                    sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+            sleep(Duration::from_millis(60)).await;
+            assert!(
+                matches!(shared.lock().await.get(&search.query), Some(None)),
+                "对账确认已出结果或旧发送器 204 必须保留 None 占位"
+            );
         }
     }
 }

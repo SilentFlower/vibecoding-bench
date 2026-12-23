@@ -10,6 +10,7 @@ use sqlx::{AnyConnection, AnyPool, Row, any::AnyRow};
 
 use crate::error::AppError;
 use crate::model::account::AgyClientExtensions;
+use crate::model::request_diagnostics::HistoryForkDiagnostic;
 use crate::service::runtime_transport::now_ms;
 
 use super::replay::SortedJson;
@@ -65,6 +66,7 @@ pub(super) struct BatchKey {
     pub(super) followup: Option<FollowupKeys>,
     pub(super) text_history: bool,
     pub(super) history_fork: Option<AppError>,
+    pub(super) history_fork_detail: Option<HistoryForkDiagnostic>,
     legacy: Option<(String, String)>,
 }
 
@@ -156,6 +158,7 @@ impl BatchKey {
             followup: None,
             text_history: false,
             history_fork: None,
+            history_fork_detail: None,
             legacy,
         }
     }
@@ -231,6 +234,7 @@ impl BatchKey {
             }),
             text_history: false,
             history_fork: None,
+            history_fork_detail: None,
             legacy: None,
         }
     }
@@ -249,6 +253,7 @@ impl BatchKey {
             followup: None,
             text_history: true,
             history_fork: None,
+            history_fork_detail: None,
             legacy: None,
         }
     }
@@ -296,8 +301,16 @@ impl BatchKey {
             followup: None,
             text_history: false,
             history_fork: Some(fallback),
+            history_fork_detail: None,
             legacy: None,
         }
+    }
+
+    /// 为历史分叉键附加脱敏结构化触发诊断，不参与任何哈希主键计算。
+    /// @param detail 受控分叉诊断元数据。@return 携带诊断信息的键副本。
+    pub(super) fn with_history_fork_detail(mut self, detail: HistoryForkDiagnostic) -> Self {
+        self.history_fork_detail = Some(detail);
+        self
     }
 }
 

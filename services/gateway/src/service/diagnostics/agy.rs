@@ -10,7 +10,7 @@ use crate::model::account::{Account, normalize_agy_auto_compact};
 use crate::model::request_diagnostics::{
     AgyTuiDiagnostic, AttemptDiagnostic, DiagnosticContext, DiagnosticParameters,
     DiagnosticSessions, DiagnosticTokens, ExecutionLocation, GeminiDiagnosticUsage,
-    NativeRuntimeObservation, SystemPromptDiagnostic, ToolTurnDiagnostic,
+    HistoryForkDiagnostic, NativeRuntimeObservation, SystemPromptDiagnostic, ToolTurnDiagnostic,
 };
 use crate::service::agy_contract::{
     AgyModelId, AgySystemPromptPolicy, AgyToolContinuationMode, is_recognized_tui_source,
@@ -961,6 +961,16 @@ impl AgyAttemptTrace {
             context.tool_continuation_mode = Some(mode.as_str().into());
             context.tool_continuation_path = Some(if history { "history" } else { "claim" }.into());
             context.tool_continuation_reason = reason.map(str::to_owned);
+            self.publish();
+        }
+    }
+
+    /// 记录切入 `tui_history_fork` 时的脱敏结构化差异原因（仅首次写入生效）。
+    /// @param detail 受控分叉诊断元数据。@return 无返回值。
+    pub(crate) fn history_fork_detail(&mut self, detail: HistoryForkDiagnostic) {
+        let context = self.record.context.as_mut().expect("AGY固定上下文");
+        if context.history_fork_detail.is_none() {
+            context.history_fork_detail = Some(detail);
             self.publish();
         }
     }

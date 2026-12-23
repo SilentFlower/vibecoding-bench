@@ -15,7 +15,7 @@ triggers: [AGY V2兼容测试]
 | 已鉴权的 Messages 历史请求中扩展位置头重复、非正整数、未选原生默认或含 `systemInstruction` | 发送器返回 HTTP 400 |
 | 监督器收到非 Messages 的扩展位置、越界、行内位置为零、含工具结果或提醒分片格式错误 | `invalid_system_prompt_policy` |
 | 同会话的 Agent 正文失配、历史提醒失配 | 符合侧路形状的 Agent 正文失配使用临时工作区。其余分别用 `agy_tui_system_prompt_session_changed`、`agy_tui_system_reminder_history_mismatch` 拒绝 |
-| 同会话占用时向占用作业重发同文，同公开会话内向在途侧路重发同文，或同会话占用时收到 Gemini 原生、带历史、带工具的请求 | HTTP 409 `agy_tui_session_busy`。符合条件的异文纯文本续问另带 `agy_tui_distinct_text_history` 诊断并获得分支许可 |
+| 同会话占用时向占用作业（含跨主/工具/侧路工作区）重发同文，或同会话占用时收到 Gemini 原生、带历史请求，或主作业已带工具/前文时再收到带工具请求 | HTTP 409 `agy_tui_session_busy`。符合条件的异文纯文本续问另带 `agy_tui_distinct_text_history` 诊断并获得分支许可；主作用域仅被无工具无历史单轮占用（或写为 `inherit_mcp=false`）时，异文无历史带工具 Messages 首轮经防重核对后迁至 `tools_scope` 并行 |
 | 同会话由无工具、无历史的同模型 Gemini 原生单轮占用 | HTTP 409 `agy_tui_session_busy` |
 | 侧路候选命中原会话的 `unresolved`（含 `recovery-` 键）或 `cancelled` 回执 | HTTP 409，分别返回 `agy_tui_session_uncertain` 或 `agy_tui_turn_cancelled` |
 | 不同原工具 ID、结果、归属或应用提示词 | 沿原回执校验拒绝，不再次提交工具结果 |

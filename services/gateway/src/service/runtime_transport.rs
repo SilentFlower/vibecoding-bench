@@ -15,7 +15,7 @@ use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use uuid::Uuid;
 
 use axum::Json;
@@ -55,7 +55,7 @@ use crate::service::agy_contract::{
     AgySenderConfig, AgySession, AgySubmission, AgySystemPromptPolicy, AgyToolCompletion,
     AgyToolContinuationMode,
 };
-use crate::service::agy_runtime::AgyPool;
+use crate::service::agy_runtime::{AgyCancelOutcome, AgyPool, CANCEL_AWAIT_BUDGET};
 use crate::service::gemini::agy_input_rejection;
 use crate::service::native_contract::{NativeIdlePolicy, validate_idle_timeout};
 use crate::service::native_contract::{
@@ -88,6 +88,19 @@ const AGY_TOOL_FINALIZATION_FAILED: &str = "x-flower2api-agy-finalization-failed
 // 旧网关只看到 503 并按暂时不可用处理；新网关据此改走持久历史。
 const AGY_TOOL_TURN_MISSING: &str = "x-flower2api-agy-tool-turn-missing";
 const AGY_FIRST_OUTPUT_TIMEOUT: &str = "x-v3-agy-first-output-timeout";
+/// 要求新发送器在取消后有界等待监督器真实终态并返回对账载荷；旧发送器忽略此头返回 204。
+const AGY_AWAIT_FINALIZED: &str = "x-v3-agy-await-finalized";
+/// 网关单次对账请求上限（含发送与响应体读取），严格小于远端隧道 15 秒控制读超时。
+const AGY_RECONCILE_HTTP_STEP: Duration = Duration::from_secs(10);
+const AGY_RECONCILE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// 发送器通过 `/internal/agy/cancel` 终态对账返回的已核验物理收口证明。
+#[derive(Debug, Clone)]
+pub(crate) struct AgyClosureProof {
+    pub(crate) event: Value,
+    pub(crate) tool_delivery_event: Option<Value>,
+    pub(crate) search_result_emitted: bool,
+}
 pub(super) const TUI_V2_STATUS_PROTOCOL: u8 = 1;
 // 仅由已绑定 sender 的私有 HTTP 回包转递。公开响应白名单不会交付此头。
 pub(super) const TUI_GATEWAY_ID_HEADER: &str = "x-v3-tui-message-id-mode";
@@ -1112,6 +1125,83 @@ impl PreparedTransport {
             return Err(AppError::ServiceUnavailable("AGY发送器拒绝取消登记".into()));
         }
         Ok(())
+    }
+
+    /// 私有流提前断开后，经既有 `/internal/agy/cancel` 以短步长向原发送器对账，取回已核验的 `job_finalized` 与工具送达证明。
+    /// 旧发送器忽略 `x-v3-agy-await-finalized` 返回 `204` 时立即 fail-closed 返回 `None`；单步截止同时覆盖请求发送与响应体读取。
+    /// @param request_id 原尝试身份。@param api_token_id 原调用方。@param deadline 总收口对账截止。
+    /// @param first_output_timeout 是否由首输出超时触发。@return 经发送器确认的终态证明，或无法确认时返回 `None`。
+    pub(crate) async fn reconcile_agy_closure(
+        &self,
+        request_id: &str,
+        api_token_id: i64,
+        deadline: Instant,
+        first_output_timeout: bool,
+    ) -> Option<AgyClosureProof> {
+        let PreparedRoute::V3 { client, binding } = &self.route else {
+            return None;
+        };
+        let payload = AgyCancellation {
+            account_id: self.account_id,
+            environment_id: binding.environment_id.clone(),
+            generation: binding.generation,
+            request_id: request_id.into(),
+            api_token_id,
+        };
+        while Instant::now() < deadline {
+            let step_deadline = deadline.min(Instant::now() + AGY_RECONCILE_HTTP_STEP);
+            let mut request = client
+                .post(format!("{}/internal/agy/cancel", binding.endpoint))
+                .bearer_auth(&binding.secret)
+                .header(AGY_AWAIT_FINALIZED, "1")
+                .json(&payload);
+            if first_output_timeout {
+                request = request.header(AGY_FIRST_OUTPUT_TIMEOUT, "1");
+            }
+            let step = timeout_at(step_deadline, async {
+                let response = request.send().await.ok()?;
+                let status = response.status();
+                let bytes = response.bytes().await.ok()?;
+                Some((status, bytes))
+            })
+            .await
+            .ok()
+            .flatten()?;
+            match step.0 {
+                // 旧发送器忽略终态等待头并返回 204，按 fail-closed 立即结束对账。
+                StatusCode::NO_CONTENT => return None,
+                StatusCode::ACCEPTED => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    sleep(remaining.min(AGY_RECONCILE_POLL_INTERVAL)).await;
+                }
+                StatusCode::OK => {
+                    let body: Value = serde_json::from_slice(&step.1).ok()?;
+                    if body["state"] != "finalized" {
+                        return None;
+                    }
+                    let event = body.get("event").filter(|value| value.is_object())?.clone();
+                    let tool_delivery_event = body
+                        .get("tool_delivery_event")
+                        .filter(|value| value.is_object())
+                        .cloned();
+                    // 缺失或非法布尔值按保守值 true 处理，防止搜索 Drop 误清占位。
+                    let search_result_emitted = body
+                        .get("search_result_emitted")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    return Some(AgyClosureProof {
+                        event,
+                        tool_delivery_event,
+                        search_result_emitted,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// 无新凭据地回填原工具轮，并等待真实收口。@param previous 原私有请求。@param api_token_id 原调用方。@param body 真实工具结果。@param deadline 原冻结截止。@param gif_frames 下一轮 GIF 预检策略。@return 原工具已结束。
@@ -5720,13 +5810,13 @@ struct AgyCancellation {
     api_token_id: i64,
 }
 
-/// 核对原发送器、尝试及调用方，再向原监督器登记取消。
-/// @param state 发送器。@param headers 服务证明。@param input 原请求归属。@return 已接受取消登记。
+/// 核对原发送器、尝试及调用方，再向原监督器登记取消；携带 `x-v3-agy-await-finalized: 1` 时在统一短预算内对账终态。
+/// @param state 发送器。@param headers 服务证明。@param input 原请求归属。@return 204（常规取消）或 200/202 对账响应。
 async fn agy_cancel(
     State(state): State<SenderState>,
     headers: HeaderMap,
     Json(input): Json<AgyCancellation>,
-) -> Result<StatusCode, AppError> {
+) -> Result<Response, AppError> {
     let config = read_config(&state.config_path)?;
     authenticate(&headers, &config)?;
     if config.agy.is_none()
@@ -5737,17 +5827,53 @@ async fn agy_cancel(
     {
         return Err(AppError::BadRequest("AGY取消归属无效".into()));
     }
+    let first_output_timeout = headers
+        .get(AGY_FIRST_OUTPUT_TIMEOUT)
+        .is_some_and(|value| value == "1");
+    if headers
+        .get(AGY_AWAIT_FINALIZED)
+        .is_some_and(|value| value == "1")
+    {
+        let outcome = state
+            .agy_pool
+            .cancel_await_finalized(
+                &input.request_id,
+                input.api_token_id,
+                first_output_timeout,
+                CANCEL_AWAIT_BUDGET,
+            )
+            .await?;
+        return Ok(match outcome {
+            AgyCancelOutcome::Finalized {
+                event,
+                tool_delivery_event,
+                search_result_emitted,
+            } => (
+                StatusCode::OK,
+                Json(json!({
+                    "state": "finalized",
+                    "event": event,
+                    "tool_delivery_event": tool_delivery_event,
+                    "search_result_emitted": search_result_emitted,
+                })),
+            )
+                .into_response(),
+            AgyCancelOutcome::Closing => {
+                (StatusCode::ACCEPTED, Json(json!({"state": "closing"}))).into_response()
+            }
+            AgyCancelOutcome::Closed => {
+                (StatusCode::OK, Json(json!({"state": "closed"}))).into_response()
+            }
+            AgyCancelOutcome::Unknown => {
+                (StatusCode::OK, Json(json!({"state": "unknown"}))).into_response()
+            }
+        });
+    }
     state
         .agy_pool
-        .cancel(
-            &input.request_id,
-            input.api_token_id,
-            headers
-                .get(AGY_FIRST_OUTPUT_TIMEOUT)
-                .is_some_and(|value| value == "1"),
-        )
+        .cancel(&input.request_id, input.api_token_id, first_output_timeout)
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// 受信配置生效时核对当前环境与期望的上限。

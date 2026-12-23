@@ -378,6 +378,7 @@ pub(super) async fn execute(
     }
     let http_request_id =
         diagnostics::current_request_id().unwrap_or_else(|| Uuid::new_v4().to_string());
+    diagnostics::error_stage("tool_continuation");
     // 辅助请求独立于主会话工具链，跳过工具续轮与回执认领，避免与主会话工具批次互相干扰。
     let continuation = if auxiliary != MessagesAuxiliary::None {
         Ok(None)
@@ -416,6 +417,7 @@ pub(super) async fn execute(
         }
         None => (None, None),
     };
+    diagnostics::error_stage("account_selection");
     // 匿名首轮开出的工具链以无会话 scope="tui:" 登记；命中该链时本轮继续沿 None 收口，
     // 保证发往监督器的会话与原热进程作用域一致，工具链结束后下一轮自然切入多轮派生会话。
     let unbound_tool_origin = allow_unbound_origin
@@ -1091,6 +1093,10 @@ pub(super) async fn execute(
             && paired_tool_history(&body)
         {
             claim.independent_history = true;
+            if claim.history_fork_detail.is_none() {
+                claim.history_fork_detail =
+                    Some(HistoryForkDiagnostic::simple("independent_tool_history"));
+            }
         }
         if claim.as_ref().is_some_and(|claim| {
             !claim.history_only
@@ -1286,6 +1292,7 @@ pub(super) async fn execute(
             Ok(Err(AppError::SchedulingConflict)) => {
                 drop(claim);
                 if history.is_some() {
+                    diagnostics::error_stage("tool_continuation");
                     match service
                         .continuation(
                             &token,
@@ -1313,6 +1320,7 @@ pub(super) async fn execute(
                         }
                         None => return Err(AppError::AgyToolReplayUnavailable),
                     }
+                    diagnostics::error_stage("account_selection");
                 }
                 continue;
             }
@@ -1358,9 +1366,19 @@ pub(super) async fn execute(
             .as_ref()
             .and_then(|binding| binding.cutover.clone())
             .or(cutover);
+        let cancel_context = search_binding.as_ref().map(|binding| {
+            websearch::SearchCancelContext {
+                receipts: Arc::downgrade(&binding.receipts),
+                transport: transport.clone(),
+                token_id: token.id,
+                account_id: current.id,
+                location: transport.execution_location(),
+            }
+        });
         let mut receipt = search
             .submit(
                 search_receipts.as_deref_mut(),
+                cancel_context,
                 closing,
                 &request_id,
                 current.id,
@@ -1450,6 +1468,12 @@ pub(super) async fn execute(
                 true,
                 Some("tui_history_fork"),
             );
+            if let Some(detail) = claim
+                .as_ref()
+                .and_then(|claim| claim.history_fork_detail.clone())
+            {
+                observer.history_fork_detail(detail);
+            }
         }
     }
     if let Some(observer) = observation.as_mut()

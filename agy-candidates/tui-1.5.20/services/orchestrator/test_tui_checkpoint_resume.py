@@ -2593,6 +2593,164 @@ class CheckpointTests(TestCase):
         self.assertFalse(list(guard_dir_p.glob('*.json')) if guard_dir_p.exists() else [])
         self.assertEqual(main_state_p.read_bytes(), parked_bytes_p)
 
+    def test_first_turn_no_tools_side_query_does_not_block_or_pollute_main_tools_turn(self):
+        """首轮无工具侧路先到时不阻断带工具主首轮、不经 mcp_upgrade 污染主对话，且双向保留同文互斥、崩溃 active 防重与纯文本热复用。@return 无。"""
+        def wait_req(target_id):
+            deadline_at = time.monotonic() + 5
+            stashed = []
+            try:
+                while time.monotonic() < deadline_at:
+                    kind, req, data = self.events.get(timeout=max(0.05, deadline_at - time.monotonic()))
+                    if req == target_id and kind in ('job_finalized', 'rejected'):
+                        return kind, data
+                    stashed.append((kind, req, data))
+            finally:
+                for item in stashed:
+                    self.events.put(item)
+            self.fail(f'请求 {target_id} 未在 5 秒内收口')
+
+        # 1. 并发竞态：无工具单轮 A 先占主 scope 且未结束，带工具主首轮 B（不同正文）并行完成，零 409、零 mcp_upgrade，B 第 2 轮复用热进程。
+        self.session = uuid4().hex * 2
+        side_entered, release_side = Event(), Event()
+        main_entered, release_main = Event(), Event()
+        orig_ask = FixtureActor.ask
+
+        def gated_ask(actor, prompt, *args, **kwargs):
+            if prompt.startswith('侧路标题请求'):
+                side_entered.set()
+                release_side.wait(5)
+            elif prompt.startswith('主对话工具任务'):
+                main_entered.set()
+                release_main.wait(5)
+            return orig_ask(actor, prompt, *args, **kwargs)
+
+        side_q = {'role': 'user', 'parts': [{'text': '侧路标题请求'}]}
+        main_q = {'role': 'user', 'parts': [{'text': '主对话工具任务'}]}
+        with patch.object(FixtureActor, 'ask', gated_ask):
+            raw_side = self._submission([side_q], messages=True, tools=False, client_cwd='/workspace')
+            self.owner.submit(raw_side)
+            self.assertTrue(side_entered.wait(2))
+
+            # 同文（与在途无工具 A 相同正文）带工具请求必须被公开会话双向互斥拒绝。
+            raw_dup_tools = self._submission([side_q], messages=True, tools=True, client_cwd='/workspace')
+            with self.assertRaisesRegex(InputError, 'agy_tui_session_busy'):
+                self.owner.submit(raw_dup_tools)
+
+            # 异文带工具主首轮 B 并行启动成功，不触发 409。
+            raw_main = self._submission([main_q], messages=True, tools=True, client_cwd='/workspace')
+            self.owner.submit(raw_main)
+            self.assertTrue(main_entered.wait(2))
+
+            # 同文（与在途工具隔离区 B 相同正文）无工具侧路同样被双向互斥拒绝。
+            raw_dup_side = self._submission([main_q], messages=True, tools=False, client_cwd='/workspace')
+            with self.assertRaisesRegex(InputError, 'agy_tui_session_busy'):
+                self.owner.submit(raw_dup_side)
+
+            release_main.set()
+            kind_m, data_m = wait_req(raw_main['request_id'])
+            self.assertEqual((kind_m, data_m.get('status')), ('job_finalized', 'completed'), data_m)
+            self.assertIsNone(data_m.get('tui_diagnostic', {}).get('history_seed_reason'))
+            main_actor = next(actor for actor in self.actors if any(p.startswith('主对话工具任务') for p in actor.prompts))
+            self.assertIsNone(main_actor.seed)
+
+            release_side.set()
+            kind_s, data_s = wait_req(raw_side['request_id'])
+            self.assertEqual((kind_s, data_s.get('status')), ('job_finalized', 'completed'), data_s)
+
+        # B 第 2 轮经 history-workspaces 直接命中 main_actor 热进程，零冷灌。
+        main_t2 = [main_q, ANSWER, {'role': 'user', 'parts': [{'text': '继续第 2 轮'}]}]
+        diag_t2 = self._send(main_t2, messages=True, tools=True, client_cwd='/workspace')
+        self.assertIsNone(diag_t2.get('history_seed_reason'))
+        self.assertTrue(any(p.startswith('继续第 2 轮') for p in main_actor.prompts))
+
+        # 纯文本多轮：A 的第 2 轮（带历史）仍命中主 scope 热进程。
+        side_actor = next(actor for actor in self.actors if any(p.startswith('侧路标题请求') for p in actor.prompts))
+        side_t2 = [side_q, ANSWER, {'role': 'user', 'parts': [{'text': '纯文本第 2 轮'}]}]
+        diag_st2 = self._send(side_t2, messages=True, tools=False, client_cwd='/workspace')
+        self.assertIsNone(diag_st2.get('history_seed_reason'))
+        self.assertTrue(any(p.startswith('纯文本第 2 轮') for p in side_actor.prompts))
+
+        # 2. 先后到达：A（无工具）已完成后写为 ready(inherit_mcp=False)，随后带工具新首轮 B 到达，零 mcp_upgrade 历史污染。
+        self.session = uuid4().hex * 2
+        seq_side_q = {'role': 'user', 'parts': [{'text': '先完成的无工具侧路'}]}
+        seq_main_q = {'role': 'user', 'parts': [{'text': '后到的带工具首轮'}]}
+        self._send([seq_side_q], messages=True, tools=False, client_cwd='/workspace')
+        actors_before = len(self.actors)
+        diag_seq = self._send([seq_main_q], messages=True, tools=True, client_cwd='/workspace')
+        self.assertIsNone(diag_seq.get('history_seed_reason'))
+        seq_main_actor = self.actors[actors_before]
+        self.assertIsNone(seq_main_actor.seed)
+        self.assertEqual(len(seq_main_actor.prompts), 1)
+        self.assertTrue(seq_main_actor.prompts[0].startswith('后到的带工具首轮'))
+        # B 的第 2 轮复用该工具热进程。
+        self._send([seq_main_q, ANSWER, {'role': 'user', 'parts': [{'text': '先后场景第 2 轮'}]}],
+                   messages=True, tools=True, client_cwd='/workspace')
+        self.assertTrue(any(p.startswith('先后场景第 2 轮') for p in seq_main_actor.prompts))
+
+        # 3. 崩溃遗留 phase=active 跨工作区防重：工具隔离工作区遗留 active 时，同文无工具重试被拒，异文无工具正常放行。
+        self.session = uuid4().hex * 2
+        scope_crash = self._scope_hash()
+        tools_scope_crash = tui_supervisor._digest([scope_crash, 'tools', 'gemini-3-flash'])
+        crashed_text = '崩溃前正在执行的任务'
+        crashed_prompt_sha = hashlib.sha256(crashed_text.encode()).hexdigest()
+        crashed_plain_key = tui_supervisor._history_key([{'role': 'user', 'parts': [{'text': crashed_text}]}])
+        atomic_json(
+            tui_supervisor.private_dir(self.owner.sessions / tools_scope_crash) / 'session.json',
+            {
+                'phase': 'active',
+                'model': 'gemini-3-flash',
+                'kernel': tui_supervisor.BUILTIN,
+                'workspace': None,
+                'request_id': str(uuid4()),
+                'prompt_sha256': crashed_prompt_sha,
+                'plain_input_key': crashed_plain_key,
+            },
+        )
+        # 无论是否带工具，同文重试都必须被 agy_tui_session_uncertain 拦截。
+        for with_tools in (False, True):
+            with self.subTest(crash_tools_scope=with_tools):
+                with self.assertRaisesRegex(InputError, 'agy_tui_session_uncertain'):
+                    self._send([{'role': 'user', 'parts': [{'text': crashed_text}]}],
+                               messages=True, tools=with_tools)
+        # 异文无工具侧路不受误伤，可在主 scope 正常完成。
+        diag_unrelated = self._send([{'role': 'user', 'parts': [{'text': '完全无关的新侧路'}]}],
+                                    messages=True, tools=False)
+        self.assertIsNone(diag_unrelated.get('history_seed_reason'))
+
+        # 4. P0-1：主会话用 M1，切模型 M2 在 model_scope 遗留 unresolved/active 后，M1 无工具占锁时重试 M2 带工具同文必须被拦。
+        self.session = uuid4().hex * 2
+        scope_ms = self._scope_hash()
+        alt_model = 'gemini-3.8-flash-high'
+        model_scope_ms = tui_supervisor._digest([scope_ms, 'model', alt_model])
+        ms_text = '切模型后未决的原问题'
+        ms_sha = hashlib.sha256(ms_text.encode()).hexdigest()
+        atomic_json(
+            tui_supervisor.private_dir(self.owner.sessions / model_scope_ms / 'unresolved') / (ms_sha + '.json'),
+            {'request_id': str(uuid4())},
+        )
+        m1_entered, m1_release = Event(), Event()
+
+        def hold_m1(actor, prompt, *args, **kwargs):
+            if prompt.startswith('M1占锁侧路'):
+                m1_entered.set()
+                m1_release.wait(5)
+            return orig_ask(actor, prompt, *args, **kwargs)
+
+        with patch.object(FixtureActor, 'ask', hold_m1):
+            raw_m1 = self._submission([{'role': 'user', 'parts': [{'text': 'M1占锁侧路'}]}],
+                                      messages=True, tools=False, client_cwd='/workspace')
+            self.owner.submit(raw_m1)
+            self.assertTrue(m1_entered.wait(2))
+            raw_m2 = self._submission([{'role': 'user', 'parts': [{'text': ms_text}]}],
+                                      messages=True, tools=True, client_cwd='/workspace')
+            raw_m2['model'] = alt_model
+            try:
+                with self.assertRaisesRegex(InputError, 'agy_tui_session_uncertain'):
+                    self.owner.submit(raw_m2)
+            finally:
+                m1_release.set()
+                wait_req(raw_m1['request_id'])
+
 
 class SteerAndFallbackTests(TestCase):
     """覆盖超 10KB 工具输出 send-immediately steer 拆分、状态机、转录门禁与降级防线的真实行为单测。"""

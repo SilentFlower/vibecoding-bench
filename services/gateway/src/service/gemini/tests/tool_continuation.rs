@@ -2017,3 +2017,705 @@ fn tui_preflight_rejection_distinguishes_progress_and_submission() {
     event["code"] = json!("request_already_registered");
     assert!(!tui_rejected_before_send(&event, false, false, 5));
 }
+
+/// 核对热续轮私有流提前 EOF 时经 `/internal/agy/cancel` 短步长对账（含 `202->200` 期间并发重试 `mark_closing()`、
+/// 送达前断流补核 `tool_delivery_event` 以及旧发送器 204/伪造归属 fail-closed）。@return 无。
+#[tokio::test]
+async fn tui_hot_continuation_premature_eof_reconciles_to_orphaned_and_protects_fail_closed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::Router;
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use tokio::net::TcpListener;
+
+    use crate::service::system_update::CutoverScope;
+    use crate::store::{
+        account_store::AccountStore, db, memory::MemoryStore, settings_store::SettingsStore,
+    };
+
+    #[derive(Clone, Copy)]
+    enum EofCase {
+        DeliveredThenClosingThenOrphaned,
+        PreDeliveryReconcilesDeliveryProof,
+        PartialVisibleOutputEofStaysFailed,
+        PartialVisibleOutputErrorThenEofStaysFailed,
+        CutoverPreDeliveryEofReconcilesOrphaned,
+        Legacy204FailClosed,
+        SpoofedEnvFailClosed,
+    }
+
+    install_default_drivers();
+
+    for case in [
+        EofCase::DeliveredThenClosingThenOrphaned,
+        EofCase::PreDeliveryReconcilesDeliveryProof,
+        EofCase::PartialVisibleOutputEofStaysFailed,
+        EofCase::PartialVisibleOutputErrorThenEofStaysFailed,
+        EofCase::CutoverPreDeliveryEofReconcilesOrphaned,
+        EofCase::Legacy204FailClosed,
+        EofCase::SpoofedEnvFailClosed,
+    ] {
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::migrate(&pool, "sqlite").await.unwrap();
+        let account_store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+        let settings = Arc::new(SettingsStore::new(pool.clone()));
+        let account_svc = Arc::new(AccountService::new(
+            account_store.clone(),
+            Arc::new(MemoryStore::new()),
+            settings,
+        ));
+        let mut account: Account = serde_json::from_value(json!({
+            "id": 0,
+            "name": "tui-eof-reconcile",
+            "email": "tui-eof-reconcile@example.test",
+            "platform": "antigravity",
+            "status": "active",
+            "device_id": "synthetic-device",
+            "canonical_env": {},
+            "canonical_prompt_env": {},
+            "canonical_process": {},
+            "concurrency": 4,
+            "priority": 50,
+            "created_at": Utc::now(),
+            "updated_at": Utc::now(),
+        }))
+        .unwrap();
+        account_store.create(&mut account).await.unwrap();
+        let service = Arc::new(GeminiService::new(pool));
+        let token = ApiToken {
+            id: 29,
+            name: "fixture-eof".into(),
+            token: "fixture-eof".into(),
+            allowed_accounts: String::new(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let model = "gemini-4-neon";
+        let session = format!("eof-sess-{}", Uuid::new_v4().simple());
+        let env_id = format!("env-eof-{}", Uuid::new_v4().simple());
+        let revision = "b".repeat(64);
+        let source_id = Uuid::new_v4().to_string();
+        let previous_attempt = Uuid::new_v4().to_string();
+        let attempt_id = Uuid::new_v4().to_string();
+        let http_id = Uuid::new_v4().to_string();
+        let call = json!({"id":"call_eof_1","name":"Bash","args":{"command":"ls"}});
+        let body = json!({"contents":[
+            {"role":"user","parts":[{"text":"查看目录"}]},
+            {"role":"model","parts":[{"functionCall":call.clone()}]},
+            {"role":"user","parts":[{"functionResponse":{"id":"call_eof_1","name":"Bash","response":{"result":"ok"}}}]}
+        ]});
+        let batch = ToolBatch::read(&body).unwrap().unwrap();
+        let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+        let receipt = Receipt::new(
+            &key,
+            account.id,
+            tool_scope(true, Some(session.as_str())),
+            Some(&source_id),
+            vec![None],
+        );
+        assert!(service.receipts.insert(&key, &receipt).await.unwrap());
+
+        let (first_closing_tx, mut first_closing_rx) = watch::channel(false);
+        let (allow_finalized_tx, allow_finalized_rx) = watch::channel(false);
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
+        let cancel_handler = {
+            let env_id = env_id.clone();
+            let revision = revision.clone();
+            let previous_attempt = previous_attempt.clone();
+            let attempt_id = attempt_id.clone();
+            let first_closing_tx = first_closing_tx.clone();
+            let allow_finalized_rx = allow_finalized_rx.clone();
+            let cancel_calls = cancel_calls.clone();
+            let account_id = account.id;
+            move |headers: HeaderMap| {
+                let count = cancel_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let env_id = env_id.clone();
+                let revision = revision.clone();
+                let previous_attempt = previous_attempt.clone();
+                let attempt_id = attempt_id.clone();
+                let first_closing_tx = first_closing_tx.clone();
+                let mut allow_finalized_rx = allow_finalized_rx.clone();
+                async move {
+                    if !matches!(
+                        case,
+                        EofCase::CutoverPreDeliveryEofReconcilesOrphaned
+                            | EofCase::PartialVisibleOutputErrorThenEofStaysFailed
+                    ) {
+                        assert_eq!(
+                            headers
+                                .get("x-v3-agy-await-finalized")
+                                .and_then(|v| v.to_str().ok()),
+                            Some("1")
+                        );
+                    }
+                    match case {
+                        EofCase::DeliveredThenClosingThenOrphaned => {
+                            if count == 1 {
+                                let _ = first_closing_tx.send(true);
+                                (StatusCode::ACCEPTED, axum::Json(json!({"state": "closing"})))
+                                    .into_response()
+                            } else {
+                                let _ = allow_finalized_rx.wait_for(|ready| *ready).await;
+                                (
+                                    StatusCode::OK,
+                                    axum::Json(json!({
+                                        "state": "finalized",
+                                        "event": {
+                                            "type": "job_finalized",
+                                            "request_id": attempt_id,
+                                            "account_id": account_id,
+                                            "environment_id": env_id,
+                                            "environment_generation": 4,
+                                            "source_sha256": crate::service::agy_contract::AGY_161_SHA256,
+                                            "backend": "agy_tui",
+                                            "protocol_version": 2,
+                                            "adapter_revision": revision,
+                                            "credential_generation": 9,
+                                            "status": "cancelled",
+                                            "tool_history_ready": true
+                                        },
+                                        "tool_delivery_event": null,
+                                        "search_result_emitted": false
+                                    })),
+                                )
+                                    .into_response()
+                            }
+                        }
+                        EofCase::PartialVisibleOutputEofStaysFailed
+                        | EofCase::PartialVisibleOutputErrorThenEofStaysFailed => {
+                            if headers
+                                .get("x-v3-agy-await-finalized")
+                                .and_then(|v| v.to_str().ok())
+                                != Some("1")
+                            {
+                                StatusCode::NO_CONTENT.into_response()
+                            } else {
+                                (
+                                    StatusCode::OK,
+                                    axum::Json(json!({
+                                        "state": "finalized",
+                                        "event": {
+                                            "type": "job_finalized",
+                                            "request_id": attempt_id,
+                                            "account_id": account_id,
+                                            "environment_id": env_id,
+                                            "environment_generation": 4,
+                                            "source_sha256": crate::service::agy_contract::AGY_161_SHA256,
+                                            "backend": "agy_tui",
+                                            "protocol_version": 2,
+                                            "adapter_revision": revision,
+                                            "credential_generation": 9,
+                                            "status": "cancelled",
+                                            "tool_history_ready": true
+                                        },
+                                        "tool_delivery_event": null,
+                                        "search_result_emitted": false
+                                    })),
+                                )
+                                    .into_response()
+                            }
+                        }
+                        EofCase::CutoverPreDeliveryEofReconcilesOrphaned => {
+                            if headers
+                                .get("x-v3-agy-await-finalized")
+                                .and_then(|v| v.to_str().ok())
+                                != Some("1")
+                            {
+                                StatusCode::NO_CONTENT.into_response()
+                            } else {
+                                (
+                                    StatusCode::OK,
+                                    axum::Json(json!({
+                                        "state": "finalized",
+                                        "event": {
+                                            "type": "job_finalized",
+                                            "request_id": attempt_id,
+                                            "account_id": account_id,
+                                            "environment_id": env_id,
+                                            "environment_generation": 4,
+                                            "source_sha256": crate::service::agy_contract::AGY_161_SHA256,
+                                            "backend": "agy_tui",
+                                            "protocol_version": 2,
+                                            "adapter_revision": revision,
+                                            "credential_generation": 9,
+                                            "status": "cancelled"
+                                        },
+                                        "tool_delivery_event": null,
+                                        "search_result_emitted": false
+                                    })),
+                                )
+                                    .into_response()
+                            }
+                        }
+                        EofCase::PreDeliveryReconcilesDeliveryProof => (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "state": "finalized",
+                                "event": {
+                                    "type": "job_finalized",
+                                    "request_id": attempt_id,
+                                    "account_id": account_id,
+                                    "environment_id": env_id,
+                                    "environment_generation": 4,
+                                    "source_sha256": crate::service::agy_contract::AGY_161_SHA256,
+                                    "backend": "agy_tui",
+                                    "protocol_version": 2,
+                                    "adapter_revision": revision,
+                                    "credential_generation": 9,
+                                    "status": "cancelled",
+                                    "tool_history_ready": true
+                                },
+                                "tool_delivery_event": {
+                                    "type": "native_event",
+                                    "request_id": attempt_id,
+                                    "account_id": account_id,
+                                    "environment_id": env_id,
+                                    "environment_generation": 4,
+                                    "source_sha256": crate::service::agy_contract::AGY_161_SHA256,
+                                    "backend": "agy_tui",
+                                    "protocol_version": 2,
+                                    "adapter_revision": revision,
+                                    "credential_generation": 9,
+                                    "event": {
+                                        "type": "tool_results_delivered",
+                                        "previous_request_id": previous_attempt
+                                    }
+                                },
+                                "search_result_emitted": false
+                            })),
+                        )
+                            .into_response(),
+                        EofCase::Legacy204FailClosed => StatusCode::NO_CONTENT.into_response(),
+                        EofCase::SpoofedEnvFailClosed => (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "state": "finalized",
+                                "event": {
+                                    "type": "job_finalized",
+                                    "request_id": attempt_id,
+                                    "account_id": account_id,
+                                    "environment_id": "wrong-env",
+                                    "environment_generation": 4,
+                                    "source_sha256": crate::service::agy_contract::AGY_161_SHA256,
+                                    "backend": "agy_tui",
+                                    "protocol_version": 2,
+                                    "adapter_revision": revision,
+                                    "credential_generation": 9,
+                                    "status": "cancelled",
+                                    "tool_history_ready": true
+                                },
+                                "tool_delivery_event": null,
+                                "search_result_emitted": false
+                            })),
+                        )
+                            .into_response(),
+                    }
+                }
+            }
+        };
+
+        let (cutover_eof_tx, cutover_eof_rx) = watch::channel(None);
+        let cutover_signal = matches!(case, EofCase::CutoverPreDeliveryEofReconcilesOrphaned)
+            .then(|| InferenceCutover::new(cutover_eof_rx));
+        let stream_handler = {
+            let env_id = env_id.clone();
+            let revision = revision.clone();
+            let previous_attempt = previous_attempt.clone();
+            let attempt_id = attempt_id.clone();
+            let account_id = account.id;
+            let cutover_eof_tx = cutover_eof_tx.clone();
+            move || {
+                let mut payload = String::new();
+                payload.push_str(
+                    &json!({
+                        "type": "native_event",
+                        "request_id": attempt_id,
+                        "account_id": account_id,
+                        "environment_id": env_id,
+                        "environment_generation": 4,
+                        "source_sha256": crate::service::agy_contract::AGY_161_SHA256,
+                        "backend": "agy_tui",
+                        "protocol_version": 2,
+                        "adapter_revision": revision,
+                        "credential_generation": 9,
+                        "event": {"type": "request_accepted"}
+                    })
+                    .to_string(),
+                );
+                payload.push('\n');
+                if !matches!(
+                    case,
+                    EofCase::PreDeliveryReconcilesDeliveryProof
+                        | EofCase::CutoverPreDeliveryEofReconcilesOrphaned
+                ) {
+                    payload.push_str(
+                        &json!({
+                            "type": "native_event",
+                            "request_id": attempt_id,
+                            "account_id": account_id,
+                            "environment_id": env_id,
+                            "environment_generation": 4,
+                            "source_sha256": crate::service::agy_contract::AGY_161_SHA256,
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "adapter_revision": revision,
+                            "credential_generation": 9,
+                            "event": {
+                                "type": "tool_results_delivered",
+                                "previous_request_id": previous_attempt
+                            }
+                        })
+                        .to_string(),
+                    );
+                    payload.push('\n');
+                }
+                if matches!(
+                    case,
+                    EofCase::PartialVisibleOutputEofStaysFailed
+                        | EofCase::PartialVisibleOutputErrorThenEofStaysFailed
+                ) {
+                    let frame = json!({"candidates":[{"content":{"parts":[{"text":"已交付部分正文"}]}}]});
+                    payload.push_str(
+                        &json!({
+                            "type": "native_event",
+                            "request_id": attempt_id,
+                            "account_id": account_id,
+                            "environment_id": env_id,
+                            "environment_generation": 4,
+                            "source_sha256": crate::service::agy_contract::AGY_161_SHA256,
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "adapter_revision": revision,
+                            "credential_generation": 9,
+                            "event": {
+                                "type": "gemini_response",
+                                "data": {"data_base64": STANDARD.encode(frame.to_string())}
+                            }
+                        })
+                        .to_string(),
+                    );
+                    payload.push('\n');
+                }
+                if matches!(case, EofCase::PartialVisibleOutputErrorThenEofStaysFailed) {
+                    // 复现部分正文 -> 原生 error -> 收口循环读流遇 EOF -> 发送器对账返回 tool_history_ready=true。
+                    payload.push_str(
+                        &json!({
+                            "type": "native_event",
+                            "request_id": attempt_id,
+                            "account_id": account_id,
+                            "environment_id": env_id,
+                            "environment_generation": 4,
+                            "source_sha256": crate::service::agy_contract::AGY_161_SHA256,
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "adapter_revision": revision,
+                            "credential_generation": 9,
+                            "event": {
+                                "type": "error",
+                                "code": "agy_tui_execution_failed"
+                            }
+                        })
+                        .to_string(),
+                    );
+                    payload.push('\n');
+                }
+                let cutover_eof_tx = cutover_eof_tx.clone();
+                async move {
+                    if matches!(case, EofCase::CutoverPreDeliveryEofReconcilesOrphaned) {
+                        let (tx, rx) = mpsc::channel::<Result<Bytes, IoError>>(4);
+                        tokio::spawn(async move {
+                            let _ = tx.send(Ok(Bytes::from(payload))).await;
+                            let _ = cutover_eof_tx.send(Some(CutoverScope {
+                                epoch: Uuid::new_v4(),
+                                preserve_tui: false,
+                                cancel_tui_inference: true,
+                            }));
+                            // 排空信号触发后不发 job_finalized 即刻关闭流（EOF）。
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                        });
+                        return (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+                            Body::from_stream(ReceiverStream::new(rx)),
+                        );
+                    }
+                    // 刻意不发送 job_finalized 即刻 EOF，复现线上提前结束场景。
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+                        Body::from(payload),
+                    )
+                }
+            }
+        };
+
+        let app = Router::new()
+            .route("/stream", axum::routing::get(stream_handler))
+            .route("/internal/agy/cancel", axum::routing::post(cancel_handler));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+            account.id,
+            endpoint.clone(),
+            env_id.clone(),
+            4,
+            true,
+        ));
+        let started = Instant::now();
+        let long_deadline = started + Duration::from_secs(30);
+        let admission = acquire_admission(&account_svc, &account, long_deadline)
+            .await
+            .unwrap();
+        let snapshot = AgyAccessSnapshot {
+            account_id: account.id,
+            credential_generation: 9,
+            access_token: "synthetic-token".into(),
+            expires_at: Utc::now().timestamp_millis() + 600_000,
+            email: account.email.clone(),
+        };
+        let policy = AgySystemPromptPolicy::default();
+        service.registry().turns.insert(
+            source_id.clone(),
+            ToolTurn {
+                token_id: token.id,
+                derived_session_id: None,
+                account: account.clone(),
+                model: RoutedModel {
+                    requested: model.into(),
+                    resolved: model.into(),
+                },
+                runtime_contents: None,
+                contents: json!(batch.prefix()),
+                calls: batch.calls.clone(),
+                call_signatures: vec![None],
+                strict_signatures: true,
+                deadline: long_deadline,
+                admission: Some(admission.clone()),
+                transport: transport.clone(),
+                previous_request_id: previous_attempt.clone(),
+                tui_revision: Some(revision.clone()),
+                tui_snapshot: Some(snapshot.clone()),
+                tui_credential_relay: false,
+                tui_text_followup_system: None,
+                client_args: false,
+                system_prompt_policy: policy.clone(),
+                receipt_body: None,
+                retained: false,
+                claimed: false,
+                cutover: None,
+                search: None,
+                configured_mode: AgyToolContinuationMode::Claim,
+                mode: AgyToolContinuationMode::Claim,
+                native_model: AgyModelId::Number(36),
+                session_scope: Some(session.clone()),
+                history_closed: None,
+                pending_tool_bytes: 0,
+                physical_closed: false,
+                parked_batch: None,
+                base_session_scope: None,
+                _history_bytes: None,
+                unbudgeted_history: false,
+            },
+        );
+
+        let Some(Continuation::Generate(_, _, mut claim)) = service
+            .continuation(
+                &token,
+                model,
+                &body,
+                &[],
+                Some(session.as_str()),
+                ResponseProtocol::Messages,
+                false,
+                &http_id,
+                long_deadline,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("应持有热续轮发送权");
+        };
+        claim
+            .begin_submission(&attempt_id, long_deadline)
+            .await
+            .unwrap();
+        let (primary_tx, _primary_rx) = mpsc::channel(8);
+        let mut output = GeminiOutput {
+            primary: Some(primary_tx),
+            replay: Some(claim.replay.clone()),
+            protocol: ResponseProtocol::Messages,
+            first_output_deadline: Some(started + AGY_TUI_FIRST_OUTPUT_TIMEOUT),
+            delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+            first_output_ready: false,
+            terminal_observed: false,
+        };
+        let upstream = reqwest::Client::new()
+            .get(format!("{endpoint}/stream"))
+            .send()
+            .await
+            .unwrap();
+        let scheduling = account_svc.begin_agy_scheduling(Some(session.as_str()), model, true);
+
+        // 场景 A：在首次 202 closing 与最终 200 finalized 之间发起并发同文重试，验证 mark_closing() 阻止订阅失败流并自动分叉恢复。
+        let concurrent_retry = matches!(case, EofCase::DeliveredThenClosingThenOrphaned).then(|| {
+            let service = service.clone();
+            let token = token.clone();
+            let body = body.clone();
+            let session = session.clone();
+            let allow_finalized_tx = allow_finalized_tx.clone();
+            tokio::spawn(async move {
+                let _ = first_closing_rx.wait_for(|ready| *ready).await;
+                let retry_id = Uuid::new_v4().to_string();
+                let mut retry_fut = Box::pin(service.continuation(
+                    &token,
+                    model,
+                    &body,
+                    &[],
+                    Some(session.as_str()),
+                    ResponseProtocol::Messages,
+                    false,
+                    &retry_id,
+                    Instant::now() + Duration::from_secs(10),
+                    None,
+                ));
+                // 确认在 202 对账窗口内重试被 mark_closing() 挂起等待结算，绝不直接订阅即将失败的原流。
+                assert!(futures_util::poll!(&mut retry_fut).is_pending());
+                let _ = allow_finalized_tx.send(true);
+                retry_fut.await
+            })
+        });
+
+        let drive_result = tokio::time::timeout(
+            Duration::from_secs(10),
+            drive(
+                upstream,
+                service.clone(),
+                &http_id,
+                attempt_id.clone(),
+                Utc::now(),
+                None,
+                None,
+                true,
+                false,
+                false,
+                None,
+                token.id,
+                account.clone(),
+                RoutedModel {
+                    requested: model.into(),
+                    resolved: model.into(),
+                },
+                body.clone(),
+                Vec::new(),
+                None,
+                long_deadline,
+                admission,
+                transport.clone(),
+                account_svc.clone(),
+                snapshot.clone(),
+                None,
+                AgyModelId::Number(36),
+                policy.clone(),
+                false,
+                false,
+                scheduling,
+                Some(session.clone()),
+                ResponseProtocol::Messages,
+                Some(session.clone()),
+                None,
+                None,
+                None,
+                false,
+                false,
+                Some((previous_attempt.as_str(), revision.as_str())),
+                cutover_signal,
+                Some(&mut claim),
+                &mut output,
+                stops::VisibleStops::new(&body).unwrap(),
+            ),
+        )
+        .await
+        .expect("EOF 对账不应超时");
+        assert!(matches!(drive_result, Err(AppError::BadGateway(_))));
+        output.finish(drive_result);
+
+        let settled = service.receipts.find(&key).await.unwrap().unwrap();
+        match case {
+            EofCase::DeliveredThenClosingThenOrphaned => {
+                assert_eq!(settled.phase, "orphaned");
+                let retry_res = concurrent_retry
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .expect("并发重试应自动衔接 orphaned 分叉而非 409");
+                let Some(Continuation::History(fork_key, _, _)) = retry_res else {
+                    panic!("并发重试应切入历史分叉 Continuation::History");
+                };
+                assert_eq!(
+                    fork_key
+                        .history_fork_detail
+                        .as_ref()
+                        .map(|d| d.trigger.as_str()),
+                    Some("orphaned")
+                );
+            }
+            EofCase::PreDeliveryReconcilesDeliveryProof
+            | EofCase::CutoverPreDeliveryEofReconcilesOrphaned => {
+                assert_eq!(settled.phase, "orphaned");
+                let next_id = Uuid::new_v4().to_string();
+                let next = service
+                    .continuation(
+                        &token,
+                        model,
+                        &body,
+                        &[],
+                        Some(session.as_str()),
+                        ResponseProtocol::Messages,
+                        false,
+                        &next_id,
+                        Instant::now() + Duration::from_secs(5),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(next, Some(Continuation::History(..))));
+            }
+            EofCase::PartialVisibleOutputEofStaysFailed
+            | EofCase::PartialVisibleOutputErrorThenEofStaysFailed
+            | EofCase::Legacy204FailClosed
+            | EofCase::SpoofedEnvFailClosed => {
+                assert_eq!(settled.phase, "failed");
+                let next_id = Uuid::new_v4().to_string();
+                let err = service
+                    .continuation(
+                        &token,
+                        model,
+                        &body,
+                        &[],
+                        Some(session.as_str()),
+                        ResponseProtocol::Messages,
+                        false,
+                        &next_id,
+                        Instant::now() + Duration::from_secs(5),
+                        None,
+                    )
+                    .await
+                    .err()
+                    .expect("缺少可信收口证明时同文重试应维持 409 fail-closed");
+                assert!(matches!(err, AppError::AgyToolContinuationTerminal { .. }));
+            }
+        }
+    }
+}

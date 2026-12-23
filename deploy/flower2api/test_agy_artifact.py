@@ -4623,8 +4623,12 @@ with tempfile.TemporaryDirectory() as folder:
                         reject_side(number + 2, [row('旧问题'), row('旧回复', 'model'), *side_input],
                                     'agy_tui_session_busy', diagnostic_code='agy_tui_distinct_text_history',
                                     system=first_system, **flags)
-                        reject_side(number + 3, side_input, 'agy_tui_session_busy', system=first_system,
+                        # 同文带工具首轮仍须与在途无工具单轮双向互斥；带历史的带工具请求亦继续互斥。
+                        reject_side(number + 3, first_input, 'agy_tui_session_busy', system=first_system,
                                     tools=fetch_tools, **flags)
+                        reject_side(number + 13, [row('旧问题'), row('旧回复', 'model'), *side_input],
+                                    'agy_tui_session_busy', diagnostic_code='agy_tui_distinct_text_history',
+                                    system=first_system, tools=fetch_tools, **flags)
                         input_key = supervisor._history_key(side_input)
                         prompt_sha = sha256(side_input[0]['parts'][0]['text'].encode()).hexdigest()
                         for offset, receipt_type, key, code in (

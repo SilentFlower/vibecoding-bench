@@ -1,5 +1,5 @@
 //! 现有账号发送器内的AGY监督协议，HTTP结束与原工具轮结束分别计数。
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Error as IoError, Result as IoResult, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -33,6 +33,149 @@ use crate::service::runtime_transport::{SenderConfig, now_ms, read_config};
 
 const SUPERVISOR_RSS_BUDGET: u64 = 256 * 1024 * 1024;
 const SUPERVISOR_REAP_INTERVAL: Duration = Duration::from_secs(15);
+const FINALIZED_CACHE_LIMIT: usize = 512;
+const FINALIZED_CACHE_TTL: Duration = Duration::from_secs(300);
+/// 发送器单次取消对账的硬预算，严格远小于远端隧道控制读超时（15 秒），避免误杀 SSH 隧道。
+pub(crate) const CANCEL_AWAIT_BUDGET: Duration = Duration::from_secs(5);
+const EXIT_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 发送器对携带终态等待头的 `/internal/agy/cancel` 的受控对账结果。
+#[derive(Debug)]
+pub(crate) enum AgyCancelOutcome {
+    Finalized {
+        event: Value,
+        tool_delivery_event: Option<Value>,
+        search_result_emitted: bool,
+    },
+    Closing,
+    Closed,
+    Unknown,
+}
+
+/// 区分向监督器 stdin 写入前的确定失败与写入开始后的未知故障，避免锁等待超时残留虚假 active。
+enum SendError {
+    BeforeWrite(AppError),
+    WriteFailed(AppError),
+}
+
+impl SendError {
+    fn into_error(self) -> AppError {
+        match self {
+            Self::BeforeWrite(error) | Self::WriteFailed(error) => error,
+        }
+    }
+}
+
+/// 统一持锁管理活跃登记与有界终态缓存，确保 `active -> finalized` 原子移交零空窗。
+#[derive(Default)]
+struct JobLedger {
+    active: HashMap<String, ActiveJob>,
+    finalized: HashMap<String, FinalizedJob>,
+}
+
+/// 活跃作业归属及对账所需的小体量已核验证明。
+#[derive(Clone)]
+struct ActiveJob {
+    api_token_id: i64,
+    tool_delivery_event: Option<Value>,
+    search_result_emitted: bool,
+}
+
+/// 监督器已发出 `job_finalized` 后的有界缓存记录。
+#[derive(Clone)]
+struct FinalizedJob {
+    api_token_id: i64,
+    event: Value,
+    tool_delivery_event: Option<Value>,
+    search_result_emitted: bool,
+    recorded_at: Instant,
+}
+
+/// 仅保留网关终态核验与诊断所需的小体量标量/结构字段，防止终态缓存占用过多内存。
+/// @param event 发送器已验证身份的 `job_finalized` 原始事件。@return 裁剪后的终态事件副本。
+fn prune_finalized_event(event: &Value) -> Value {
+    const KEEP_KEYS: &[&str] = &[
+        "protocol",
+        "schema_version",
+        "type",
+        "request_id",
+        "account_id",
+        "environment_id",
+        "environment_generation",
+        "source_sha256",
+        "backend",
+        "protocol_version",
+        "adapter_revision",
+        "status",
+        "tool_history_ready",
+        "credential_generation",
+        "history_closed",
+        "tui_diagnostic",
+        "capture_status",
+    ];
+    let Some(object) = event.as_object() else {
+        return Value::Null;
+    };
+    let mut kept = serde_json::Map::with_capacity(KEEP_KEYS.len());
+    for &key in KEEP_KEYS {
+        if let Some(value) = object.get(key) {
+            kept.insert(key.to_owned(), value.clone());
+        }
+    }
+    Value::Object(kept)
+}
+
+/// 仅保留网关 `tui_tool_delivery_matches` 核验所需的送达事件字段。
+/// @param event 发送器已验证身份的 `tool_results_delivered` 事件。@return 裁剪后的送达事件副本。
+fn prune_tool_delivery_event(event: &Value) -> Value {
+    const KEEP_KEYS: &[&str] = &[
+        "protocol",
+        "schema_version",
+        "type",
+        "request_id",
+        "account_id",
+        "environment_id",
+        "environment_generation",
+        "source_sha256",
+        "backend",
+        "protocol_version",
+        "adapter_revision",
+        "credential_generation",
+    ];
+    let Some(object) = event.as_object() else {
+        return Value::Null;
+    };
+    let mut kept = serde_json::Map::with_capacity(KEEP_KEYS.len() + 1);
+    for &key in KEEP_KEYS {
+        if let Some(value) = object.get(key) {
+            kept.insert(key.to_owned(), value.clone());
+        }
+    }
+    kept.insert(
+        "event".into(),
+        json!({
+            "type": "tool_results_delivered",
+            "previous_request_id": event["event"]["previous_request_id"],
+        }),
+    );
+    Value::Object(kept)
+}
+
+/// 清理过期终态并在超限时淘汰最旧记录，保证发送器终态缓存内存严格有界。
+/// @param cache 终态缓存映射。@param now 当前单调时钟。@return 无。
+fn prune_finalized_cache(cache: &mut HashMap<String, FinalizedJob>, now: Instant) {
+    cache.retain(|_, item| now.saturating_duration_since(item.recorded_at) <= FINALIZED_CACHE_TTL);
+    while cache.len() >= FINALIZED_CACHE_LIMIT {
+        let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, item)| item.recorded_at)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        cache.remove(&oldest);
+    }
+}
 
 /// 单账号监督进程池，热配置更换前要求原活动已收口。
 #[derive(Default)]
@@ -61,7 +204,8 @@ struct Controller {
     input: Mutex<ChildStdin>,
     child: Mutex<Child>,
     requests: Mutex<HashMap<String, Subscriber>>,
-    active: Mutex<HashSet<String>>,
+    ledger: Mutex<JobLedger>,
+    job_done: Arc<Notify>,
     closed: AtomicBool,
     tool_handoff: AtomicBool,
     tool_history_recovery: AtomicBool,
@@ -133,7 +277,7 @@ fn write_private(path: &Path, value: &Value) -> Result<(), AppError> {
 impl Controller {
     async fn idle(&self) -> bool {
         let requests = self.requests.lock().await;
-        requests.is_empty() && self.active.lock().await.is_empty()
+        requests.is_empty() && self.ledger.lock().await.active.is_empty()
     }
 
     async fn resident_bytes(&self) -> Option<(u32, u64)> {
@@ -154,19 +298,30 @@ impl Controller {
     }
 
     async fn send(&self, value: &Value) -> Result<(), AppError> {
+        self.send_until(value, Instant::now() + Duration::from_secs(5))
+            .await
+            .map_err(SendError::into_error)
+    }
+
+    async fn send_until(&self, value: &Value, deadline: Instant) -> Result<(), SendError> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(unavailable());
+            return Err(SendError::BeforeWrite(unavailable()));
         }
-        let mut raw = serde_json::to_vec(value).map_err(|_| unavailable())?;
+        let mut raw = serde_json::to_vec(value).map_err(|_| SendError::BeforeWrite(unavailable()))?;
         raw.push(b'\n');
-        let mut input = self.input.lock().await;
-        timeout(Duration::from_secs(5), async {
+        let mut input = timeout_at(deadline, self.input.lock())
+            .await
+            .map_err(|_| SendError::BeforeWrite(unavailable()))?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SendError::BeforeWrite(unavailable()));
+        }
+        timeout_at(deadline, async {
             input.write_all(&raw).await?;
             input.flush().await
         })
         .await
-        .map_err(|_| unavailable())?
-        .map_err(|_| unavailable())
+        .map_err(|_| SendError::WriteFailed(unavailable()))?
+        .map_err(|_| SendError::WriteFailed(unavailable()))
     }
 
     async fn dispatch(&self, event: Value, wire_bytes: usize) -> Result<(), AppError> {
@@ -174,8 +329,9 @@ impl Controller {
             return Ok(());
         };
         let request_id = request_id.to_string();
+        let kind = event["type"].as_str();
         let terminal = matches!(
-            event["type"].as_str(),
+            kind,
             Some(
                 "job_finalized"
                     | "rejected"
@@ -185,12 +341,43 @@ impl Controller {
                     | "status"
             )
         );
-        // 活动覆盖异常收口和工具等待，直到监督层确认物理作业已结束。
-        if event["type"] == "job_finalized" {
-            self.active.lock().await.remove(&request_id);
+        // 在单一账本锁内原子记录进展并完成 active -> finalized 移交，彻底消除对账读取空窗。
+        if kind == Some("search_result") {
+            if let Some(job) = self.ledger.lock().await.active.get_mut(&request_id) {
+                job.search_result_emitted = true;
+            }
+        } else if kind == Some("native_event")
+            && event["event"]["type"] == "tool_results_delivered"
+        {
+            if let Some(job) = self.ledger.lock().await.active.get_mut(&request_id)
+                && job.tool_delivery_event.is_none()
+            {
+                job.tool_delivery_event = Some(prune_tool_delivery_event(&event));
+            }
         }
-        if event["type"] == "rejected" {
-            self.active.lock().await.remove(&request_id);
+        // 活动覆盖异常收口和工具等待，直到监督层确认物理作业已结束。
+        if kind == Some("job_finalized") {
+            {
+                let mut ledger = self.ledger.lock().await;
+                if let Some(job) = ledger.active.remove(&request_id) {
+                    let now = Instant::now();
+                    prune_finalized_cache(&mut ledger.finalized, now);
+                    ledger.finalized.insert(
+                        request_id.clone(),
+                        FinalizedJob {
+                            api_token_id: job.api_token_id,
+                            event: prune_finalized_event(&event),
+                            tool_delivery_event: job.tool_delivery_event,
+                            search_result_emitted: job.search_result_emitted,
+                            recorded_at: now,
+                        },
+                    );
+                }
+            }
+            self.job_done.notify_waiters();
+        } else if kind == Some("rejected") {
+            self.ledger.lock().await.active.remove(&request_id);
+            self.job_done.notify_waiters();
         }
         let mut requests = self.requests.lock().await;
         if let Some(subscriber) = requests.get(&request_id) {
@@ -386,7 +573,7 @@ impl AgyPool {
         let Some(controller) = state.controller.as_ref() else {
             return;
         };
-        let idle = controller.active.lock().await.is_empty();
+        let idle = controller.ledger.lock().await.active.is_empty();
         if idle {
             controller.stop().await;
         }
@@ -400,19 +587,22 @@ impl AgyPool {
         api_token_id: i64,
         first_output_timeout: bool,
     ) -> Result<(), AppError> {
-        let controller = self.state.lock().await.controller.clone();
-        let Some(controller) = controller else {
+        let op_deadline = Instant::now() + CANCEL_AWAIT_BUDGET;
+        let state = timeout_at(op_deadline, self.state.lock())
+            .await
+            .map_err(|_| unavailable())?;
+        let Some(controller) = state.controller.clone() else {
             return Ok(());
         };
+        drop(state);
         {
-            let requests = controller.requests.lock().await;
-            if !controller.active.lock().await.contains(request_id) {
+            let ledger = timeout_at(op_deadline, controller.ledger.lock())
+                .await
+                .map_err(|_| unavailable())?;
+            let Some(job) = ledger.active.get(request_id) else {
                 return Ok(());
-            }
-            if requests
-                .get(request_id)
-                .is_none_or(|request| request.api_token_id != api_token_id)
-            {
+            };
+            if job.api_token_id != api_token_id {
                 return Err(AppError::Unauthorized);
             }
         }
@@ -421,7 +611,98 @@ impl AgyPool {
         if first_output_timeout && controller.text_timeout_recovery.load(Ordering::Acquire) {
             command["first_output_timeout"] = Value::Bool(true);
         }
-        controller.send(&command).await
+        controller
+            .send_until(&command, op_deadline)
+            .await
+            .map_err(SendError::into_error)
+    }
+
+    /// 登记取消并在统一绝对截止预算内短等监督器真实终态，供私有流提前断开后对账。
+    /// @param request_id 原尝试身份。@param api_token_id 原调用方。
+    /// @param first_output_timeout 是否由首输出超时触发。@param budget 单次控制请求总预算（严格低于隧道 15 秒读超时）。
+    /// @return 已核验终态、收口中、监督器关闭或未知状态。
+    pub(crate) async fn cancel_await_finalized(
+        &self,
+        request_id: &str,
+        api_token_id: i64,
+        first_output_timeout: bool,
+        budget: Duration,
+    ) -> Result<AgyCancelOutcome, AppError> {
+        let op_deadline = Instant::now() + budget;
+        let Ok(state) = timeout_at(op_deadline, self.state.lock()).await else {
+            return Ok(AgyCancelOutcome::Closing);
+        };
+        let Some(controller) = state.controller.clone() else {
+            return Ok(if state.retiring {
+                AgyCancelOutcome::Closing
+            } else {
+                AgyCancelOutcome::Unknown
+            });
+        };
+        drop(state);
+
+        let mut cancel_sent = false;
+        while Instant::now() < op_deadline {
+            // 先登记等待再在同一账本锁内原子核对 finalized 与 active，彻底消除移交空窗与丢唤醒竞态。
+            let notified = controller.job_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            {
+                let Ok(mut ledger) = timeout_at(op_deadline, controller.ledger.lock()).await else {
+                    return Ok(AgyCancelOutcome::Closing);
+                };
+                prune_finalized_cache(&mut ledger.finalized, Instant::now());
+                if let Some(entry) = ledger.finalized.get(request_id) {
+                    if entry.api_token_id != api_token_id {
+                        return Err(AppError::Unauthorized);
+                    }
+                    return Ok(AgyCancelOutcome::Finalized {
+                        event: entry.event.clone(),
+                        tool_delivery_event: entry.tool_delivery_event.clone(),
+                        search_result_emitted: entry.search_result_emitted,
+                    });
+                }
+                if let Some(job) = ledger.active.get(request_id) {
+                    if job.api_token_id != api_token_id {
+                        return Err(AppError::Unauthorized);
+                    }
+                    if controller.closed.load(Ordering::Acquire) {
+                        return Ok(AgyCancelOutcome::Closed);
+                    }
+                } else {
+                    return Ok(if controller.closed.load(Ordering::Acquire) {
+                        AgyCancelOutcome::Closed
+                    } else {
+                        AgyCancelOutcome::Unknown
+                    });
+                }
+            }
+
+            if !cancel_sent {
+                let mut command = json!({"schema_version":1,"type":"cancel",
+                    "request_id":request_id,"api_token_id":api_token_id});
+                if first_output_timeout && controller.text_timeout_recovery.load(Ordering::Acquire)
+                {
+                    command["first_output_timeout"] = Value::Bool(true);
+                }
+                match controller.send_until(&command, op_deadline).await {
+                    Ok(()) => cancel_sent = true,
+                    Err(_) => {
+                        return Ok(if controller.closed.load(Ordering::Acquire) {
+                            AgyCancelOutcome::Closed
+                        } else {
+                            AgyCancelOutcome::Closing
+                        });
+                    }
+                }
+            }
+
+            if timeout_at(op_deadline, notified).await.is_err() {
+                return Ok(AgyCancelOutcome::Closing);
+            }
+        }
+        Ok(AgyCancelOutcome::Closing)
     }
 
     /// 沿原监督器完成工具回填，保持零模型发送。@param input 原归属和真实结果。@param deadline 原单调截止。@return 已核验的收口回执。
@@ -509,7 +790,7 @@ impl AgyPool {
             if controller.identity == identity && !controller.closed.load(Ordering::Acquire) {
                 return Ok(controller.clone());
             }
-            if !controller.active.lock().await.is_empty() {
+            if !controller.ledger.lock().await.active.is_empty() {
                 return Err(AppError::ServiceUnavailable(
                     "AGY原代次仍有活动，请等待收口".into(),
                 ));
@@ -591,7 +872,8 @@ impl AgyPool {
             input: Mutex::new(input),
             child: Mutex::new(child),
             requests: Mutex::new(HashMap::new()),
-            active: Mutex::new(HashSet::new()),
+            ledger: Mutex::new(JobLedger::default()),
+            job_done: Arc::new(Notify::new()),
             closed: AtomicBool::new(false),
             tool_handoff: AtomicBool::new(false),
             tool_history_recovery: AtomicBool::new(false),
@@ -694,6 +976,19 @@ impl AgyPool {
             if let Some(controller) = weak.upgrade() {
                 controller.closed.store(true, Ordering::Release);
                 controller.requests.lock().await.clear();
+                controller.job_done.notify_waiters();
+                // 确认旧监督器子进程物理退出后再清空活动登记，避免异常关闭后残留 active 永久阻塞新控制器（503）。
+                // 若未落盘 stopped.json，后续重建仍由 requires_reconciliation 强制对账。
+                let mut child = controller.child.lock().await;
+                if child.try_wait().ok().flatten().is_none()
+                    && timeout(EXIT_REAP_TIMEOUT, child.wait()).await.is_err()
+                {
+                    let _ = child.kill().await;
+                    let _ = timeout(EXIT_REAP_TIMEOUT, child.wait()).await;
+                }
+                drop(child);
+                controller.ledger.lock().await.active.clear();
+                controller.job_done.notify_waiters();
             }
         });
         timeout(Duration::from_secs(10), ready_receiver)
@@ -853,9 +1148,8 @@ impl AgyPool {
         let (sender, receiver) = mpsc::channel(16);
         {
             let mut requests = controller.requests.lock().await;
-            if requests.contains_key(&request_id)
-                || controller.active.lock().await.contains(&request_id)
-            {
+            let mut ledger = controller.ledger.lock().await;
+            if requests.contains_key(&request_id) || ledger.active.contains_key(&request_id) {
                 return Err(AppError::BadRequest("AGY请求已经登记".into()));
             }
             requests.insert(
@@ -865,7 +1159,14 @@ impl AgyPool {
                     api_token_id,
                 },
             );
-            controller.active.lock().await.insert(request_id.clone());
+            ledger.active.insert(
+                request_id.clone(),
+                ActiveJob {
+                    api_token_id,
+                    tool_delivery_event: None,
+                    search_result_emitted: false,
+                },
+            );
         }
         drop(state);
         let guard = CancelOnDrop {
@@ -874,9 +1175,20 @@ impl AgyPool {
             api_token_id,
             complete: Arc::new(AtomicBool::new(false)),
         };
-        if let Err(error) = controller.send(&value).await {
+        let send_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+        if let Err(error) = controller.send_until(&value, send_deadline).await {
             controller.requests.lock().await.remove(&request_id);
-            return Err(error);
+            if matches!(error, SendError::BeforeWrite(_)) {
+                // 尚未向监督器 stdin 写出任何字节（如取锁超时或已关闭），同步撤回 active 并返回 TuiSenderUnavailable
+                // 使外层发送器写出 `before-send` 响应头，允许网关安全 restore_unsent() 而不落 failed 409。
+                guard.complete.store(true, Ordering::Release);
+                controller.ledger.lock().await.active.remove(&request_id);
+                controller.job_done.notify_waiters();
+                return Err(AppError::TuiSenderUnavailable(
+                    "AGY账号执行进程暂不可用".into(),
+                ));
+            }
+            return Err(error.into_error());
         }
         let delivered = guard.complete.clone();
         let stream = ReceiverStream::new(receiver).map(move |(event, _permit)| {
@@ -904,7 +1216,7 @@ impl AgyPool {
     /// 读取实际仍在执行或等待工具的请求数。@return 当前物理活动数。
     pub async fn active(&self) -> u64 {
         if let Some(controller) = self.state.lock().await.controller.as_ref() {
-            controller.active.lock().await.len() as u64
+            controller.ledger.lock().await.active.len() as u64
         } else {
             0
         }
@@ -943,7 +1255,7 @@ impl AgyPool {
                 "max_workers":config.agy.as_ref().map(|agy| agy.max_workers)});
         };
         if controller.closed.load(Ordering::Acquire) {
-            return json!({"state":"unknown","active":controller.active.lock().await.len(),
+            return json!({"state":"unknown","active":controller.ledger.lock().await.active.len(),
                 "selected_backend":config.agy.as_ref().map(|agy| agy.backend())});
         }
         let result = controller
@@ -1341,10 +1653,17 @@ for line in sys.stdin:
         pool.reap_idle_supervisor(u64::MAX).await;
         assert!(!root.join("probed").exists());
 
-        controller.active.lock().await.insert("active".into());
+        controller.ledger.lock().await.active.insert(
+            "active".into(),
+            ActiveJob {
+                api_token_id: 1,
+                tool_delivery_event: None,
+                search_result_emitted: false,
+            },
+        );
         pool.reap_idle_supervisor(0).await;
         assert!(!root.join("probed").exists());
-        controller.active.lock().await.clear();
+        controller.ledger.lock().await.active.clear();
         let (sender, _receiver) = mpsc::channel(1);
         controller.requests.lock().await.insert(
             "control".into(),
@@ -1391,7 +1710,14 @@ for line in sys.stdin:
         wait_for_marker(&root.join("probed")).await;
         {
             let _admission = pool.admission().await;
-            controller.active.lock().await.insert("in-window".into());
+            controller.ledger.lock().await.active.insert(
+                "in-window".into(),
+                ActiveJob {
+                    api_token_id: 1,
+                    tool_delivery_event: None,
+                    search_result_emitted: false,
+                },
+            );
         }
         controller
             .dispatch(json!({"type":"job_finalized","request_id":"in-window"}), 64)
@@ -1447,7 +1773,8 @@ for line in sys.stdin:
             input: Mutex::new(input),
             child: Mutex::new(child),
             requests: Mutex::new(HashMap::new()),
-            active: Mutex::new(HashSet::new()),
+            ledger: Mutex::new(JobLedger::default()),
+            job_done: Arc::new(Notify::new()),
             closed: AtomicBool::new(false),
             tool_handoff: AtomicBool::new(false),
             tool_history_recovery: AtomicBool::new(false),
@@ -1558,7 +1885,18 @@ for line in sys.stdin:
                     api_token_id: 7,
                 },
             )])),
-            active: Mutex::new(HashSet::from([request_id.clone()])),
+            ledger: Mutex::new(JobLedger {
+                active: HashMap::from([(
+                    request_id.clone(),
+                    ActiveJob {
+                        api_token_id: 7,
+                        tool_delivery_event: None,
+                        search_result_emitted: false,
+                    },
+                )]),
+                finalized: HashMap::new(),
+            }),
+            job_done: Arc::new(Notify::new()),
             closed: AtomicBool::new(false),
             tool_handoff: AtomicBool::new(false),
             tool_history_recovery: AtomicBool::new(false),
@@ -1632,7 +1970,8 @@ for line in sys.stdin:
             input: Mutex::new(input),
             child: Mutex::new(child),
             requests: Mutex::new(HashMap::new()),
-            active: Mutex::new(HashSet::new()),
+            ledger: Mutex::new(JobLedger::default()),
+            job_done: Arc::new(Notify::new()),
             closed: AtomicBool::new(false),
             tool_handoff: AtomicBool::new(false),
             tool_history_recovery: AtomicBool::new(false),
@@ -1686,5 +2025,319 @@ for line in sys.stdin:
             let (result, ()) = tokio::join!(finishing, reply);
             assert_eq!(result.unwrap(), json!({"input_rejection": code}), "{code}");
         }
+    }
+
+    /// 流订阅已摘除后取消仍按 active 归属校验（防误返 401），终态对账同步带回送达证明与搜索状态，且锁竞争/背压严守统一截止。@return 无。
+    #[tokio::test]
+    async fn cancel_after_subscriber_drop_reconciles_proofs_and_respects_unified_budget() {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let request_id = Uuid::new_v4().to_string();
+        let previous_id = Uuid::new_v4().to_string();
+        let controller = Arc::new(Controller {
+            identity: "synthetic".into(),
+            module_root: "synthetic".into(),
+            input: Mutex::new(input),
+            child: Mutex::new(child),
+            // 刻意不放入 requests，模拟私有流背压摘除或客户端先断开后 active 仍存在。
+            requests: Mutex::new(HashMap::new()),
+            ledger: Mutex::new(JobLedger {
+                active: HashMap::from([(
+                    request_id.clone(),
+                    ActiveJob {
+                        api_token_id: 11,
+                        tool_delivery_event: None,
+                        search_result_emitted: false,
+                    },
+                )]),
+                finalized: HashMap::new(),
+            }),
+            job_done: Arc::new(Notify::new()),
+            closed: AtomicBool::new(false),
+            tool_handoff: AtomicBool::new(false),
+            tool_history_recovery: AtomicBool::new(false),
+            text_timeout_recovery: AtomicBool::new(false),
+            history_fork: AtomicBool::new(false),
+            shadow_session: AtomicBool::new(false),
+            credential_relay: AtomicBool::new(false),
+            client_cwd_hint: AtomicBool::new(false),
+            client_extensions: AtomicBool::new(false),
+            byte_budget: Arc::new(Semaphore::new(1)),
+        });
+        let pool = Arc::new(AgyPool {
+            state: Mutex::new(PoolState {
+                controller: Some(controller.clone()),
+                ..PoolState::default()
+            }),
+            ..AgyPool::default()
+        });
+
+        // 1. 错误令牌仍严格 401；原令牌在 requests 已清空时不再误报 401，并成功写出 cancel。
+        assert!(matches!(
+            pool.cancel(&request_id, 99, false).await,
+            Err(AppError::Unauthorized)
+        ));
+        pool.cancel(&request_id, 11, false).await.unwrap();
+        let line = timeout(Duration::from_secs(1), read_bounded_line(&mut output))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&line).unwrap()["type"], "cancel");
+
+        // 2. 锁竞争（stdin 管道被长期占用或池锁占用）时，cancel_await_finalized 严守统一截止并在预算内返回 Closing。
+        let started = Instant::now();
+        {
+            let _hold_input = controller.input.lock().await;
+            let outcome = pool
+                .cancel_await_finalized(&request_id, 11, false, Duration::from_millis(80))
+                .await
+                .unwrap();
+            assert!(matches!(outcome, AgyCancelOutcome::Closing));
+        }
+        assert!(started.elapsed() < Duration::from_millis(400));
+
+        // 3. 监督器先后送出 tool_results_delivered、search_result 与 job_finalized 后，对账立即返回全部已裁剪证明并拦住异令牌。
+        controller
+            .dispatch(
+                json!({
+                    "protocol": "agy-account-supervisor",
+                    "schema_version": 1,
+                    "type": "native_event",
+                    "request_id": request_id,
+                    "account_id": 17,
+                    "environment_id": "env-1",
+                    "environment_generation": 2,
+                    "backend": "agy_tui",
+                    "protocol_version": 2,
+                    "adapter_revision": "a".repeat(64),
+                    "credential_generation": 5,
+                    "event": {
+                        "type": "tool_results_delivered",
+                        "previous_request_id": previous_id,
+                    }
+                }),
+                256,
+            )
+            .await
+            .unwrap();
+        controller
+            .dispatch(
+                json!({
+                    "type": "search_result",
+                    "request_id": request_id,
+                    "result": {"sources": [], "usage": {}}
+                }),
+                128,
+            )
+            .await
+            .unwrap();
+        controller
+            .dispatch(
+                json!({
+                    "protocol": "agy-account-supervisor",
+                    "schema_version": 1,
+                    "type": "job_finalized",
+                    "request_id": request_id,
+                    "account_id": 17,
+                    "environment_id": "env-1",
+                    "environment_generation": 2,
+                    "backend": "agy_tui",
+                    "protocol_version": 2,
+                    "adapter_revision": "a".repeat(64),
+                    "credential_generation": 5,
+                    "status": "cancelled",
+                    "tool_history_ready": true,
+                    "extra_bloated_field": "should-be-pruned"
+                }),
+                256,
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            pool.cancel_await_finalized(&request_id, 99, false, Duration::from_millis(200))
+                .await,
+            Err(AppError::Unauthorized)
+        ));
+        let outcome = pool
+            .cancel_await_finalized(&request_id, 11, false, Duration::from_millis(200))
+            .await
+            .unwrap();
+        let AgyCancelOutcome::Finalized {
+            event,
+            tool_delivery_event,
+            search_result_emitted,
+        } = outcome
+        else {
+            panic!("已落缓存的终态应立即返回 Finalized");
+        };
+        assert_eq!(event["status"], "cancelled");
+        assert_eq!(event["tool_history_ready"], true);
+        assert!(event.get("extra_bloated_field").is_none());
+        assert_eq!(
+            tool_delivery_event.as_ref().unwrap()["event"]["previous_request_id"],
+            previous_id
+        );
+        assert!(search_result_emitted);
+    }
+
+    /// 监督器 stdout 异常退出后确认子进程回收、释放残留 active 并唤醒对账等待者返回 Closed，避免永久 503。@return 无。
+    #[tokio::test]
+    async fn abnormal_supervisor_exit_reaps_child_clears_active_and_returns_closed() {
+        let root = temp_dir().join(format!("agy-abnormal-exit-{}", Uuid::new_v4().simple()));
+        let _cleanup = guard(root.clone(), |path| {
+            let _ = fs::remove_dir_all(path);
+        });
+        let config = supervisor_fixture(&root);
+        let package = root.join("agy_runtime");
+        fs::write(
+            package.join("tui_supervisor.py"),
+            r#"
+from pathlib import Path
+import json
+import sys
+from .fixture import schema
+
+config = json.loads(Path(sys.argv[-1]).read_text())
+state = Path(config['work_root'])
+state.mkdir()
+binding = {key: config[key] for key in ('account_id', 'environment_id', 'environment_generation',
+                                        'source_sha256', 'adapter_revision')}
+print(json.dumps({'type': 'supervisor_ready', 'protocol': 'agy-account-supervisor', 'backend': 'agy_tui',
+                  'protocol_version': 2, 'schema_version': schema, **binding}), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    if req['type'] == 'cancel':
+        # 模拟收到取消后不发 job_finalized 直接异常崩溃退出。
+        sys.exit(1)
+"#,
+        )
+        .unwrap();
+
+        let pool = Arc::new(AgyPool::default());
+        let controller = AgyPool::start_controller(&config, "synthetic".into())
+            .await
+            .unwrap();
+        let request_id = Uuid::new_v4().to_string();
+        controller.ledger.lock().await.active.insert(
+            request_id.clone(),
+            ActiveJob {
+                api_token_id: 7,
+                tool_delivery_event: None,
+                search_result_emitted: false,
+            },
+        );
+        pool.state.lock().await.controller = Some(controller.clone());
+
+        let outcome = pool
+            .cancel_await_finalized(&request_id, 7, false, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, AgyCancelOutcome::Closed));
+        timeout(Duration::from_secs(3), async {
+            while pool.active().await != 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("异常退出回收子进程后应释放 active，不再永久卡死 503");
+    }
+
+    /// 核对 P1-1 与 P1-2：并发对账与终态写入在统一账本锁下零空窗（绝不误返 Unknown），
+    /// 且普通提交在获取 stdin 锁超时（写前失败）时同步清零 active 不泄漏。@return 无。
+    #[tokio::test]
+    async fn atomic_handoff_never_returns_unknown_and_prewrite_lock_timeout_clears_active() {
+        let root = temp_dir().join(format!("agy-p1-atomic-{}", Uuid::new_v4().simple()));
+        let _cleanup = guard(root.clone(), |path| {
+            let _ = fs::remove_dir_all(path);
+        });
+        let config = supervisor_fixture(&root);
+        let revision = "a".repeat(64);
+        let mut valid_config = config.clone();
+        if let Some(agy) = valid_config.agy.as_mut() {
+            agy.module_root = format!("/run/v3/agy-kernels/{revision}");
+            agy.work_root = format!("/native/agy/kernels/{revision}");
+        }
+        let config_path = root.join("sender.json");
+        fs::write(&config_path, serde_json::to_vec(&valid_config).unwrap()).unwrap();
+        let pool = Arc::new(AgyPool::default());
+        let identity = controller_identity(&valid_config).unwrap();
+        let controller = AgyPool::start_controller(&config, identity).await.unwrap();
+        pool.state.lock().await.controller = Some(controller.clone());
+
+        // 1. P1-2：持 stdin 锁阻塞 run_job 至截止，触发 SendError::BeforeWrite，确认 active 与 requests 均归零。
+        {
+            let _hold_stdin = controller.input.lock().await;
+            let req_id = Uuid::new_v4().to_string();
+            let result = pool
+                .run_job(
+                    &valid_config,
+                    config_path.to_str().unwrap(),
+                    req_id.clone(),
+                    15,
+                    json!({"schema_version": 1, "type": "submit", "request_id": req_id}),
+                    Instant::now() + Duration::from_millis(60),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(AppError::TuiSenderUnavailable(_))),
+                "取 stdin 锁超时（确定写前失败）应返回 TuiSenderUnavailable 以触发 before-send 契约"
+            );
+            assert_eq!(pool.active().await, 0, "写前失败必须同步撤回 active，禁止泄漏");
+            assert!(controller.requests.lock().await.is_empty());
+        }
+
+        // 2. P1-1：高频并发交错执行 dispatch(job_finalized) 与 cancel_await_finalized，任何一轮都绝不能落入 Unknown 空窗。
+        for _ in 0..32 {
+            let req_id = Uuid::new_v4().to_string();
+            controller.ledger.lock().await.active.insert(
+                req_id.clone(),
+                ActiveJob {
+                    api_token_id: 21,
+                    tool_delivery_event: None,
+                    search_result_emitted: false,
+                },
+            );
+            let pool_reconcile = pool.clone();
+            let ctrl_dispatch = controller.clone();
+            let req_for_dispatch = req_id.clone();
+            let req_for_reconcile = req_id.clone();
+            let dispatch_task = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                ctrl_dispatch
+                    .dispatch(
+                        json!({
+                            "type": "job_finalized",
+                            "request_id": req_for_dispatch,
+                            "status": "cancelled",
+                            "tool_history_ready": true
+                        }),
+                        128,
+                    )
+                    .await
+                    .unwrap();
+            });
+            let reconcile_task = tokio::spawn(async move {
+                pool_reconcile
+                    .cancel_await_finalized(&req_for_reconcile, 21, false, Duration::from_secs(2))
+                    .await
+                    .unwrap()
+            });
+            let (dispatch_res, reconcile_res) = tokio::join!(dispatch_task, reconcile_task);
+            dispatch_res.unwrap();
+            let outcome = reconcile_res.unwrap();
+            assert!(
+                matches!(outcome, AgyCancelOutcome::Finalized { .. }),
+                "统一账本锁原子移交下绝不应出现 Unknown 空窗，实际={outcome:?}"
+            );
+        }
+        controller.stop().await;
     }
 }

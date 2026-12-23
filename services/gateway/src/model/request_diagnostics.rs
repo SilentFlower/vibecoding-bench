@@ -540,6 +540,59 @@ pub struct AgyTuiDiagnostic {
     pub tool_steer_fallback: Option<String>,
 }
 
+/// AGY 工具续轮切入 `tui_history_fork` 时的受控脱敏诊断，仅记录触发子因、位置与字节数元数据，严禁包含任何正文或工具实参。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HistoryForkDiagnostic {
+    /// 触发历史分叉的固定受控子因。
+    pub trigger: String,
+    /// `edited_history` 或运行期分叉时的受控差异类别（如 `prefix_tool_result`、`prefix_text`、`receipt_key_only`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mismatch_kind: Option<String>,
+    /// 原热轮前缀长度（Messages 为扁平化比较项数，Gemini 为轮次数）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_prefix_len: Option<usize>,
+    /// 本次入站前缀长度。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_prefix_len: Option<usize>,
+    /// 首个差异项的 0 基下标。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_diff_index: Option<usize>,
+    /// 首个差异项所属角色（`user` 或 `model`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_diff_role: Option<String>,
+    /// 首个文本差异是否命中 `<system-reminder>` 等系统提醒块。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_diff_is_reminder: Option<bool>,
+    /// 首个差异项原序列化字节长度。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_len_bytes: Option<usize>,
+    /// 首个差异项新序列化字节长度。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_len_bytes: Option<usize>,
+}
+
+impl HistoryForkDiagnostic {
+    /// 构造仅包含受控触发子因的简要分叉诊断。
+    /// @param trigger 受控触发子因枚举值。@return 结构化诊断对象。
+    pub fn simple(trigger: impl Into<String>) -> Self {
+        Self {
+            trigger: trigger.into(),
+            ..Self::default()
+        }
+    }
+
+    /// 构造包含触发子因与受控差异类别的分叉诊断。
+    /// @param trigger 受控触发子因。@param mismatch_kind 受控差异类别或拒绝码。@return 结构化诊断对象。
+    pub fn with_kind(trigger: impl Into<String>, mismatch_kind: impl Into<String>) -> Self {
+        Self {
+            trigger: trigger.into(),
+            mismatch_kind: Some(mismatch_kind.into()),
+            ..Self::default()
+        }
+    }
+}
+
 /// 跨平台入口、执行身份及源事实；不保存正文、凭据或任意原生事件。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -624,6 +677,9 @@ pub struct DiagnosticContext {
     pub tool_continuation_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_continuation_reason: Option<String>,
+    /// 切入 `tui_history_fork` 时的受控脱敏触发子因与首差异位置/长度元数据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_fork_detail: Option<HistoryForkDiagnostic>,
     pub usage: Option<GeminiDiagnosticUsage>,
     pub system_prompt_policy: Option<SystemPromptDiagnostic>,
     pub tool_turn: Option<ToolTurnDiagnostic>,

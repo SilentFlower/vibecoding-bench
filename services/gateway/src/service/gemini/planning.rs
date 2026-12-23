@@ -380,7 +380,11 @@ impl GeminiService {
                     None,
                     batch.signature_keys().collect(),
                 );
-                return Ok(Some(Continuation::History(fork, body_key, Some(next))));
+                return Ok(Some(Continuation::History(
+                    fork.with_history_fork_detail(HistoryForkDiagnostic::simple("foreign_history")),
+                    body_key,
+                    Some(next),
+                )));
             }
             if let Some(origin) = origin {
                 let tui_owned = origin.scope.starts_with("tui:");
@@ -411,18 +415,35 @@ impl GeminiService {
                         return Ok(Some(result));
                     }
                 }
-                let edited_history = tui_owned
-                    && matches!(origin.phase.as_str(), "waiting" | "ready")
-                    && (origin.key != key.exact
-                        || origin.shape != key.shape
-                        || !batch.matches_signatures(&origin.signatures)
-                        || self
-                            .registry()
-                            .turns
-                            .get(&origin.source)
-                            .is_some_and(|turn| {
-                                match_tool_turn(turn, model, &batch, protocol).is_none()
-                            }));
+                let edited_history_detail =
+                    if tui_owned && matches!(origin.phase.as_str(), "waiting" | "ready") {
+                        let turn_diff = self.registry().turns.get(&origin.source).and_then(|turn| {
+                            inspect_tool_turn_match(turn, model, &batch, protocol).err()
+                        });
+                        if let Some(detail) = turn_diff {
+                            Some(detail)
+                        } else if origin.shape != key.shape {
+                            Some(HistoryForkDiagnostic::with_kind(
+                                "edited_history",
+                                "call_shape",
+                            ))
+                        } else if !batch.matches_signatures(&origin.signatures) {
+                            Some(HistoryForkDiagnostic::with_kind(
+                                "edited_history",
+                                "call_signature",
+                            ))
+                        } else if origin.key != key.exact {
+                            Some(HistoryForkDiagnostic::with_kind(
+                                "edited_history",
+                                "receipt_key_only",
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                let edited_history = edited_history_detail.is_some();
                 // phase="orphaned" 仅在 V2 尝试确认物理收口后落盘，无需额外依赖 source_closed=1，
                 // 以兼容升级前存量 DB 中遗留的 phase="orphaned" 且 source_closed=0 记录并自动恢复。
                 // 同一输入的已恢复回复已在上面重读。原轮已成功且关闭后，裁剪前文或修订结果
@@ -484,7 +505,20 @@ impl GeminiService {
                         batch.signature_keys().collect(),
                     );
                     next.recovered = origin.phase == "orphaned";
-                    return Ok(Some(Continuation::History(fork, body_key, Some(next))));
+                    let detail = if let Some(detail) = edited_history_detail {
+                        detail
+                    } else if different_live_input {
+                        HistoryForkDiagnostic::simple("different_live_input")
+                    } else if origin.phase == "orphaned" {
+                        HistoryForkDiagnostic::simple("orphaned")
+                    } else {
+                        HistoryForkDiagnostic::simple("source_closed")
+                    };
+                    return Ok(Some(Continuation::History(
+                        fork.with_history_fork_detail(detail),
+                        body_key,
+                        Some(next),
+                    )));
                 }
             }
         }
@@ -674,6 +708,7 @@ impl GeminiService {
                             followup_system: None,
                             history_only: false,
                             independent_history: false,
+                            history_fork_detail: None,
                             settled: false,
                             configured_mode: turn.configured_mode,
                             mode: turn.mode,
@@ -861,7 +896,13 @@ impl GeminiService {
             }
             if matches!(saved.phase.as_str(), "orphaned" | "success") {
                 // 前一分支仍留在账本。竞争的读者都计算出同一个后续认领键。
-                let key = fork.history_after(&saved.attempt);
+                let key = fork.history_after(&saved.attempt).with_history_fork_detail(
+                    HistoryForkDiagnostic::simple(if saved.phase == "orphaned" {
+                        "orphaned"
+                    } else {
+                        "source_closed"
+                    }),
+                );
                 let mut next =
                     Receipt::new(&key, saved.account, saved.scope, None, saved.signatures);
                 next.source = saved.attempt;
@@ -1316,6 +1357,25 @@ impl GeminiService {
                 None
             };
             let previous_replay = registry.replays.insert(receipt.key.clone(), replay.clone());
+            let independent_history = key.history_fork.is_some()
+                || missing_hot_turn
+                || updated_retry
+                || recovering && key.followup.is_some();
+            let history_fork_detail = if independent_history {
+                key.history_fork_detail.clone().or_else(|| {
+                    Some(HistoryForkDiagnostic::simple(if missing_hot_turn {
+                        "missing_hot_turn"
+                    } else if updated_retry {
+                        "updated_retry"
+                    } else if recovering && key.followup.is_some() {
+                        "followup_recovery"
+                    } else {
+                        "history_fork"
+                    }))
+                })
+            } else {
+                None
+            };
             ContinuationClaim {
                 service: self.clone(),
                 key: parked_turn,
@@ -1327,10 +1387,8 @@ impl GeminiService {
                 fresh_batch,
                 followup_system,
                 history_only: true,
-                independent_history: key.history_fork.is_some()
-                    || missing_hot_turn
-                    || updated_retry
-                    || recovering && key.followup.is_some(),
+                independent_history,
+                history_fork_detail,
                 settled: false,
                 configured_mode: AgyToolContinuationMode::History,
                 mode: AgyToolContinuationMode::History,

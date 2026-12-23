@@ -948,82 +948,297 @@ pub(super) fn gemini_prefix_turn_matches(actual: &Value, expected: &Value) -> bo
         })
 }
 
+/// 将入站角色值归一化为受控枚举（`user` / `model`），避免将未校验的任意外部字符串写入诊断。
+/// @param raw 入站 `role` 原始值。@param default_user 缺省时是否按 Gemini 契约视为 `user`。@return 受控角色名。
+fn normalized_role(raw: Option<&str>, default_user: bool) -> Option<&'static str> {
+    match raw {
+        Some("user") => Some("user"),
+        Some("model") => Some("model"),
+        None if default_user => Some("user"),
+        _ => None,
+    }
+}
+
+/// 分类单个差异片段或消息行的受控块类型及提醒标记，仅产出固定枚举，绝不保留正文内容。
+/// @param actual 本次入站分片或消息行。@param expected 原热轮分片或消息行。
+/// @param plain_user 是否为扁平化后的普通用户分片。@param default_user 缺省角色是否按 Gemini 规则视为 `user`。
+/// @return (受控差异类型, 角色名, 是否命中系统提醒)。
+fn classify_prefix_diff(
+    actual: &Value,
+    expected: &Value,
+    plain_user: bool,
+    default_user: bool,
+) -> (&'static str, Option<String>, Option<bool>) {
+    let classify_part = |part: &Value| -> (&'static str, Option<bool>) {
+        if part.get("functionResponse").is_some() {
+            ("prefix_tool_result", None)
+        } else if part.get("functionCall").is_some() {
+            ("prefix_tool_call", None)
+        } else if part.get("inlineData").is_some() || part.get("inline_data").is_some() {
+            ("prefix_media", None)
+        } else if part.get("text").is_some() {
+            ("prefix_text", Some(messages::is_system_reminder_part(part)))
+        } else {
+            ("prefix_other", None)
+        }
+    };
+    if plain_user {
+        let (kind_a, rem_a) = classify_part(actual);
+        let (kind_e, rem_e) = classify_part(expected);
+        let kind = if kind_a == kind_e {
+            kind_a
+        } else if kind_a == "prefix_text" || kind_e == "prefix_text" {
+            "prefix_text"
+        } else {
+            "prefix_other"
+        };
+        let is_rem = match (rem_a, rem_e) {
+            (Some(a), Some(e)) => Some(a || e),
+            (Some(a), None) => Some(a),
+            (None, Some(e)) => Some(e),
+            (None, None) => None,
+        };
+        return (kind, Some("user".into()), is_rem);
+    }
+    let role_a = normalized_role(actual.get("role").and_then(Value::as_str), default_user);
+    let role_e = normalized_role(expected.get("role").and_then(Value::as_str), default_user);
+    let role = role_a.or(role_e).map(str::to_owned);
+    if role_a != role_e {
+        return ("prefix_other", role, None);
+    }
+    if let (Some(parts_a), Some(parts_e)) = (
+        actual.get("parts").and_then(Value::as_array),
+        expected.get("parts").and_then(Value::as_array),
+    ) {
+        if let Some((pa, pe)) = parts_a
+            .iter()
+            .zip(parts_e.iter())
+            .find(|(pa, pe)| !json_matches(pa, pe, false))
+        {
+            let (kind_a, rem_a) = classify_part(pa);
+            let (kind_e, rem_e) = classify_part(pe);
+            let kind = if kind_a == kind_e { kind_a } else { "prefix_other" };
+            let is_rem = match (rem_a, rem_e) {
+                (Some(a), Some(e)) => Some(a || e),
+                (Some(a), None) => Some(a),
+                (None, Some(e)) => Some(e),
+                (None, None) => None,
+            };
+            return (kind, role, is_rem);
+        }
+        if parts_a.len() != parts_e.len() {
+            let extra = if parts_a.len() > parts_e.len() {
+                &parts_a[parts_e.len()]
+            } else {
+                &parts_e[parts_a.len()]
+            };
+            let (kind, rem) = classify_part(extra);
+            return (kind, role, rem);
+        }
+    }
+    ("prefix_other", role, None)
+}
+
+/// 统计 JSON 节点的序列化字节长度，仅用于脱敏长度对比。
+/// @param value 待测量 JSON 节点。@return 序列化字节数。
+fn json_byte_len(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
+}
+
+/// 统一按行比较前缀并在不匹配时产出脱敏差异诊断（复用 Gemini 与普通历史路径，消除重复遍历）。
+/// @param prefix 本次入站前缀行。@param old 原热轮前缀行。@param default_user 是否按 Gemini 规则补齐缺省 `user` 角色。
+/// @param matches 单行等价谓词。@return 匹配返回 `Ok(())`，否则返回首差异诊断。
+fn compare_prefix_rows(
+    prefix: &[Value],
+    old: &[Value],
+    default_user: bool,
+    matches: fn(&Value, &Value) -> bool,
+) -> Result<(), HistoryForkDiagnostic> {
+    if let Some((index, (actual, expected))) = prefix
+        .iter()
+        .zip(old)
+        .enumerate()
+        .find(|(_, (actual, expected))| !matches(actual, expected))
+    {
+        let (kind, role, is_rem) = classify_prefix_diff(actual, expected, false, default_user);
+        return Err(HistoryForkDiagnostic {
+            trigger: "edited_history".into(),
+            mismatch_kind: Some(kind.into()),
+            old_prefix_len: Some(old.len()),
+            new_prefix_len: Some(prefix.len()),
+            first_diff_index: Some(index),
+            first_diff_role: role,
+            first_diff_is_reminder: is_rem,
+            old_len_bytes: Some(json_byte_len(expected)),
+            new_len_bytes: Some(json_byte_len(actual)),
+        });
+    }
+    if prefix.len() != old.len() {
+        let index = prefix.len().min(old.len());
+        return Err(HistoryForkDiagnostic {
+            trigger: "edited_history".into(),
+            mismatch_kind: Some("prefix_count".into()),
+            old_prefix_len: Some(old.len()),
+            new_prefix_len: Some(prefix.len()),
+            first_diff_index: Some(index),
+            first_diff_role: None,
+            first_diff_is_reminder: None,
+            old_len_bytes: old.get(index).map(json_byte_len),
+            new_len_bytes: prefix.get(index).map(json_byte_len),
+        });
+    }
+    Ok(())
+}
+
+/// 复用同一套热轮前缀、签名与调用参数规则执行匹配；不匹配时同步产出脱敏首差异诊断，避免维护双套比较器。
+/// @param turn 原内存工具轮。@param model 本次公开模型。@param batch 本次入站工具批次。@param protocol 入口协议。
+/// @return 匹配成功返回结果配对下标；不匹配返回 `HistoryForkDiagnostic`。
+pub(super) fn inspect_tool_turn_match(
+    turn: &ToolTurn,
+    model: &str,
+    batch: &ToolBatch<'_>,
+    protocol: ResponseProtocol,
+) -> Result<Vec<usize>, HistoryForkDiagnostic> {
+    let Some(old) = turn.contents.as_array() else {
+        return Err(HistoryForkDiagnostic::with_kind("edited_history", "prefix_other"));
+    };
+    let calls = &batch.calls;
+    if turn.model.requested != model || calls.len() != turn.calls.len() {
+        return Err(HistoryForkDiagnostic::with_kind("edited_history", "call_shape"));
+    }
+    if turn.tui_revision.is_some() && matches!(protocol, ResponseProtocol::Messages) {
+        let mut expected = messages_prefix_parts(old).enumerate();
+        let mut actual_iter = messages_prefix_parts(batch.prefix()).enumerate();
+        loop {
+            match (actual_iter.next(), expected.next()) {
+                (Some((index, (plain_a, actual))), Some((_, (plain_e, entry)))) => {
+                    if plain_a != plain_e || !json_matches(actual, entry, false) {
+                        let (kind, role, is_rem) =
+                            classify_prefix_diff(actual, entry, plain_a && plain_e, false);
+                        let old_len = index + 1 + expected.count();
+                        let new_len = index + 1 + actual_iter.count();
+                        return Err(HistoryForkDiagnostic {
+                            trigger: "edited_history".into(),
+                            mismatch_kind: Some(kind.into()),
+                            old_prefix_len: Some(old_len),
+                            new_prefix_len: Some(new_len),
+                            first_diff_index: Some(index),
+                            first_diff_role: role,
+                            first_diff_is_reminder: is_rem,
+                            old_len_bytes: Some(json_byte_len(entry)),
+                            new_len_bytes: Some(json_byte_len(actual)),
+                        });
+                    }
+                }
+                (None, None) => break,
+                (actual_next, expected_next) => {
+                    let index = actual_next
+                        .as_ref()
+                        .map(|(i, _)| *i)
+                        .or_else(|| expected_next.as_ref().map(|(i, _)| *i))
+                        .unwrap_or(0);
+                    let new_len = if actual_next.is_some() {
+                        index + 1 + actual_iter.count()
+                    } else {
+                        index
+                    };
+                    let old_len = if expected_next.is_some() {
+                        index + 1 + expected.count()
+                    } else {
+                        index
+                    };
+                    return Err(HistoryForkDiagnostic {
+                        trigger: "edited_history".into(),
+                        mismatch_kind: Some("prefix_count".into()),
+                        old_prefix_len: Some(old_len),
+                        new_prefix_len: Some(new_len),
+                        first_diff_index: Some(index),
+                        first_diff_role: None,
+                        first_diff_is_reminder: None,
+                        old_len_bytes: expected_next.map(|(_, (_, e))| json_byte_len(e)),
+                        new_len_bytes: actual_next.map(|(_, (_, a))| json_byte_len(a)),
+                    });
+                }
+            }
+        }
+    } else if turn.tui_revision.is_some() && matches!(protocol, ResponseProtocol::Gemini) {
+        compare_prefix_rows(batch.prefix(), old, true, gemini_prefix_turn_matches)?;
+    } else {
+        compare_prefix_rows(batch.prefix(), old, false, |actual, expected| {
+            json_matches(actual, expected, false)
+        })?;
+    }
+    if (turn.strict_signatures || matches!(protocol, ResponseProtocol::Messages))
+        && batch.contents[batch.model_index]["parts"]
+            .as_array()
+            .is_none_or(|parts| {
+                parts
+                    .iter()
+                    .filter(|part| part.get("functionCall").is_some())
+                    .zip(&turn.call_signatures)
+                    .any(|(part, original)| {
+                        part.get("thoughtSignature").is_some()
+                            && part["thoughtSignature"].as_str() != original.as_deref()
+                            && !(matches!(protocol, ResponseProtocol::Gemini)
+                                && original.is_none()
+                                && part["thoughtSignature"]
+                                    .as_str()
+                                    .is_some_and(is_gemini_bypass_signature))
+                    })
+            })
+    {
+        return Err(HistoryForkDiagnostic::with_kind("edited_history", "call_signature"));
+    }
+    let empty = json!({});
+    for (index, (call, expected)) in calls.iter().zip(&turn.calls).enumerate() {
+        let args = call.get("args").unwrap_or(&empty);
+        let original = expected.get("args").unwrap_or(&empty);
+        if call["name"] != expected["name"] {
+            return Err(HistoryForkDiagnostic {
+                trigger: "edited_history".into(),
+                mismatch_kind: Some("call_shape".into()),
+                first_diff_index: Some(index),
+                ..HistoryForkDiagnostic::default()
+            });
+        }
+        let matched = match call.get("id") {
+            // ID 已确定原调用。客户端补全的默认参数在交付原生侧前还原为原参数。
+            Some(id) => {
+                if Some(id) != expected.get("id") {
+                    return Err(HistoryForkDiagnostic {
+                        trigger: "edited_history".into(),
+                        mismatch_kind: Some("call_shape".into()),
+                        first_diff_index: Some(index),
+                        ..HistoryForkDiagnostic::default()
+                    });
+                }
+                turn.tui_revision.is_none() || json_matches(args, original, true)
+            }
+            None => json_matches(args, original, turn.tui_revision.is_some()),
+        };
+        if !matched {
+            return Err(HistoryForkDiagnostic {
+                trigger: "edited_history".into(),
+                mismatch_kind: Some("call_args".into()),
+                first_diff_index: Some(index),
+                old_len_bytes: Some(json_byte_len(original)),
+                new_len_bytes: Some(json_byte_len(args)),
+                ..HistoryForkDiagnostic::default()
+            });
+        }
+    }
+    batch
+        .pair(&turn.calls)
+        .ok_or_else(|| HistoryForkDiagnostic::with_kind("edited_history", "call_shape"))
+}
+
 pub(super) fn match_tool_turn(
     turn: &ToolTurn,
     model: &str,
     batch: &ToolBatch<'_>,
     protocol: ResponseProtocol,
 ) -> Option<Vec<usize>> {
-    let old = turn.contents.as_array()?;
-    let calls = &batch.calls;
-    if turn.model.requested != model || calls.len() != turn.calls.len() {
-        return None;
-    }
-    if turn.tui_revision.is_some() && matches!(protocol, ResponseProtocol::Messages) {
-        let mut expected = messages_prefix_parts(old);
-        for (plain, actual) in messages_prefix_parts(batch.prefix()) {
-            let (other, entry) = expected.next()?;
-            if plain != other || !json_matches(actual, entry, false) {
-                return None;
-            }
-        }
-        if expected.next().is_some() {
-            return None;
-        }
-    } else if turn.tui_revision.is_some() && matches!(protocol, ResponseProtocol::Gemini) {
-        if batch.prefix().len() != old.len()
-            || !batch
-                .prefix()
-                .iter()
-                .zip(old)
-                .all(|(actual, expected)| gemini_prefix_turn_matches(actual, expected))
-        {
-            return None;
-        }
-    } else if batch.prefix().len() != old.len()
-        || !batch
-            .prefix()
-            .iter()
-            .zip(old)
-            .all(|(actual, expected)| json_matches(actual, expected, false))
-    {
-        return None;
-    }
-    if (turn.strict_signatures || matches!(protocol, ResponseProtocol::Messages))
-        && batch.contents[batch.model_index]["parts"]
-            .as_array()?
-            .iter()
-            .filter(|part| part.get("functionCall").is_some())
-            .zip(&turn.call_signatures)
-            .any(|(part, original)| {
-                part.get("thoughtSignature").is_some()
-                    && part["thoughtSignature"].as_str() != original.as_deref()
-                    && !(matches!(protocol, ResponseProtocol::Gemini)
-                        && original.is_none()
-                        && part["thoughtSignature"]
-                            .as_str()
-                            .is_some_and(is_gemini_bypass_signature))
-            })
-    {
-        return None;
-    }
-    let empty = json!({});
-    if !calls.iter().zip(&turn.calls).all(|(call, expected)| {
-        let args = call.get("args").unwrap_or(&empty);
-        let original = expected.get("args").unwrap_or(&empty);
-        call["name"] == expected["name"]
-            && match call.get("id") {
-                // ID 已确定原调用。客户端补全的默认参数在交付原生侧前还原为原参数。
-                Some(id) => {
-                    Some(id) == expected.get("id")
-                        && (turn.tui_revision.is_none() || json_matches(args, original, true))
-                }
-                None => json_matches(args, original, turn.tui_revision.is_some()),
-            }
-    }) {
-        return None;
-    }
-    batch.pair(&turn.calls)
+    inspect_tool_turn_match(turn, model, batch, protocol).ok()
 }
 
 /// 将已验证的原生 ID 和签名补入历史。@param turn 原归属。@param batch 客户端批次。

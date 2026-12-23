@@ -2828,3 +2828,266 @@ async fn agy_tool_replay_freezes_safeguard_mode_across_streaming_and_json_replay
         .unwrap();
     assert!(!String::from_utf8_lossy(&plain_sse_bytes).contains("safeguard_results"));
 }
+
+/// 核对 `history_fork_detail` 准确覆盖 `edited_history`（工具结果裁剪/系统提醒变化/前缀增删/参数修改/热轮已释放）、
+/// `foreign_history`、`orphaned` 与 `source_closed`，且序列化 JSON 绝不泄露任何正文或参数敏感词。@return 无。
+#[tokio::test]
+async fn history_fork_detail_records_sanitized_causes_without_leaking_content() {
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+
+    use crate::store::{account_store::AccountStore, db};
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    sqlx::query(
+        "INSERT INTO accounts(id,name,email,platform,token,device_id) VALUES(21,'diag-fork','diag@example.test','antigravity','','')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let account = AccountStore::new(pool.clone(), "sqlite".into())
+        .get_by_id(21)
+        .await
+        .unwrap();
+    let service = Arc::new(GeminiService::new(pool));
+    let token = ApiToken {
+        id: 21,
+        name: "diag-token".into(),
+        token: "diag-token".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-4-neon";
+    let session = "sess-diag-fork";
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    let secret_tool_output = "SECRET_LONG_TOOL_OUTPUT_PAYLOAD_".repeat(8);
+    let secret_reminder = "<system-reminder>\nSECRET_REMINDER_TOKEN_ALPHA\n</system-reminder>";
+    let secret_arg = "SECRET_PATH_ARG_BETA";
+
+    let prior_call = json!({"id": "call_prev", "name": "Read", "args": {"path": "a.rs"}});
+    let prior_resp = json!({"id": "call_prev", "name": "Read", "response": {"result": secret_tool_output}});
+    let cur_call = json!({"id": "call_cur", "name": "Bash", "args": {"command": secret_arg}});
+    let cur_resp = json!({"id": "call_cur", "name": "Bash", "response": {"result": "done"}});
+
+    let original_prefix = vec![
+        json!({"role": "user", "parts": [{"text": "SECRET_USER_PROMPT_GAMMA"}, {"text": secret_reminder}]}),
+        json!({"role": "model", "parts": [{"functionCall": prior_call}]}),
+        json!({"role": "user", "parts": [{"functionResponse": prior_resp}]}),
+    ];
+    let make_body = |prefix: Vec<Value>, call: Value| {
+        let mut contents = prefix;
+        contents.push(json!({"role": "model", "parts": [{"functionCall": call}]}));
+        contents.push(json!({"role": "user", "parts": [{"functionResponse": cur_resp.clone()}]}));
+        json!({"contents": contents})
+    };
+
+    let seed_origin = |tag: &str, keep_hot_turn: bool, phase: &str, scope_name: &str| {
+        let service = service.clone();
+        let account = account.clone();
+        let original_prefix = original_prefix.clone();
+        let cur_call = cur_call.clone();
+        let tag = tag.to_owned();
+        let phase = phase.to_owned();
+        let scope_name = scope_name.to_owned();
+        async move {
+            let call_id = format!("call_{tag}");
+            let mut call_tagged = cur_call;
+            call_tagged["id"] = json!(call_id.clone());
+            let mut body_orig = make_body(original_prefix.clone(), call_tagged.clone());
+            body_orig["contents"][4]["parts"][0]["functionResponse"]["id"] = json!(call_id.clone());
+            let batch = ToolBatch::read(&body_orig).unwrap().unwrap();
+            let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+            let source = Uuid::new_v4().to_string();
+            let mut receipt = Receipt::new(
+                &key,
+                account.id,
+                tool_scope(true, Some(&scope_name)),
+                Some(&source),
+                vec![None],
+            );
+            receipt.phase = phase.clone();
+            receipt.source_closed = phase == "success";
+            assert!(service.receipts.insert(&key, &receipt).await.unwrap());
+            if keep_hot_turn {
+                let (_, _, mut turn, _) = side_query_tool_turn_fixture().await;
+                turn.token_id = token.id;
+                turn.account = account;
+                turn.model = RoutedModel {
+                    requested: model.into(),
+                    resolved: model.into(),
+                };
+                turn.contents = json!(batch.prefix());
+                turn.calls = batch.calls.clone();
+                turn.session_scope = Some(scope_name);
+                turn.tui_revision = Some("c".repeat(64));
+                service.registry().turns.insert(source, turn);
+            }
+            (call_id, call_tagged)
+        }
+    };
+
+    let mut all_details = Vec::new();
+
+    // 1. 前序工具结果被客户端截断 -> prefix_tool_result 且 old_len_bytes > new_len_bytes。
+    let (id1, call1) = seed_origin("trunc", true, "waiting", session).await;
+    let mut prefix1 = original_prefix.clone();
+    prefix1[2]["parts"][0]["functionResponse"]["response"]["result"] = json!("short");
+    let mut body1 = make_body(prefix1, call1);
+    body1["contents"][4]["parts"][0]["functionResponse"]["id"] = json!(id1);
+    let Some(Continuation::History(fork1, _, _)) = service
+        .continuation(&token, model, &body1, &[], Some(session), ResponseProtocol::Messages, false, "req1", deadline, None)
+        .await
+        .unwrap()
+    else {
+        panic!("裁剪工具结果应触发 History fork");
+    };
+    let d1 = fork1.history_fork_detail.expect("应携带 history_fork_detail");
+    assert_eq!(d1.trigger, "edited_history");
+    assert_eq!(d1.mismatch_kind.as_deref(), Some("prefix_tool_result"));
+    assert!(d1.old_len_bytes.unwrap() > d1.new_len_bytes.unwrap());
+    all_details.push(d1);
+
+    // 2. 系统提醒文本被原地修改 -> prefix_text 且 first_diff_is_reminder=true。
+    let (id2, call2) = seed_origin("rem", true, "waiting", session).await;
+    let mut prefix2 = original_prefix.clone();
+    prefix2[0]["parts"][1]["text"] = json!("<system-reminder>\nCHANGED_REMINDER\n</system-reminder>");
+    let mut body2 = make_body(prefix2, call2);
+    body2["contents"][4]["parts"][0]["functionResponse"]["id"] = json!(id2);
+    let Some(Continuation::History(fork2, _, _)) = service
+        .continuation(&token, model, &body2, &[], Some(session), ResponseProtocol::Messages, false, "req2", deadline, None)
+        .await
+        .unwrap()
+    else {
+        panic!("修改系统提醒应触发 History fork");
+    };
+    let d2 = fork2.history_fork_detail.unwrap();
+    assert_eq!(d2.trigger, "edited_history");
+    assert_eq!(d2.mismatch_kind.as_deref(), Some("prefix_text"));
+    assert_eq!(d2.first_diff_is_reminder, Some(true));
+    assert_eq!(d2.first_diff_role.as_deref(), Some("user"));
+    all_details.push(d2);
+
+    // 3. 前缀轮次数量被删减 -> prefix_count。
+    let (id3, call3) = seed_origin("cnt", true, "waiting", session).await;
+    let prefix3 = vec![original_prefix[0].clone()];
+    let mut body3 = make_body(prefix3, call3);
+    body3["contents"][2]["parts"][0]["functionResponse"]["id"] = json!(id3);
+    let Some(Continuation::History(fork3, _, _)) = service
+        .continuation(&token, model, &body3, &[], Some(session), ResponseProtocol::Messages, false, "req3", deadline, None)
+        .await
+        .unwrap()
+    else {
+        panic!("删减前缀轮次应触发 History fork");
+    };
+    let d3 = fork3.history_fork_detail.unwrap();
+    assert_eq!(d3.trigger, "edited_history");
+    assert_eq!(d3.mismatch_kind.as_deref(), Some("prefix_count"));
+    assert!(d3.old_prefix_len.unwrap() > d3.new_prefix_len.unwrap());
+    all_details.push(d3);
+
+    // 4. 工具调用参数值被改写 -> call_args。
+    let (id4, mut call4) = seed_origin("args", true, "waiting", session).await;
+    call4["args"]["command"] = json!("SECRET_MODIFIED_ARG_DELTA");
+    let mut body4 = make_body(original_prefix.clone(), call4);
+    body4["contents"][4]["parts"][0]["functionResponse"]["id"] = json!(id4);
+    let Some(Continuation::History(fork4, _, _)) = service
+        .continuation(&token, model, &body4, &[], Some(session), ResponseProtocol::Messages, false, "req4", deadline, None)
+        .await
+        .unwrap()
+    else {
+        panic!("改写工具参数应触发 History fork");
+    };
+    let d4 = fork4.history_fork_detail.unwrap();
+    assert_eq!(d4.trigger, "edited_history");
+    assert_eq!(d4.mismatch_kind.as_deref(), Some("call_args"));
+    assert!(d4.old_len_bytes.is_some() && d4.new_len_bytes.is_some());
+    all_details.push(d4);
+
+    // 5. 内存热轮已释放时仅凭持久化回执键不匹配 -> receipt_key_only，未知字段留空。
+    let (id5, call5) = seed_origin("evicted", false, "waiting", session).await;
+    let mut prefix5 = original_prefix.clone();
+    prefix5[0]["parts"][0]["text"] = json!("MODIFIED_AFTER_EVICT");
+    let mut body5 = make_body(prefix5, call5);
+    body5["contents"][4]["parts"][0]["functionResponse"]["id"] = json!(id5);
+    let Some(Continuation::History(fork5, _, _)) = service
+        .continuation(&token, model, &body5, &[], Some(session), ResponseProtocol::Messages, false, "req5", deadline, None)
+        .await
+        .unwrap()
+    else {
+        panic!("热轮释放后前缀变化应触发 History fork");
+    };
+    let d5 = fork5.history_fork_detail.unwrap();
+    assert_eq!(d5.trigger, "edited_history");
+    assert_eq!(d5.mismatch_kind.as_deref(), Some("receipt_key_only"));
+    assert!(d5.first_diff_index.is_none());
+    all_details.push(d5);
+
+    // 6. 跨作用域压缩历史 -> foreign_history；orphaned 与已关闭成功回执 -> orphaned / source_closed。
+    let (id6, call6) = seed_origin("foreign", false, "waiting", "other-session-scope").await;
+    let mut body6 = make_body(vec![original_prefix[0].clone()], call6);
+    body6["contents"][2]["parts"][0]["functionResponse"]["id"] = json!(id6);
+    let Some(Continuation::History(fork6, _, _)) = service
+        .continuation(&token, model, &body6, &[], Some(session), ResponseProtocol::Messages, false, "req6", deadline, None)
+        .await
+        .unwrap()
+    else {
+        panic!("跨作用域旧工具对压入新会话应触发 foreign_history");
+    };
+    let d6 = fork6.history_fork_detail.unwrap();
+    assert_eq!(d6.trigger, "foreign_history");
+    all_details.push(d6);
+
+    let (id7, call7) = seed_origin("orph", false, "orphaned", session).await;
+    let mut body7 = make_body(original_prefix.clone(), call7);
+    body7["contents"][4]["parts"][0]["functionResponse"]["id"] = json!(id7);
+    let Some(Continuation::History(fork7, _, _)) = service
+        .continuation(&token, model, &body7, &[], Some(session), ResponseProtocol::Messages, false, "req7", deadline, None)
+        .await
+        .unwrap()
+    else {
+        panic!("orphaned 回执应触发 History fork");
+    };
+    let d7 = fork7.history_fork_detail.unwrap();
+    assert_eq!(d7.trigger, "orphaned");
+    all_details.push(d7);
+
+    let (id8, call8) = seed_origin("closed", false, "success", session).await;
+    let mut body8 = make_body(original_prefix.clone(), call8);
+    body8["contents"][4]["parts"][0]["functionResponse"]["id"] = json!(id8);
+    let Some(Continuation::History(fork8, _, _)) = service
+        .continuation(&token, model, &body8, &[], Some(session), ResponseProtocol::Messages, false, "req8", deadline, None)
+        .await
+        .unwrap()
+    else {
+        panic!("已关闭且响应过期的成功回执应触发 source_closed fork");
+    };
+    let d8 = fork8.history_fork_detail.unwrap();
+    assert_eq!(d8.trigger, "source_closed");
+    all_details.push(d8);
+
+    // 脱敏红线断言：序列化 JSON 严禁泄露任何测试正文、提醒内容或工具实参。
+    let serialized = serde_json::to_string(&all_details).unwrap();
+    for forbidden in [
+        "SECRET_LONG_TOOL_OUTPUT_PAYLOAD_",
+        "SECRET_REMINDER_TOKEN_ALPHA",
+        "SECRET_PATH_ARG_BETA",
+        "SECRET_USER_PROMPT_GAMMA",
+        "SECRET_MODIFIED_ARG_DELTA",
+        "CHANGED_REMINDER",
+        "MODIFIED_AFTER_EVICT",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "诊断字段绝不能泄露敏感内容: {forbidden}"
+        );
+    }
+}
