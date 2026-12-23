@@ -285,7 +285,11 @@ fn beta_header_for_path(
     }
 }
 
-fn has_dangerous_tool_use_safeguard(body: &serde_json::Value) -> bool {
+/// 判断请求体是否携带 `type == "dangerous_tool_use"` 的集成式 Auto Mode safeguard 声明。
+///
+/// @param body 入站 Messages JSON 请求体。
+/// @return 含 `dangerous_tool_use` 规则时返回 `true`。
+pub(crate) fn has_dangerous_tool_use_safeguard(body: &serde_json::Value) -> bool {
     body.get("safeguards")
         .and_then(serde_json::Value::as_array)
         .is_some_and(|safeguards| {

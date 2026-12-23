@@ -1325,6 +1325,7 @@ async fn claude_code_354_trailing_slash_and_auxiliary_templates_work_for_cc_and_
         haiku_probe_enabled: true,
         auto_mode_classifier_stage1_mode: AutoModeClassifierMode::MockAllow,
         auto_mode_classifier_stage2_mode: AutoModeClassifierMode::MockAllow,
+        auto_mode_safeguard_mode: AutoModeSafeguardMode::Passthrough,
     };
 
     let send_without_accounts = |uri: &str, payload: &JsonValue| {

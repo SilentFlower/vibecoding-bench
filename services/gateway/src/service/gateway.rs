@@ -3,6 +3,7 @@ mod count_tokens;
 mod dispatch;
 mod forward;
 mod intercept;
+pub(in crate::service) mod safeguard_fallback;
 mod sanitize_and_metrics;
 mod stream_and_codec;
 
@@ -13,7 +14,7 @@ use intercept::*;
 use sanitize_and_metrics::*;
 use stream_and_codec::*;
 
-pub use config::{AutoModeClassifierMode, CliBgStatusClassifierMode};
+pub use config::{AutoModeClassifierMode, AutoModeSafeguardMode, CliBgStatusClassifierMode};
 pub(super) use config::parse_fable_weekly_usage_limit_percent;
 pub(crate) use stream_and_codec::{extract_passive_usage, extract_rejected_passive_usage_windows};
 pub(super) use stream_and_codec::{is_passive_usage_header, request_slot_units, response_content_codings};
@@ -129,7 +130,7 @@ use crate::store::settings_store::{
     DEFAULT_CLAUDE_CODE_VERSION_PROFILE_SETTING, DEFAULT_FABLE_STICKY_QUOTA_FALLBACK_ENABLED,
     DEFAULT_FABLE_WEEKLY_USAGE_LIMIT_PERCENT, DEFAULT_INTERCEPT_ASSISTANT_PREFILL_ENABLED,
     DEFAULT_INTERCEPT_ASSISTANT_PREFILL_MODELS, DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE1_MODE,
-    DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE2_MODE,
+    DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE2_MODE, DEFAULT_INTERCEPT_AUTO_MODE_SAFEGUARD_MODE,
     DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODE,
     DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS,
     DEFAULT_INTERCEPT_WARMUP_AWAY_SUMMARY_ENABLED, DEFAULT_INTERCEPT_WARMUP_HAIKU_PROBE_ENABLED,

@@ -1108,6 +1108,7 @@ async fn claude_kernels_share_preprocessing_before_admission() {
         haiku_probe_enabled: true,
         auto_mode_classifier_stage1_mode: AutoModeClassifierMode::MockBlock,
         auto_mode_classifier_stage2_mode: AutoModeClassifierMode::Error,
+        auto_mode_safeguard_mode: AutoModeSafeguardMode::Passthrough,
     };
     *gateway.assistant_prefill_intercept_config.write().await = AssistantPrefillInterceptConfig {
         enabled: true, models: vec!["claude-sonnet-5".to_owned()],

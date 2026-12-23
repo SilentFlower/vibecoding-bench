@@ -531,6 +531,26 @@ export const settingsGroups:SettingsGroup[] = [
                 "返回判定不可用"
               ]
             ]
+          },
+          {
+            "key": "intercept_auto_mode_safeguard_mode",
+            "label": "Auto Mode · Safeguard 兜底",
+            "kind": "select",
+            "help": "适用于 AGY、CC V2 (2.1.354) 与未返回真 safeguard_results 的上游。上游已有真结果时优先原样透传；开启「本地允许」将跳过服务端危险工具安全审核。",
+            "options": [
+              [
+                "passthrough",
+                "透传上游"
+              ],
+              [
+                "mock_allow",
+                "本地允许（仅兜底）"
+              ],
+              [
+                "mock_block",
+                "本地模拟拒绝（仅兜底）"
+              ]
+            ]
           }
         ]
       },

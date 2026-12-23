@@ -1276,6 +1276,8 @@ async fn websearch_messages_transport_error_does_not_poison_replay() {
                 started: Instant::now(),
                 cutover: None,
                 full_egress: false,
+                safeguard_config_mode: crate::service::gateway::AutoModeSafeguardMode::Passthrough,
+                request_has_safeguard: false,
             },
         )
         .await;

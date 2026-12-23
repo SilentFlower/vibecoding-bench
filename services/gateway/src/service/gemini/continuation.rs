@@ -17,6 +17,8 @@ pub(super) struct GenerationInput {
     pub(super) search: Option<SearchRequest>,
     pub(super) auxiliary: MessagesAuxiliary,
     pub(super) user_followup: bool,
+    pub(super) safeguard_config_mode: AutoModeSafeguardMode,
+    pub(super) request_has_safeguard: bool,
 }
 
 /// 完成账号、凭据与发送器准备的生成请求。

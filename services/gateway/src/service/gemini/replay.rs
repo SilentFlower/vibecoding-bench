@@ -11,6 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{Instant, timeout_at};
 
 use crate::error::AppError;
+use crate::service::gateway::AutoModeSafeguardMode;
 use crate::service::system_update::InferenceCutover;
 
 use super::{AGY_TOOL_WAIT_LIMIT, SubmittedToolInput, agy_generation_timeout};
@@ -106,6 +107,7 @@ pub(super) struct ToolReplay {
     pub(super) session_scope: Option<String>,
     pub(super) body_key: String,
     pub(super) submitted_input: OnceLock<SubmittedToolInput>,
+    safeguard_mode: OnceLock<AutoModeSafeguardMode>,
     runtime: Mutex<Option<Arc<RuntimeContents>>>,
     planned_deadline: Instant,
     sender_deadline: OnceLock<Instant>,
@@ -137,6 +139,7 @@ impl ToolReplay {
             session_scope: None,
             body_key: String::new(),
             submitted_input: OnceLock::new(),
+            safeguard_mode: OnceLock::new(),
             runtime: Mutex::default(),
             planned_deadline: deadline,
             sender_deadline: OnceLock::new(),
@@ -146,6 +149,24 @@ impl ToolReplay {
             frames: Mutex::new(ReplayState::default()),
             changes: watch::channel(()).0,
         }
+    }
+
+    /// 在首次生成派发上游前冻结本次共享回放使用的 `AutoModeSafeguardMode`（不纳入重连键）。
+    ///
+    /// @param mode 首次生成请求冻结的模式。
+    /// @return 无；重复调用保持首次冻结值不变。
+    pub(super) fn freeze_safeguard_mode(&self, mode: AutoModeSafeguardMode) {
+        let _ = self.safeguard_mode.set(mode);
+    }
+
+    /// 读取本次共享回放冻结的 `AutoModeSafeguardMode`。
+    ///
+    /// @return 已冻结模式，未设置时回落 `Passthrough`。
+    pub(super) fn safeguard_mode(&self) -> AutoModeSafeguardMode {
+        self.safeguard_mode
+            .get()
+            .copied()
+            .unwrap_or(AutoModeSafeguardMode::Passthrough)
     }
 
     /// 保留需要复用的已规范化历史。@param value 原生历史。@param permit 字节预算。@return 无。

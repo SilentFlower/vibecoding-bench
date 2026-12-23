@@ -23,8 +23,8 @@ triggers: [Auto Mode, safeguards, classifier, Fast Mode]
   重命名或自行补值。
 - 命中时 `anthropic-beta` 必须使用对应 safeguard 子画像的完整精确顺序，不合并客户端额外
   token，也不动态加入 fallback token。
-- 上游 SSE `message_delta.delta.safeguard_results` 必须按原始字节透传；工具关联位于
-  `status.tool_uses` 对象的键中。网关不得解析、改写或本地生成分类结论。
+- 上游 SSE `message_delta.delta.safeguard_results` 与非流式顶层 `safeguard_results` 默认（`intercept_auto_mode_safeguard_mode=passthrough`）原样透传，绝不覆盖真实结论；CC V2 `2.1.293` 由 `opening-usage.cjs` 在放行 `message_stop` 前经一次性票据 `/transport/safeguard-results` 送达 `tui_direct.py` 原样交付（回调失败或载荷超限 fail-closed 中止流，避免真实 `flagged` 落入下游兜底），`2.1.354` 无 preload 链路保持零 MITM / 零 `engine.js` 改动。
+- 管理员显式将 `intercept_auto_mode_safeguard_mode` 设为 `mock_allow` 或 `mock_block`（零数据库迁移）时，仅对入站声明 `dangerous_tool_use` 且上游 200 响应缺少真实 `safeguard_results` 的链路（如 AGY、CC V2 `2.1.354` 或未支持模型）在**生产发布侧**按本轮实际产出的 `tool_use.id` 兜底补齐（无工具轮补 `tool_uses: {}`，发往上游的请求字节零改动）；SSE 须等正常 EOF 再补齐（流内 `error`/尾部断流绝不补齐，>2 MiB 单事件跳过解析零拷贝透传），JSON 原始与增量解压均限 10 MiB（未知长度超限无损拼回原流），共享生成（CC V2 `writer.publish`、AGY `ToolReplay` 与 `SearchReceipt`）在首次生成冻结配置模式且不写入重连键（AGY 重读另按当前请求声明资格门控）。
 - Sonnet 4.5 的 2.1.280 抓包未出现 `safeguards` / `safeguard_results`，继续使用普通主请求
   分支。普通 beta 的 API 默认画像包含 `message-threads-2026-08-12`，原生请求只在客户端
   显式携带时保留；同版本成功样本存在带与不带两种形态。
@@ -34,8 +34,9 @@ triggers: [Auto Mode, safeguards, classifier, Fast Mode]
 - `integrated_safeguards_use_exact_beta_and_survive_body_rewrite`：覆盖 Auto/Plan 两种
   `permission_mode`、两个 Opus 精确模型、请求体保留、额外客户端 beta 不混入。
 - `sonnet_4_5_uses_observed_message_threads_beta_without_safeguards`：覆盖 Sonnet 普通分支。
-- `stable_stream_preserves_safeguard_results_event`：覆盖流式分类结果的字节级透传。
-- 完整验证运行 `cargo fmt --check`、`cargo test`、`cargo test cch`。
+- `stable_stream_preserves_safeguard_results_event` 与 `safeguard_fallback::tests::*`：覆盖真结果保留、多帧 `message_delta`、尾部断流不补齐、超 2 MiB 跳过解析、10 MiB 双有界 JSON 与压缩炸弹 fail-open。
+- `test_tui_opening.py` / `test_tui_direct.py` / `test_tui_message_json.py`、场景 11 断连热更新防重（`tui_and_native_recovery.rs`）与 `agy_tool_replay_freezes_safeguard_mode_across_streaming_and_json_replays`：覆盖 CC V2 `2.1.293` 旁路透传与 fail-closed、共享生成防重与声明切换门控。
+- `settings_validate_and_reload_auto_mode_safeguard_mode`：覆盖管理 API 默认值、热更新与非法值 400 拒绝。
 
 ---
 

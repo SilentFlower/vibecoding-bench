@@ -42,6 +42,8 @@ _PRELOAD_CLI_VERSIONS = frozenset({'2.1.293'})
 _NON_MESSAGES_USAGE_KEYS = ('ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens', 'model')
 _OTLP_CACHE_LIMIT = 64
 _OTLP_WAIT_SECONDS = 0.35
+_SAFEGUARD_RESULTS_MAX_ITEMS = 32
+_SAFEGUARD_RESULTS_MAX_BYTES = 256 * 1024
 _REQUEST_ID_PATTERN = re.compile(r'req_[A-Za-z0-9]{1,124}')
 _API_ERROR_PREFIX = re.compile(r'^API Error:\s*(\d{3})\s+')
 _POLICY_CODES = frozenset({
@@ -365,6 +367,7 @@ class DirectModel:
         self.web_search_ticket = None
         self.web_search_reply = None
         self.context_ticket = self.empty_context = None
+        self.safeguard_ticket = self.safeguard_results = None
         self.transcript = self.request_id = None
         self.transcript_offset = 0
         self.opening_path = None
@@ -814,6 +817,17 @@ class DirectModel:
                 self.context_ticket = None
                 self.empty_context = (opening, usage)
                 return {}
+            if action == '/transport/safeguard-results':
+                results = data.get('results')
+                if (self.safeguard_ticket is None or data.get('ticket') != self.safeguard_ticket
+                        or step is not self.step or step.stopped
+                        or not isinstance(results, list) or len(results) > _SAFEGUARD_RESULTS_MAX_ITEMS
+                        or not all(isinstance(item, dict) for item in results)
+                        or len(encode(results)) > _SAFEGUARD_RESULTS_MAX_BYTES):
+                    raise DirectRejected('安全审查结果与当前模型响应不符')
+                self.safeguard_ticket = None
+                self.safeguard_results = results
+                return {}
             if action == '/transport/web-search-reply':
                 reply = data.get('reply')
                 if (getattr(self.actor, 'web_search', None) is None or not self.http_ok or step is not self.step
@@ -887,6 +901,8 @@ class DirectModel:
                 self.ticket, self.tunnel_step = token_urlsafe(32), None
                 self.retry_history = self.repair_tools = self.history_text = None
                 self.pending_error = None
+                self.context_ticket = self.empty_context = None
+                self.safeguard_ticket = self.safeguard_results = None
                 _audit('tui_direct_model_permitted', handle, step=step.native[1], repair_attempt_id=self.retry_attempt)
                 return self._permit_reply(step, handle, scoped, repair_id=self.retry_attempt)
             if (not self.uses_preload and step.claimed and self.retry_history is None
@@ -930,6 +946,7 @@ class DirectModel:
                 self.web_search_ticket = self.ticket
             self.http_ok, self.projection = False, None
             self.context_ticket = self.empty_context = None
+            self.safeguard_ticket = self.safeguard_results = None
             self.request_id = None
             self.read_opening = False
             if self.uses_preload and self.opening_path is not None:
@@ -1296,6 +1313,7 @@ class DirectModel:
             elif status == 200 and payload.get('streaming') is True:
                 self.http_ok = True
                 self.context_ticket = payload['ticket'] if scoped and self.web_search_ticket is None else None
+                self.safeguard_ticket = payload['ticket'] if scoped and self.web_search_ticket is None else None
                 if getattr(handle, 'stream', False) and getattr(actor, 'web_search', None) is None:
                     # 只有同次上游 200/SSE 才开放公开响应。注释不计入首输出或模型用量。
                     handle.upstream_sse_opened = True
@@ -1462,6 +1480,8 @@ class DirectModel:
         self.repair_input = self.repair_tools = None
         self.retry_history = self.history_text = self.original_rejection = None
         self.pending_error = self.stream_interrupted_tool = None
+        self.context_ticket = self.empty_context = None
+        self.safeguard_ticket = self.safeguard_results = None
         self.permit_step, self.permit_parts, self.permit_bytes = None, [], 0
         self.outgoing_replies.clear()
 
@@ -1711,7 +1731,10 @@ class _Projection:
         if (split and 'cache_creation' not in usage
                 and self.opening['cache_creation_input_tokens'] == usage.get('cache_creation_input_tokens')):
             usage = {**usage, 'cache_creation': split}
-        event = {'type': 'message_delta', 'delta': {'stop_reason': reason, 'stop_sequence': matched}, 'usage': usage}
+        delta = {'stop_reason': reason, 'stop_sequence': matched}
+        if self.direct.safeguard_results is not None:
+            delta['safeguard_results'] = self.direct.safeguard_results
+        event = {'type': 'message_delta', 'delta': delta, 'usage': usage}
         defer = (usage.get('cache_creation_input_tokens', 0) > 0 and 'cache_creation' not in usage
                  and self.direct.request_id and self.direct.transcript is not None)
         # 子代理客户端在块关闭时保存用量。关闭与真实计数一起交付，正文及工具参数仍逐片发送。

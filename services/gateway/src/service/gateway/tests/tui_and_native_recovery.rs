@@ -1903,4 +1903,59 @@ async fn tui_subagent_failover_roundtrip() {
         assert_eq!(st_lf, StatusCode::OK, "场景10 local_fork({prefix})切号失败: {body_lf}");
         assert_eq!(body_lf["id"], format!("msg_acct2_{label_lf}"));
     }
+
+    // 11. P0-1 & P1-3：CC V2 非流式 JSON 带 safeguards 取得 200 后丢弃响应体并热更新模式重连，
+    // 必须零重复投递且重连仍返回首次冻结的 MockBlock 结论（不随热更新漂移为 not_flagged）。
+    set_rate_limit(acct_a.id, true).await;
+    service.warmup_intercept_config.write().await.auto_mode_safeguard_mode =
+        AutoModeSafeguardMode::MockBlock;
+    let s11 = Uuid::new_v4().to_string();
+    insert_agent_receipt(&pool, acct_a.id, token_ab.id, &s11, &binding_a, agent_id, future_ms()).await;
+    sqlx::query("INSERT INTO tui_native_turns VALUES($1,$2,$3,$4,$5,$6,$7)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(acct_a.id)
+        .bind(token_ab.id)
+        .bind(&s11)
+        .bind(&binding_a)
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(r#"["tool_sg_a"]"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let label_sg = format!("subagent-tool-t1-sg-{s11}");
+    let mut p_sg = build_payload(
+        &s11,
+        &label_sg,
+        vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "tool_sg_a", "name": "Read", "input": {"file_path": "sg.txt"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_sg_a", "content": "SG结果"}]}),
+        ],
+    );
+    p_sg["safeguards"] = json!([{"type": "dangerous_tool_use"}]);
+    let req_sg1 = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .header("user-agent", ua_293)
+        .header("x-claude-code-session-id", &s11)
+        .header("x-claude-code-agent-id", agent_id)
+        .body(Body::from(p_sg.to_string()))
+        .unwrap();
+    let resp_sg1 = service.handle_request(req_sg1, Some(&token_ab)).await;
+    assert_eq!(resp_sg1.status(), StatusCode::OK, "场景11a 首次带 safeguards 生成失败");
+    drop(resp_sg1);
+    let obs_sg_before = fetch_observations().await.len();
+    // 管理员在重连窗口内热更新为 MockAllow，同一生成重连仍须保持首次冻结的 MockBlock 且零新增投递。
+    service.warmup_intercept_config.write().await.auto_mode_safeguard_mode =
+        AutoModeSafeguardMode::MockAllow;
+    let (st_sg2, body_sg2) = send_req(&service, &token_ab, &s11, agent_id, ua_293, &p_sg).await;
+    assert_eq!(st_sg2, StatusCode::OK, "场景11b 带 safeguards 重连失败: {body_sg2}");
+    assert_eq!(fetch_observations().await.len(), obs_sg_before, "JSON 兜底不得提前确认交付导致二次投递");
+    assert_eq!(
+        body_sg2["safeguard_results"][0]["status"]["tool_uses"]["tool_on_b"]["outcome"],
+        "flagged",
+        "重连响应须保持首次冻结的 MockBlock 结论: {body_sg2}"
+    );
+    service.warmup_intercept_config.write().await.auto_mode_safeguard_mode =
+        AutoModeSafeguardMode::Passthrough;
 }

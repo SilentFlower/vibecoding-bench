@@ -175,6 +175,13 @@ impl GatewayService {
                 DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE2_MODE,
             )
             .await?;
+        let auto_mode_safeguard_mode = self
+            .settings_store
+            .get_value(
+                "intercept_auto_mode_safeguard_mode",
+                DEFAULT_INTERCEPT_AUTO_MODE_SAFEGUARD_MODE,
+            )
+            .await?;
         *self.warmup_intercept_config.write().await = WarmupInterceptConfig {
             title_enabled: parse_setting_flag(&title),
             suggestion_enabled: parse_setting_flag(&suggestion),
@@ -186,6 +193,7 @@ impl GatewayService {
             auto_mode_classifier_stage2_mode: AutoModeClassifierMode::parse(
                 &auto_mode_classifier_stage2_mode,
             )?,
+            auto_mode_safeguard_mode: AutoModeSafeguardMode::parse(&auto_mode_safeguard_mode)?,
         };
         Ok(())
     }
@@ -451,6 +459,7 @@ pub(super) struct WarmupInterceptConfig {
     pub(super) haiku_probe_enabled: bool,
     pub(super) auto_mode_classifier_stage1_mode: AutoModeClassifierMode,
     pub(super) auto_mode_classifier_stage2_mode: AutoModeClassifierMode,
+    pub(super) auto_mode_safeguard_mode: AutoModeSafeguardMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -473,6 +482,54 @@ pub enum AutoModeClassifierMode {
     MockAllow,
     MockBlock,
     Error,
+}
+
+/// Auto Mode 集成式 `safeguard_results` 缺失兜底模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutoModeSafeguardMode {
+    /// 完全透传上游响应，不补齐本地结果。
+    #[default]
+    Passthrough,
+    /// 上游 200 响应缺少 `safeguard_results` 时，按本轮 `tool_use.id` 补齐 `not_flagged`。
+    MockAllow,
+    /// 上游 200 响应缺少 `safeguard_results` 时，按本轮 `tool_use.id` 补齐 `flagged`。
+    MockBlock,
+}
+
+impl AutoModeSafeguardMode {
+    /// 从 settings 字符串解析集成式 `safeguard_results` 缺失兜底模式。
+    ///
+    /// @param raw settings 中保存的原始字符串。
+    /// @return 解析成功返回对应模式，非法值返回 `AppError::BadRequest`。
+    pub fn parse(raw: &str) -> Result<Self, AppError> {
+        match raw.trim() {
+            "passthrough" => Ok(Self::Passthrough),
+            "mock_allow" => Ok(Self::MockAllow),
+            "mock_block" => Ok(Self::MockBlock),
+            other => Err(AppError::BadRequest(format!(
+                "'intercept_auto_mode_safeguard_mode' 不支持的值: {}",
+                other
+            ))),
+        }
+    }
+
+    /// 返回当前模式对应的设置持久化字符串。
+    ///
+    /// @return `passthrough` / `mock_allow` / `mock_block`。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passthrough => "passthrough",
+            Self::MockAllow => "mock_allow",
+            Self::MockBlock => "mock_block",
+        }
+    }
+
+    /// 判断是否需要在上游缺少 `safeguard_results` 时执行本地兜底补齐。
+    ///
+    /// @return 非 `Passthrough` 时返回 `true`。
+    pub(crate) fn is_active(self) -> bool {
+        !matches!(self, Self::Passthrough)
+    }
 }
 
 /// Claude Code 后台状态分类请求的处理模式。
@@ -692,6 +749,10 @@ pub(super) fn default_warmup_intercept_config() -> WarmupInterceptConfig {
             DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE2_MODE,
         )
         .expect("默认 Auto Mode classifier Stage 2 模式必须合法"),
+        auto_mode_safeguard_mode: AutoModeSafeguardMode::parse(
+            DEFAULT_INTERCEPT_AUTO_MODE_SAFEGUARD_MODE,
+        )
+        .expect("默认 Auto Mode safeguard 兜底模式必须合法"),
     }
 }
 

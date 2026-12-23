@@ -982,3 +982,48 @@ class DirectModelTests(TestCase):
             with self.assertRaisesRegex(DirectRejected, '原生正文分段超出上限'):
                 self.direct.permit({'url': MODEL_PATHS[0], 'body_part': 'y' * 20 + '"}', 'part': 1, 'last': True}, scoped=True)
         self.assertEqual((self.direct.permit_step, self.direct.permit_parts, self.direct.permit_bytes), (None, [], 0))
+
+    def test_transport_safeguard_results_projects_on_stream_and_deferred_usage_and_resets(self):
+        """2.1.293 真实 safeguard_results 经单次票据交付并在常规/延迟用量终态原样透传，重发与换轮清零。@return 无。"""
+        results = [{
+            'type': 'dangerous_tool_use',
+            'status': {'type': 'available', 'tool_uses': {'toolu_1': {'type': 'evaluated', 'outcome': 'not_flagged'}}},
+        }]
+        self.direct.transport_bearer = 'bearer-293'
+        self.direct.started.set()
+        self.direct.authorized_turn = (self.step, self.step.native)
+        body = json.dumps({'model': 'claude-opus-5-5', 'stream': True,
+                           'messages': [{'role': 'user', 'content': 'hi'}]})
+        ticket = self.direct.transport('/transport/offer', {'url': MODEL_PATHS[0], 'body': body})['ticket']
+        self.direct.transport('/transport/status', {
+            'ticket': ticket, 'status': 200, 'streaming': True, 'requestId': 'req_SG293', 'quotaHeaders': [],
+        })
+        # 票据错误或非法结构拒绝
+        with self.assertRaises(DirectRejected):
+            self.direct.transport('/transport/safeguard-results', {'ticket': 'wrong', 'results': results})
+        with self.assertRaises(DirectRejected):
+            self.direct.transport('/transport/safeguard-results', {'ticket': ticket, 'results': 'bad'})
+        # 正确票据单次消费，重复提交被拒绝
+        self.assertEqual(
+            self.direct.transport('/transport/safeguard-results', {'ticket': ticket, 'results': results}),
+            {},
+        )
+        with self.assertRaises(DirectRejected):
+            self.direct.transport('/transport/safeguard-results', {'ticket': ticket, 'results': results})
+        # 延迟用量场景：final_usage 保留 delta.safeguard_results
+        deferred_usage = {**self.usage, 'cache_creation_input_tokens': 10}
+        self.direct.transcript = Path('/tmp/unused-transcript')
+        self._text('ok')
+        self.direct.observe({**self.scope, 'chunk': {'kind': 'stop', 'stopReason': 'end_turn', 'usage': deferred_usage}})
+        self.direct.close_response({**self.scope, 'answer': 'ok', 'reason': 'end_turn',
+                                    'serverTools': 0, 'usage': deferred_usage})
+        with patch.object(self.direct, '_cache_split', return_value={'ephemeral_5m_input_tokens': 10, 'ephemeral_1h_input_tokens': 0}):
+            final_frame = self.direct.projection.final_usage().decode()
+        payload = json.loads(final_frame.split('data: ', 1)[1].strip())
+        self.assertEqual(payload['delta']['safeguard_results'], results)
+        self.assertEqual(payload['usage']['cache_creation'], {'ephemeral_5m_input_tokens': 10, 'ephemeral_1h_input_tokens': 0})
+        # release_completed 清零旧状态
+        self.direct.release_completed(self.claim)
+        self.assertIsNone(self.direct.safeguard_ticket)
+        self.assertIsNone(self.direct.safeguard_results)
+

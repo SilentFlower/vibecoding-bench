@@ -143,6 +143,29 @@ class MessageJSONTests(TestCase):
                 message = json.loads(result.finish())
                 self.assertEqual({key: message[key] for key in ("context_management",) if key in message}, expected)
 
+    def test_message_delta_keeps_safeguard_results_in_final_json(self):
+        """流式 message_delta.delta.safeguard_results 聚合到非流式 JSON 顶层。@return 无。"""
+        safeguard_results = [{
+            "type": "dangerous_tool_use",
+            "status": {
+                "type": "available",
+                "tool_uses": {"toolu_1": {"type": "evaluated", "outcome": "not_flagged"}},
+            },
+        }]
+        result = self.opened()
+        self.start(result, 0, type="tool_use", id="toolu_1", name="Bash", input={})
+        self.delta(result, 0, type="input_json_delta", partial_json='{"command":"ls"}')
+        result.add({"type": "content_block_stop", "index": 0})
+        result.add({
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "stop_sequence": None, "safeguard_results": safeguard_results},
+            "usage": {"output_tokens": 12},
+        })
+        result.add({"type": "message_stop"})
+        message = json.loads(result.finish())
+        self.assertEqual(message["safeguard_results"], safeguard_results)
+        self.assertEqual(message["stop_reason"], "tool_use")
+
     def test_context_management_report_uses_json_budget(self):
         """上下文编辑报告计入同一消息字节预算。@return 无。"""
         result = self.opened(limit=512)

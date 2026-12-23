@@ -98,6 +98,7 @@ const tuiPressureReclaimSecs = ref('');
 
 type AutoModeClassifierMode = 'passthrough' | 'mock_allow' | 'mock_block' | 'error';
 type CliBgStatusClassifierMode = 'passthrough' | 'mock';
+type AutoModeSafeguardMode = 'passthrough' | 'mock_allow' | 'mock_block';
 const defaultCliBgStatusClassifierModels = 'claude-fable-5,claude-fable-5-1,claude-opus-5,claude-opus-5-5,claude-opus-4-8,claude-opus-4-7,claude-sonnet-5';
 
 /** 代理 HTTP 客户端连接池复用开关 */
@@ -111,6 +112,7 @@ const interceptWarmupAwaySummaryEnabled = ref(false);
 const interceptWarmupHaikuProbeEnabled = ref(false);
 const interceptAutoModeClassifierStage1Mode = ref<AutoModeClassifierMode>('passthrough');
 const interceptAutoModeClassifierStage2Mode = ref<AutoModeClassifierMode>('passthrough');
+const interceptAutoModeSafeguardMode = ref<AutoModeSafeguardMode>('passthrough');
 const interceptCliBgStatusClassifierMode = ref<CliBgStatusClassifierMode>('passthrough');
 const interceptCliBgStatusClassifierModels = ref(defaultCliBgStatusClassifierModels);
 
@@ -250,6 +252,15 @@ const isValidFableWeeklyUsageLimitPercent = computed(() => {
 function parseAutoModeClassifierMode(raw: string | undefined): AutoModeClassifierMode {
   const mode = raw?.trim();
   if (mode === 'mock_allow' || mode === 'mock_block' || mode === 'error') {
+    return mode;
+  }
+  return 'passthrough';
+}
+
+/** 解析 Auto Mode 集成式 safeguard_results 缺失兜底模式。@param raw 后端返回字符串。@return 合法兜底模式。 */
+function parseAutoModeSafeguardMode(raw: string | undefined): AutoModeSafeguardMode {
+  const mode = raw?.trim();
+  if (mode === 'mock_allow' || mode === 'mock_block') {
     return mode;
   }
   return 'passthrough';
@@ -482,6 +493,7 @@ async function loadSettings() {
     interceptWarmupHaikuProbeEnabled.value = (data.intercept_warmup_haiku_probe_enabled ?? 'false') === 'true';
     interceptAutoModeClassifierStage1Mode.value = parseAutoModeClassifierMode(data.intercept_auto_mode_classifier_stage1_mode);
     interceptAutoModeClassifierStage2Mode.value = parseAutoModeClassifierMode(data.intercept_auto_mode_classifier_stage2_mode);
+    interceptAutoModeSafeguardMode.value = parseAutoModeSafeguardMode(data.intercept_auto_mode_safeguard_mode);
     interceptCliBgStatusClassifierMode.value = data.intercept_cli_bg_status_classifier_mode === 'mock' ? 'mock' : 'passthrough';
     interceptCliBgStatusClassifierModels.value = data.intercept_cli_bg_status_classifier_models ?? defaultCliBgStatusClassifierModels;
     requestDiagnosticsMode.value = data.request_diagnostics_log_mode === 'debug' ? 'debug' : 'info';
@@ -644,6 +656,7 @@ const fieldBindings: Record<string, {get: () => string;set: (value: string) => v
   intercept_warmup_haiku_probe_enabled: { get: () => formString(interceptWarmupHaikuProbeEnabled.value ? 'true' : 'false'), set: value => { interceptWarmupHaikuProbeEnabled.value = value === 'true'; } },
   intercept_auto_mode_classifier_stage1_mode: { get: () => formString(interceptAutoModeClassifierStage1Mode.value), set: value => { interceptAutoModeClassifierStage1Mode.value = value as typeof interceptAutoModeClassifierStage1Mode.value; } },
   intercept_auto_mode_classifier_stage2_mode: { get: () => formString(interceptAutoModeClassifierStage2Mode.value), set: value => { interceptAutoModeClassifierStage2Mode.value = value as typeof interceptAutoModeClassifierStage2Mode.value; } },
+  intercept_auto_mode_safeguard_mode: { get: () => formString(interceptAutoModeSafeguardMode.value), set: value => { interceptAutoModeSafeguardMode.value = value as typeof interceptAutoModeSafeguardMode.value; } },
   intercept_cli_bg_status_classifier_mode: { get: () => formString(interceptCliBgStatusClassifierMode.value), set: value => { interceptCliBgStatusClassifierMode.value = value as typeof interceptCliBgStatusClassifierMode.value; } },
   intercept_cli_bg_status_classifier_models: { get: () => formString(trimFormString(interceptCliBgStatusClassifierModels.value)), set: value => { interceptCliBgStatusClassifierModels.value = value as typeof interceptCliBgStatusClassifierModels.value; } },
   session_policy_block_enabled: {get: () => sessionPolicyBlockEnabled.value ? 'true' : 'false', set: value => {sessionPolicyBlockEnabled.value = value==='true';}},

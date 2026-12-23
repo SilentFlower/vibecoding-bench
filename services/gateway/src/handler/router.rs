@@ -51,7 +51,7 @@ use crate::service::access_policy::{
 use crate::service::account::AccountService;
 use crate::service::account_work::{AccountWorkSnapshot, AccountWorkUpdate};
 use crate::service::gateway::{
-    AutoModeClassifierMode, CliBgStatusClassifierMode, GatewayService,
+    AutoModeClassifierMode, AutoModeSafeguardMode, CliBgStatusClassifierMode, GatewayService,
 };
 use crate::service::gemini::{self, GeminiService};
 use crate::service::native_capture;
@@ -79,7 +79,7 @@ use crate::store::settings_store::{
     DEFAULT_CLAUDE_CODE_VERSION_PROFILE_SETTING, DEFAULT_FABLE_STICKY_QUOTA_FALLBACK_ENABLED,
     DEFAULT_FABLE_WEEKLY_USAGE_LIMIT_PERCENT, DEFAULT_INTERCEPT_ASSISTANT_PREFILL_ENABLED,
     DEFAULT_INTERCEPT_ASSISTANT_PREFILL_MODELS, DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE1_MODE,
-    DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE2_MODE,
+    DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE2_MODE, DEFAULT_INTERCEPT_AUTO_MODE_SAFEGUARD_MODE,
 
     DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODE,
     DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS,
@@ -3107,6 +3107,9 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<serde_json::
         .entry("intercept_auto_mode_classifier_stage2_mode".into())
         .or_insert_with(|| DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE2_MODE.to_string());
     settings
+        .entry("intercept_auto_mode_safeguard_mode".into())
+        .or_insert_with(|| DEFAULT_INTERCEPT_AUTO_MODE_SAFEGUARD_MODE.to_string());
+    settings
         .entry("intercept_cli_bg_status_classifier_mode".into())
         .or_insert_with(|| DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODE.to_string());
     settings
@@ -3342,6 +3345,9 @@ async fn update_settings(
             AutoModeClassifierMode::parse(value)?;
         }
     }
+    if let Some(value) = body.get("intercept_auto_mode_safeguard_mode") {
+        AutoModeSafeguardMode::parse(value)?;
+    }
     if let Some(val) = body.get("intercept_cli_bg_status_classifier_mode") {
         CliBgStatusClassifierMode::parse(val)?;
     }
@@ -3401,6 +3407,7 @@ async fn update_settings(
         || body.contains_key("intercept_warmup_haiku_probe_enabled")
         || body.contains_key("intercept_auto_mode_classifier_stage1_mode")
         || body.contains_key("intercept_auto_mode_classifier_stage2_mode")
+        || body.contains_key("intercept_auto_mode_safeguard_mode")
     {
         state.gateway_svc.reload_warmup_intercept_config().await?;
     }
@@ -6060,6 +6067,52 @@ mod tests {
             for (key, value) in saved.as_object().unwrap() {
                 assert_eq!(&stored[key], value, "{key}");
             }
+        }
+    }
+
+    /// 集成式 safeguard_results 缺失兜底设置默认 passthrough，支持 mock_allow/mock_block 热更新并拒绝非法值。@return 无。
+    #[tokio::test]
+    async fn settings_validate_and_reload_auto_mode_safeguard_mode() {
+        let app = test_router().await;
+        let send = |method, payload: Option<Value>| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/admin/settings")
+                    .header(header::AUTHORIZATION, "Bearer admin")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(payload.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+                    .unwrap(),
+            )
+        };
+        let initial = send(Method::GET, None).await.unwrap();
+        assert_eq!(initial.status(), StatusCode::OK);
+        let initial_body = body::to_bytes(initial.into_body(), 1024 * 1024).await.unwrap();
+        let initial_json: Value = serde_json::from_slice(&initial_body).unwrap();
+        assert_eq!(initial_json["intercept_auto_mode_safeguard_mode"], "passthrough");
+
+        for valid in ["mock_allow", "mock_block", "passthrough"] {
+            let put = send(
+                Method::PUT,
+                Some(json!({"intercept_auto_mode_safeguard_mode": valid})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(put.status(), StatusCode::OK, "valid={valid}");
+            let get = send(Method::GET, None).await.unwrap();
+            let raw = body::to_bytes(get.into_body(), 1024 * 1024).await.unwrap();
+            let stored: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(stored["intercept_auto_mode_safeguard_mode"], valid);
+        }
+
+        for invalid in ["error", "always_allow", ""] {
+            let put = send(
+                Method::PUT,
+                Some(json!({"intercept_auto_mode_safeguard_mode": invalid})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(put.status(), StatusCode::BAD_REQUEST, "invalid={invalid}");
         }
     }
 

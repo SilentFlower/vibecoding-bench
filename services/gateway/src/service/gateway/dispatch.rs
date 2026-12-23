@@ -544,6 +544,22 @@ impl GatewayService {
             body_bytes
         };
 
+        let request_has_safeguard =
+            messages_request && crate::service::rewriter::has_dangerous_tool_use_safeguard(&body_map);
+        let safeguard_config_mode = if messages_request {
+            self.warmup_intercept_config
+                .read()
+                .await
+                .auto_mode_safeguard_mode
+        } else {
+            AutoModeSafeguardMode::Passthrough
+        };
+        let safeguard_mode = if request_has_safeguard {
+            safeguard_config_mode
+        } else {
+            AutoModeSafeguardMode::Passthrough
+        };
+
         let agy = gemini.zip(api_token).filter(|_| {
             method == Method::POST
                 && path == "/v1/messages"
@@ -605,6 +621,8 @@ impl GatewayService {
                     started: req_start.into(),
                     cutover,
                     full_egress,
+                    safeguard_config_mode,
+                    request_has_safeguard,
                 },
             )
             .await);
@@ -2417,10 +2435,8 @@ impl GatewayService {
                     }
                     capture
                 });
-                let retained_usage = if reconnect.is_some() && status == 200 {
-                    usage
-                        .take()
-                        .map(|capture| ReconnectUsage::new(capture, &codings))
+                let mut retained_usage_capture = if reconnect.is_some() && status == 200 {
+                    usage.take()
                 } else {
                     None
                 };
@@ -2438,7 +2454,16 @@ impl GatewayService {
                 )
                 .with_usage_capture(usage)
                 .with_tui_retirement(Some(self.account_svc.clone()));
-                let response = Response::from_parts(parts, Body::new(guarded));
+                // 在共享发布前完成 safeguard 兜底补齐，保证首次与重连读者消费完全一致的响应且不提前确认订阅读者。
+                let response = safeguard_fallback::apply_safeguard_fallback(
+                    Response::from_parts(parts, Body::new(guarded)),
+                    safeguard_mode,
+                )
+                .await;
+                let publish_codings = response_content_codings(response.headers());
+                let retained_usage = retained_usage_capture
+                    .take()
+                    .map(|capture| ReconnectUsage::new(capture, &publish_codings));
                 return match (reconnect, delivery) {
                     (Some(writer), verified) if permission_classifier || verified.is_some() => {
                         writer
@@ -2650,7 +2675,11 @@ impl GatewayService {
                 .with_usage_capture(usage);
                 let guarded = guarded
                     .with_tui_retirement(tui_route.as_ref().map(|_| self.account_svc.clone()));
-                let response = Response::from_parts(parts, Body::new(guarded));
+                let response = safeguard_fallback::apply_safeguard_fallback(
+                    Response::from_parts(parts, Body::new(guarded)),
+                    safeguard_mode,
+                )
+                .await;
                 return match replay {
                     Some((writer, delivery)) => {
                         writer
@@ -2838,7 +2867,11 @@ impl GatewayService {
                     codings,
                 )
                 .with_tui_retirement(tui_route.as_ref().map(|_| self.account_svc.clone()));
-                return Ok(Response::from_parts(parts, Body::new(guarded)));
+                return Ok(safeguard_fallback::apply_safeguard_fallback(
+                    Response::from_parts(parts, Body::new(guarded)),
+                    safeguard_mode,
+                )
+                .await);
             }
 
             if let Some(response) = self

@@ -78,6 +78,7 @@ use crate::service::diagnostics::agy::{AgyAttemptTrace, tui_error_code};
 use crate::service::diagnostics::{
     self, CURRENT_LOG_MODE, CURRENT_TRACE, RequestTraceGuard, TraceContext,
 };
+use crate::service::gateway::{AutoModeSafeguardMode, safeguard_fallback};
 use crate::service::request_session::RequestSession;
 use crate::service::runtime_transport::{
     self, PreparedTransport, absolute_client_path, cwd_from_cwd_tag,

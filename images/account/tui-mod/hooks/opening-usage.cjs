@@ -3,6 +3,9 @@ const { closeSync, openSync, renameSync, unlinkSync, writeFileSync } = require('
 const { randomUUID } = require('node:crypto')
 const { join } = require('node:path')
 const keys = ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens']
+const SAFEGUARD_RESULTS_LIMIT = 256 * 1024
+const SAFEGUARD_RESULTS_MAX_ITEMS = 32
+const SAFEGUARD_TRANSPORT_TIMEOUT_MS = 5000
 
 // 官方启动读取先取得独立许可，再由本 CLI 持有 HTTPS，保留原生客户端的响应与缓存。
 if (process.env.FLOWER_TUI_DIRECT_REQUIRED === '1') {
@@ -79,6 +82,7 @@ function opening(body, request, signal, searchTicket, observation, ticket) {
   const decoder = new TextDecoder()
   let prefix = '', thinking = null, searchUsage = null, searchReply = null
   let openingUsage, emptyContext, contextError
+  let safeguardResults = null, safeguardInvalid = false, sawMessageStop = false
   let started = false, observedTool = false, blocked = false, nextIndex = 0, cancelled = false
   let legacyBlocked = false, complete = false, ended = false, lastProgress
   const openBlocks = new Map()
@@ -207,6 +211,21 @@ function opening(body, request, signal, searchTicket, observation, ticket) {
       const unique = emptyContext === undefined && limit && openingUsage
       emptyContext = unique ? counts(event.usage, openingUsage) ?? null : null
     }
+    // 收敛同流内可能分多帧到达的真实 safeguard_results；一旦观察到非法/超限结果则标记 fail-closed，绝不静默降级。
+    if (ticket && event.type === 'message_delta' && event.delta
+        && Object.prototype.hasOwnProperty.call(event.delta, 'safeguard_results')
+        && event.delta.safeguard_results !== null && event.delta.safeguard_results !== undefined) {
+      const results = event.delta.safeguard_results
+      const valid = Array.isArray(results) && results.length <= SAFEGUARD_RESULTS_MAX_ITEMS
+        && results.every(item => item && typeof item === 'object' && !Array.isArray(item))
+        && Buffer.byteLength(JSON.stringify(results)) <= SAFEGUARD_RESULTS_LIMIT
+      if (valid && !safeguardInvalid) safeguardResults = results
+      else {
+        safeguardInvalid = true
+        safeguardResults = null
+      }
+    }
+    if (event.type === 'message_stop') sawMessageStop = true
     // 缺少提供方回执时仅使用上面的单次许可。磁盘快照仍须有原始请求标识。
     if (!request) return
     if (event.type === 'content_block_start' && event.content_block?.type === 'thinking') {
@@ -316,6 +335,24 @@ function opening(body, request, signal, searchTicket, observation, ticket) {
           await transport('web-search-reply', { ticket: searchTicket, reply }).catch(() => {})
         }
       }
+      if (sawMessageStop && !signal?.aborted) {
+        if (safeguardInvalid) {
+          safeguardInvalid = false
+          controller.error(new Error('上游安全审查结果无效或超限'))
+          return
+        }
+        if (safeguardResults !== null && ticket) {
+          const results = safeguardResults
+          safeguardResults = null
+          // 真实安全审查结果必须在放行 message_stop 前交付，且回调失败必须 fail-closed 禁止落入下游 mock。
+          try {
+            await transport('safeguard-results', { ticket, results }, SAFEGUARD_TRANSPORT_TIMEOUT_MS)
+          } catch (error) {
+            controller.error(error)
+            return
+          }
+        }
+      }
       if (cancelled) return
       controller.enqueue(part.value)
     },
@@ -397,7 +434,7 @@ async function observeModelError(response, request) {
 // 293 由已注册的组织回合和原进程共同认领。传输通道只核对目的地、正文和回复状态。
 const processEgress = process.env.FLOWER_TUI_PROCESS_EGRESS
 delete process.env.FLOWER_TUI_PROCESS_EGRESS
-function transport(action, data) {
+function transport(action, data, timeoutMs) {
   const { request } = require('node:http')
   const raw = Buffer.from(JSON.stringify(data))
   return new Promise((resolve, reject) => {
@@ -421,6 +458,9 @@ function transport(action, data) {
         } catch (error) { reject(error) }
       })
     })
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      req.setTimeout(timeoutMs, () => req.destroy(new Error('原进程传输回执超时')))
+    }
     req.on('error', reject)
     req.end(raw)
   })

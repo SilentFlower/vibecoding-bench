@@ -344,3 +344,138 @@ class FakeFetchSession {
                          input=script, text=True, capture_output=True, timeout=20,
                          env={**os.environ, "CLAUDE_CONFIG_DIR": folder})
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_safeguard_results_converges_before_stop_and_fails_closed_on_transport_error(self):
+        """多帧 safeguard_results 在 message_stop 前收敛一次性交付；回传失败或载荷无效时 fail-closed 中止流。@return 无。"""
+        script = r"""
+const assert = require('node:assert/strict')
+const http = require('node:http')
+const file = process.argv[2]
+
+const events = []
+let failSafeguard = false
+let nextFrames = []
+
+class FakeFetchSession {
+  async fetch() {
+    const frames = nextFrames.slice()
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const frame of frames) controller.enqueue(new TextEncoder().encode(frame))
+        controller.close()
+      },
+    })
+    return new Response(stream, {
+      status: 200,
+      headers: {'content-type': 'text/event-stream', 'request-id': 'req_Safeguard1'},
+    })
+  }
+}
+
+;(async () => {
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      events.push({path: req.url, body})
+      if (req.url === '/transport/safeguard-results' && failSafeguard) {
+        res.writeHead(409, {'Content-Type': 'application/json'})
+        res.end('{}')
+        return
+      }
+      res.writeHead(200, {'Content-Type': 'application/json'})
+      res.end(req.url === '/transport/offer' ? JSON.stringify({ticket: 'tk_sg'}) : '{}')
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  process.env.FLOWER_TUI_LOOPBACK_PORT = String(port)
+  process.env.FLOWER_TUI_PROCESS_EGRESS = 'sg-secret'
+  process.env.FLOWER_TUI_DIRECT_REQUIRED = '1'
+  globalThis.Bun = { FetchSession: FakeFetchSession }
+  require(file)
+
+  const session = new globalThis.Bun.FetchSession()
+  const url = 'https://api.anthropic.com/v1/messages?beta=true'
+  const firstResult = [{type: 'dangerous_tool_use', status: {type: 'available', tool_uses: {toolu_1: {type: 'evaluated', outcome: 'not_flagged'}}}}]
+  const finalResult = [{type: 'dangerous_tool_use', status: {type: 'available', tool_uses: {toolu_1: {type: 'evaluated', outcome: 'flagged', explanation: 'danger'}}}}]
+
+  // 1) 多帧 message_delta 跨分片到达，收敛为最终结果并在放行 message_stop 前一次性交付
+  nextFrames = [
+    'event: message_start\ndata: {"type":"message_start","message":{"type":"message","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}\n\n',
+    'event: message_delta\ndata: ' + JSON.stringify({type: 'message_delta', delta: {stop_reason: 'tool_use', safeguard_results: firstResult}, usage: {output_tokens: 3}}) + '\n\n',
+    'event: message_delta\ndata: ' + JSON.stringify({type: 'message_delta', delta: {safeguard_results: finalResult}}) + '\n\n',
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ]
+  const res1 = await session.fetch(url, {method: 'POST', body: '{"model":"claude-opus-5-5"}'})
+  const reader1 = res1.body.getReader()
+  let seenStopBeforeCallback = false
+  let text1 = ''
+  for (;;) {
+    const part = await reader1.read()
+    if (part.done) break
+    const chunk = new TextDecoder().decode(part.value)
+    text1 += chunk
+    if (chunk.includes('message_stop')) {
+      const sent = events.filter(e => e.path === '/transport/safeguard-results')
+      seenStopBeforeCallback = sent.length === 0
+    }
+  }
+  assert.equal(seenStopBeforeCallback, false, 'safeguard-results must arrive before message_stop reaches CLI')
+  assert.ok(text1.includes('message_stop'))
+  const sent1 = events.filter(e => e.path === '/transport/safeguard-results')
+  assert.equal(sent1.length, 1)
+  assert.deepEqual(sent1[0].body, {ticket: 'tk_sg', results: finalResult})
+
+  // 2) 回调失败时必须 fail-closed 报错，严禁放行 message_stop 导致下游 mock_allow 反转真 flagged
+  events.length = 0
+  failSafeguard = true
+  const res2 = await session.fetch(url, {method: 'POST', body: '{"model":"claude-opus-5-5"}'})
+  const reader2 = res2.body.getReader()
+  let failed = false
+  let sawStopOnFail = false
+  try {
+    for (;;) {
+      const part = await reader2.read()
+      if (part.done) break
+      if (new TextDecoder().decode(part.value).includes('message_stop')) sawStopOnFail = true
+    }
+  } catch {
+    failed = true
+  }
+  assert.equal(failed, true, 'stream must fail closed when safeguard-results transport fails')
+  assert.equal(sawStopOnFail, false, 'message_stop must not be enqueued when safeguard-results fails')
+
+  // 3) 上游给出畸形 safeguard_results 时同样 fail-closed
+  events.length = 0
+  failSafeguard = false
+  nextFrames = [
+    'event: message_start\ndata: {"type":"message_start","message":{"type":"message","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","safeguard_results":"bad"}}\n\n',
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ]
+  const res3 = await session.fetch(url, {method: 'POST', body: '{"model":"claude-opus-5-5"}'})
+  const reader3 = res3.body.getReader()
+  let invalidFailed = false
+  try {
+    for (;;) {
+      const part = await reader3.read()
+      if (part.done) break
+    }
+  } catch {
+    invalidFailed = true
+  }
+  assert.equal(invalidFailed, true, 'malformed safeguard_results must fail closed')
+  assert.equal(events.filter(e => e.path === '/transport/safeguard-results').length, 0)
+
+  server.close()
+  process.exit(0)
+})().catch(e => { console.error(e); process.exit(1) })
+"""
+        with TemporaryDirectory() as folder:
+            result = run(["node", "-", str(Path(__file__).with_name("tui-mod") / "hooks/opening-usage.cjs")],
+                         input=script, text=True, capture_output=True, timeout=20,
+                         env={**os.environ, "CLAUDE_CONFIG_DIR": folder})
+        self.assertEqual(result.returncode, 0, result.stderr)
+

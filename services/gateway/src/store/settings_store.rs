@@ -76,6 +76,8 @@ pub const DEFAULT_INTERCEPT_WARMUP_HAIKU_PROBE_ENABLED: &str = "false";
 pub const DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE1_MODE: &str = "passthrough";
 /// Auto Mode classifier Stage 2 默认转发上游,避免升级后改变安全判定行为。
 pub const DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE2_MODE: &str = "passthrough";
+/// Auto Mode 集成式 safeguard_results 缺失兜底默认关闭（透传上游），由管理员显式开启。
+pub const DEFAULT_INTERCEPT_AUTO_MODE_SAFEGUARD_MODE: &str = "passthrough";
 /// Claude Code 后台状态分类请求默认真实转发,仅绕过会改变正文指纹的通用改写。
 pub const DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODE: &str = "passthrough";
 /// Claude Code 后台状态分类请求允许本地模拟的默认模型列表。

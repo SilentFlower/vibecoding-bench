@@ -12,6 +12,8 @@ pub(in crate::service) struct MessagesIngress {
     pub started: Instant,
     pub cutover: Option<InferenceCutover>,
     pub full_egress: bool,
+    pub safeguard_config_mode: AutoModeSafeguardMode,
+    pub request_has_safeguard: bool,
 }
 
 /// 已按原客户端协议核对的 AGY Messages 辅助请求。

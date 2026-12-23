@@ -286,6 +286,8 @@ pub(super) struct SearchReceipt {
     #[serde(default)]
     summary: Option<String>,
     usage: Map<String, Value>,
+    #[serde(skip)]
+    pub(super) safeguard_mode: crate::service::gateway::AutoModeSafeguardMode,
 }
 
 #[derive(Clone, Deserialize)]

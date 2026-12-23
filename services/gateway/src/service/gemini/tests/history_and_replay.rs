@@ -1031,7 +1031,7 @@ async fn tui_closed_tool_and_successful_text_retries_share_the_original_submissi
         panic!("成功响应在缓存期内重读");
     };
     assert!(Arc::ptr_eq(&text.replay, &replay));
-    let response = replay_response(replay, false, protocol, model)
+    let response = replay_response(replay, false, protocol, model, false)
         .await
         .unwrap();
     let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
@@ -1276,7 +1276,7 @@ async fn first_output_timeout_retries_wait_for_receipt_settlement() {
         next.replay.push(&json!({"candidates":[{"content":{"parts":[{"text":"重试成功"}]},"finishReason":"STOP"}]}));
         next.replay.finish(Ok(()));
         next.finish_success().await;
-        let response = replay_response(next.replay.clone(), false, protocol, model)
+        let response = replay_response(next.replay.clone(), false, protocol, model, false)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -2730,4 +2730,101 @@ async fn tui_followup_all_to_extensions_recovery_preserves_frozen_options() {
     drop(hold);
     finish.await;
     assert!(receiver.is_closed() && !replay.pending());
+}
+
+/// AGY 共享 ToolReplay 首次冻结 safeguard_mode 后，多次 SSE 与 JSON 重放始终输出一致的 tool_use 安检结论。@return 无。
+#[tokio::test]
+async fn agy_tool_replay_freezes_safeguard_mode_across_streaming_and_json_replays() {
+    use axum::body::to_bytes;
+    let replay = Arc::new(ToolReplay::new(
+        1,
+        "req-agy-sg".into(),
+        None,
+        Instant::now() + Duration::from_secs(30),
+        None,
+        Arc::new(Semaphore::new(1024 * 1024)),
+    ));
+    replay.freeze_safeguard_mode(crate::service::gateway::AutoModeSafeguardMode::MockBlock);
+    // 后续重复冻结不得覆盖首次冻结结果（防热更新漂移）。
+    replay.freeze_safeguard_mode(crate::service::gateway::AutoModeSafeguardMode::MockAllow);
+    replay.push(&json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [{
+                    "functionCall": {
+                        "id": "toolu_agy_1",
+                        "name": "Bash",
+                        "args": {"command": "ls"}
+                    }
+                }]
+            },
+            "finishReason": "STOP"
+        }]
+    }));
+    replay.finish(Ok(()));
+
+    // 1) 当前请求声明了 dangerous_tool_use：JSON 与 SSE 重放均遵循首次冻结的 MockBlock。
+    let json_resp = replay_response(
+        replay.clone(),
+        false,
+        ResponseProtocol::Messages,
+        "gemini-2.5-pro",
+        true,
+    )
+    .await
+    .unwrap();
+    let json_bytes = to_bytes(json_resp.into_body(), 64 * 1024).await.unwrap();
+    let json_body: Value = serde_json::from_slice(&json_bytes).unwrap();
+    assert_eq!(
+        json_body["safeguard_results"][0]["status"]["tool_uses"]["toolu_agy_1"]["outcome"],
+        "flagged"
+    );
+
+    let sse_resp = replay_response(
+        replay.clone(),
+        true,
+        ResponseProtocol::Messages,
+        "gemini-2.5-pro",
+        true,
+    )
+    .await
+    .unwrap();
+    let sse_bytes = to_bytes(sse_resp.into_body(), 64 * 1024).await.unwrap();
+    let sse_text = String::from_utf8(sse_bytes.to_vec()).unwrap();
+    assert!(
+        sse_text.contains("\"safeguard_results\"")
+            && sse_text.contains("\"toolu_agy_1\"")
+            && sse_text.contains("\"flagged\"")
+    );
+
+    // 2) 客户端切出 Auto Mode 重读同一生成（request_has_safeguard=false）：绝不误补 safeguard_results。
+    let plain_json_resp = replay_response(
+        replay.clone(),
+        false,
+        ResponseProtocol::Messages,
+        "gemini-2.5-pro",
+        false,
+    )
+    .await
+    .unwrap();
+    let plain_json_bytes = to_bytes(plain_json_resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let plain_json: Value = serde_json::from_slice(&plain_json_bytes).unwrap();
+    assert!(plain_json.get("safeguard_results").is_none());
+
+    let plain_sse_resp = replay_response(
+        replay,
+        true,
+        ResponseProtocol::Messages,
+        "gemini-2.5-pro",
+        false,
+    )
+    .await
+    .unwrap();
+    let plain_sse_bytes = to_bytes(plain_sse_resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&plain_sse_bytes).contains("safeguard_results"));
 }

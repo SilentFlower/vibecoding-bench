@@ -160,6 +160,8 @@ pub(super) async fn generate_inner(
             search: None,
             auxiliary: MessagesAuxiliary::None,
             user_followup: false,
+            safeguard_config_mode: AutoModeSafeguardMode::Passthrough,
+            request_has_safeguard: false,
         },
     )
     .await
@@ -252,6 +254,8 @@ pub(in crate::service) async fn generate_messages(
                 search,
                 auxiliary: input.auxiliary,
                 user_followup: user_followup && input.auxiliary == MessagesAuxiliary::None,
+                safeguard_config_mode: input.safeguard_config_mode,
+                request_has_safeguard: input.request_has_safeguard,
             },
         )
         .await
@@ -297,7 +301,14 @@ pub(super) async fn execute(
         search,
         auxiliary,
         user_followup,
+        safeguard_config_mode,
+        request_has_safeguard,
     } = input;
+    let effective_safeguard_mode = if request_has_safeguard {
+        safeguard_config_mode
+    } else {
+        AutoModeSafeguardMode::Passthrough
+    };
     let ingress_headers = headers
         .iter()
         .filter_map(|(name, value)| {
@@ -353,7 +364,17 @@ pub(super) async fn execute(
             AppError::BadGateway("AGY WebSearch 原作业没有可重读的成功回执".into())
         })?;
         diagnostics::local_outcome("agy_search_replayed");
-        return Ok(search.response(model, receipt, streaming));
+        let response = search.response(model, receipt, streaming);
+        let replay_mode = if request_has_safeguard {
+            receipt.safeguard_mode
+        } else {
+            AutoModeSafeguardMode::Passthrough
+        };
+        return Ok(if matches!(protocol, ResponseProtocol::Messages) {
+            safeguard_fallback::apply_safeguard_fallback(response, replay_mode).await
+        } else {
+            response
+        });
     }
     let http_request_id =
         diagnostics::current_request_id().unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -385,7 +406,7 @@ pub(super) async fn execute(
     diagnostics::record_request_session(&session, derived_session_id.as_deref());
     let (mut tool_turn, mut history) = match continuation? {
         Some(Continuation::Replay(replay)) => {
-            return replay_response(replay, streaming, protocol, model).await;
+            return replay_response(replay, streaming, protocol, model, request_has_safeguard).await;
         }
         Some(Continuation::Generate(account, admission, claim)) => {
             (Some((account, admission, claim)), None)
@@ -441,7 +462,7 @@ pub(super) async fn execute(
             .text_history_replay(&key, &identity, &token, session, deadline)
             .await?
         {
-            return replay_response(replay, streaming, protocol, model).await;
+            return replay_response(replay, streaming, protocol, model, request_has_safeguard).await;
         }
         Some((key, identity))
     } else {
@@ -600,7 +621,7 @@ pub(super) async fn execute(
                             .await?
                         {
                             Some(Continuation::Replay(replay)) => {
-                                return replay_response(replay, streaming, protocol, model).await;
+                                return replay_response(replay, streaming, protocol, model, request_has_safeguard).await;
                             }
                             Some(Continuation::History(key, body, receipt)) => {
                                 history = Some((key, body, receipt))
@@ -726,7 +747,7 @@ pub(super) async fn execute(
                                     .await?
                                 {
                                     Continuation::Replay(reader) => {
-                                        return replay_response(reader, streaming, protocol, model)
+                                        return replay_response(reader, streaming, protocol, model, request_has_safeguard)
                                             .await;
                                     }
                                     Continuation::History(next, digest, current) => {
@@ -738,7 +759,7 @@ pub(super) async fn execute(
                                 }
                                 continue;
                             }
-                            return replay_response(replay, streaming, protocol, model).await;
+                            return replay_response(replay, streaming, protocol, model, request_has_safeguard).await;
                         }
                         Continuation::Generate(_, _, claim) => Some(claim),
                         Continuation::History(..) => unreachable!("历史续轮在此解析"),
@@ -1002,7 +1023,7 @@ pub(super) async fn execute(
                     {
                         match previous {
                             Continuation::Replay(replay) => {
-                                return replay_response(replay, streaming, protocol, model).await;
+                                return replay_response(replay, streaming, protocol, model, request_has_safeguard).await;
                             }
                             Continuation::History(next, _, previous) => {
                                 key = Cow::Owned(next);
@@ -1043,7 +1064,7 @@ pub(super) async fn execute(
                 &system_context,
             )? {
                 Continuation::Replay(replay) => {
-                    return replay_response(replay, streaming, protocol, model).await;
+                    return replay_response(replay, streaming, protocol, model, request_has_safeguard).await;
                 }
                 Continuation::Generate(_, _, current) => claim = Some(current),
                 Continuation::History(..) => unreachable!("独立历史已完成准备"),
@@ -1108,7 +1129,7 @@ pub(super) async fn execute(
                 .await?
             {
                 Continuation::Replay(replay) => {
-                    return replay_response(replay, streaming, protocol, model).await;
+                    return replay_response(replay, streaming, protocol, model, request_has_safeguard).await;
                 }
                 Continuation::History(key, _, receipt) => (key, receipt),
                 Continuation::Generate(..) => unreachable!("文本历史只返回重读或认领身份"),
@@ -1130,7 +1151,7 @@ pub(super) async fn execute(
                 &system_context,
             )? {
                 Continuation::Replay(replay) => {
-                    return replay_response(replay, streaming, protocol, model).await;
+                    return replay_response(replay, streaming, protocol, model, request_has_safeguard).await;
                 }
                 Continuation::Generate(_, _, current) => claim = Some(current),
                 Continuation::History(..) => unreachable!("文本历史已完成准备"),
@@ -1233,7 +1254,11 @@ pub(super) async fn execute(
                     .is_none_or(|row| row["role"] != "user")
             {
                 diagnostics::local_outcome("local_response");
-                return Ok(messages::local_response(json!([]), model, streaming));
+                let response = messages::local_response(json!([]), model, streaming);
+                return Ok(
+                    safeguard_fallback::apply_safeguard_fallback(response, effective_safeguard_mode)
+                        .await,
+                );
             }
             Some(PreparedGenerationPrompt {
                 wire_body,
@@ -1277,7 +1302,7 @@ pub(super) async fn execute(
                         .await?
                     {
                         Some(Continuation::Replay(replay)) => {
-                            return replay_response(replay, streaming, protocol, model).await;
+                            return replay_response(replay, streaming, protocol, model, request_has_safeguard).await;
                         }
                         Some(Continuation::History(key, body, receipt)) => {
                             history = Some((key, body, receipt))
@@ -1333,7 +1358,7 @@ pub(super) async fn execute(
             .as_ref()
             .and_then(|binding| binding.cutover.clone())
             .or(cutover);
-        let receipt = search
+        let mut receipt = search
             .submit(
                 search_receipts.as_deref_mut(),
                 closing,
@@ -1371,7 +1396,23 @@ pub(super) async fn execute(
                 },
             )
             .await?;
-        return Ok(search.response(&model.requested, &receipt, streaming));
+        receipt.safeguard_mode = safeguard_config_mode;
+        if let Some(Some(stored)) = search_receipts
+            .as_deref_mut()
+            .and_then(|receipts| receipts.get_mut(&search.query))
+        {
+            stored.safeguard_mode = safeguard_config_mode;
+        }
+        let response = search.response(&model.requested, &receipt, streaming);
+        return Ok(if matches!(protocol, ResponseProtocol::Messages) {
+            safeguard_fallback::apply_safeguard_fallback(response, effective_safeguard_mode).await
+        } else {
+            response
+        });
+    }
+    if let Some(claim) = claim.as_ref() {
+        // 仅冻结管理员配置模式（与单次请求的 dangerous_tool_use 声明资格分离），保证回放时不随热更新漂移也不误补未声明请求。
+        claim.replay.freeze_safeguard_mode(safeguard_config_mode);
     }
     let PreparedGenerationPrompt {
         wire_body,
@@ -1659,13 +1700,14 @@ pub(super) async fn execute(
             turn.admission.take();
         }
     });
-    let response = gemini_response(
+    let response = gemini_response_with_safeguard(
         ReceiverStream::new(receiver),
         deadline,
         first_output_deadline,
         streaming,
         protocol,
         &response_model,
+        SafeguardModeSource::Fixed(effective_safeguard_mode),
     )
     .await?;
     Ok(if tui_sse_keepalive {
@@ -1748,6 +1790,7 @@ pub(super) async fn replay_response(
     streaming: bool,
     protocol: ResponseProtocol,
     model: &str,
+    request_has_safeguard: bool,
 ) -> Result<Response, AppError> {
     let trace = diagnostics::current_trace();
     if let Some(trace) = trace.as_ref() {
@@ -1775,7 +1818,19 @@ pub(super) async fn replay_response(
             trace.agy_replay_failed();
         }
     });
-    let response = gemini_response(stream, deadline, None, streaming, protocol, model).await?;
+    let response = gemini_response_with_safeguard(
+        stream,
+        deadline,
+        None,
+        streaming,
+        protocol,
+        model,
+        SafeguardModeSource::Replay {
+            replay: replay.clone(),
+            request_has_safeguard,
+        },
+    )
+    .await?;
     Ok(if streaming && replay.tui_sse_keepalive() {
         keepalive::wrap(response)
     } else {
@@ -1783,10 +1838,38 @@ pub(super) async fn replay_response(
     })
 }
 
-/// 首发与重读使用相同的公开 SSE 和 JSON 聚合。
+/// 区分单次生成与共享回放的 `AutoModeSafeguardMode` 来源；共享回放在收到首帧后读取冻结配置并按当前声明资格决定是否启用。
+pub(super) enum SafeguardModeSource {
+    Fixed(AutoModeSafeguardMode),
+    Replay {
+        replay: Arc<ToolReplay>,
+        request_has_safeguard: bool,
+    },
+}
+
+impl SafeguardModeSource {
+    fn resolve(&self) -> AutoModeSafeguardMode {
+        match self {
+            Self::Fixed(mode) => *mode,
+            Self::Replay {
+                replay,
+                request_has_safeguard,
+            } => {
+                if *request_has_safeguard {
+                    replay.safeguard_mode()
+                } else {
+                    AutoModeSafeguardMode::Passthrough
+                }
+            }
+        }
+    }
+}
+
+/// 仅测试使用的 6 参数便捷封装（缺省透传，保持既有单测简洁）。
 /// @param frames 响应帧。@param deadline 原截止。@param first_output_deadline 首个有效帧截止。
-/// @param streaming 是否返回事件流。
-/// @param protocol 入口协议。@param model 公开模型。@return HTTP 响应或首帧前错误。
+/// @param streaming 是否返回事件流。@param protocol 入口协议。@param model 公开模型。
+/// @return HTTP 响应或首帧前错误。
+#[cfg(test)]
 pub(super) async fn gemini_response(
     frames: impl Stream<Item = Result<Value, AppError>> + Send + 'static,
     deadline: Instant,
@@ -1794,6 +1877,31 @@ pub(super) async fn gemini_response(
     streaming: bool,
     protocol: ResponseProtocol,
     model: &str,
+) -> Result<Response, AppError> {
+    gemini_response_with_safeguard(
+        frames,
+        deadline,
+        first_output_deadline,
+        streaming,
+        protocol,
+        model,
+        SafeguardModeSource::Fixed(AutoModeSafeguardMode::Passthrough),
+    )
+    .await
+}
+
+/// 首发与重读使用相同的公开 SSE 和 JSON 聚合，并按冻结模式在 Messages 出口执行 `safeguard_results` 兜底。
+/// @param frames 响应帧。@param deadline 原截止。@param first_output_deadline 首个有效帧截止。
+/// @param streaming 是否返回事件流。@param protocol 入口协议。@param model 公开模型。
+/// @param safeguard_source 冻结的安检兜底模式来源。@return HTTP 响应或首帧前错误。
+pub(super) async fn gemini_response_with_safeguard(
+    frames: impl Stream<Item = Result<Value, AppError>> + Send + 'static,
+    deadline: Instant,
+    first_output_deadline: Option<Instant>,
+    streaming: bool,
+    protocol: ResponseProtocol,
+    model: &str,
+    safeguard_source: SafeguardModeSource,
 ) -> Result<Response, AppError> {
     let messages_stream = streaming && matches!(protocol, ResponseProtocol::Messages);
     // 同一续轮可能改用另一种响应格式重读。私有工具开始帧只交给 Messages SSE。
@@ -1848,10 +1956,14 @@ pub(super) async fn gemini_response(
             break;
         }
     }
+    let safeguard_mode = safeguard_source.resolve();
     if streaming {
         let stream = futures_util::stream::once(async { Ok(output) }).chain(frames);
         if matches!(protocol, ResponseProtocol::Messages) {
-            return Ok(messages::stream_response(stream, model.to_owned()));
+            let response = messages::stream_response(stream, model.to_owned());
+            return Ok(
+                safeguard_fallback::apply_safeguard_fallback(response, safeguard_mode).await,
+            );
         }
         let stream = stream.map(|event| {
             let value = match event {
@@ -1888,7 +2000,10 @@ pub(super) async fn gemini_response(
     }
     Ok(match protocol {
         ResponseProtocol::Gemini => Json(output).into_response(),
-        ResponseProtocol::Messages => messages::json_response(&output, model),
+        ResponseProtocol::Messages => {
+            let response = messages::json_response(&output, model);
+            safeguard_fallback::apply_safeguard_fallback(response, safeguard_mode).await
+        }
     })
 }
 
