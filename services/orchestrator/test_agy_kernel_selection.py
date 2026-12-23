@@ -1177,6 +1177,162 @@ class AgyKernelSelectionTests(unittest.TestCase):
             self.assertIn(17, self.leases)
             self.assertEqual(initial, selection(remote, row))
 
+    def test_reconcile_drains_without_environment_lock_and_unblocks_inflight_transport(self) -> None:
+        """强制切核在锁内完成 prepare 后立即释放环境锁，在途 transport 可拿锁收口，消除 ABBA 死锁。@return 无。"""
+        from threading import Lock, Thread
+
+        self.seed_retired_v1_environment(self.runtime, 17)
+        self.active[17] = 1
+        self.runtime._running_sender_active = Mock(return_value=0)
+        self.apply(17, '1.6.1-v2')
+
+        # 使用不可重入 Lock 同时验证重获环境锁不会自死锁，并追踪每个租约/控制步骤是否持锁。
+        raw_lock = Lock()
+        held = Event()
+        lease_lock_states = []
+        control_lock_states = []
+        inflight_done = Event()
+        prepare_seen = Event()
+
+        class TrackingLock:
+            def acquire(self, blocking=True):
+                ok = raw_lock.acquire(blocking=blocking)
+                if ok:
+                    held.set()
+                return ok
+
+            def release(self):
+                held.clear()
+                raw_lock.release()
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *args):
+                self.release()
+
+        tracker = TrackingLock()
+        self.runtime.environment_lock = lambda _eid: tracker
+
+        # 模拟已在 prepare 前通过网关准入（active=1）的在途请求，必须拿到 environment_lock 完成 transport 后才归零 active。
+        def inflight_transport():
+            prepare_seen.wait(timeout=5)
+            with tracker:
+                self.active[17] = 0
+            inflight_done.set()
+
+        base_request = self.gateway_request
+
+        def gateway_spy(method, path, body=None):
+            if body and body.get('operation') in ('prepare', 'heartbeat', 'claim', 'release'):
+                lease_lock_states.append((body['operation'], held.is_set()))
+                if body['operation'] == 'prepare':
+                    prepare_seen.set()
+            return base_request(method, path, body)
+
+        interrupted = []
+
+        def control_spy(row, action, body):
+            control_lock_states.append((action, held.is_set()))
+            if action == 'kernel-interrupt':
+                interrupted.append(row['environment_id'])
+            return main._agy_kernel_control(row, action, body)
+
+        worker = Thread(target=inflight_transport, daemon=True)
+        worker.start()
+        with (patch.object(self.gateway._request, 'side_effect', gateway_spy),
+              patch('agy_kernel.FORCE_DRAIN_SECONDS', 5),
+              patch('agy_kernel.FORCE_SETTLE_SECONDS', 2)):
+            reconcile(self.runtime, None, control_spy)
+        worker.join(timeout=5)
+
+        self.assertTrue(inflight_done.is_set(), '在途 transport 必须在排空期间拿到环境锁并完成收口')
+        self.assertEqual([], interrupted, '在途请求自然收口后不应误触发 kernel-interrupt')
+        self.assert_preset(17, '1.6.1-v2')
+        self.assertEqual({}, self.leases)
+        self.assertFalse(held.is_set())
+        # prepare 必须在环境锁内完成（堵住旧 owner 竞态），heartbeat/claim/release 必须在锁外。
+        self.assertIn(('prepare', True), lease_lock_states)
+        for op, was_held in lease_lock_states:
+            if op in ('heartbeat', 'claim', 'release'):
+                self.assertFalse(was_held, f'租约阶段 {op} 不得持有 environment_lock')
+        for action, was_held in control_lock_states:
+            self.assertTrue(was_held, f'控制动作 {action} 必须持有 environment_lock')
+
+    def test_reconcile_preserves_selection_and_recovers_when_lease_release_fails(self) -> None:
+        """apply 成功但 finally 释放租约失败时保留待切记录，下一轮凭原 owner 恢复释放而非永久门禁。@return 无。"""
+        from requests.exceptions import ConnectionError as RequestsConnectionError
+
+        self.seed_retired_v1_environment(self.runtime, 17)
+        self.active[17] = 1
+        self.runtime._running_sender_active = Mock(return_value=0)
+        saved = self.apply(17, '1.6.1-v2')
+        self.active[17] = 0
+
+        fail_release = True
+        base_request = self.gateway_request
+
+        def flaky_release(method, path, body=None):
+            nonlocal fail_release
+            if fail_release and body and body.get('operation') == 'release':
+                fail_release = False
+                raise RequestsConnectionError('gateway release timeout')
+            return base_request(method, path, body)
+
+        with patch.object(self.gateway._request, 'side_effect', flaky_release):
+            reconcile(self.runtime, None, main._agy_kernel_control)
+
+        # 内核虽已切换，但因 release 失败必须保留待切记录和原 revision 以便下一轮按原 owner 对账释放。
+        self.assertIn(17, self.leases)
+        self.assertEqual(saved['revision'], self.read(17)['selection']['revision'])
+
+        # 租约到期后，下一轮 reconcile 凭保留的 owner 成功释放租约并清理待切记录。
+        self.leases[17]['expires_at'] = int(time.time()) - 1
+        reconcile(self.runtime, None, main._agy_kernel_control)
+        self.assertEqual({}, self.leases)
+        self.assertIsNone(self.read(17)['selection']['revision'])
+        self.assert_preset(17, '1.6.1-v2')
+
+    def test_reconcile_rechecks_revision_and_does_not_clobber_newer_selection(self) -> None:
+        """排空期间若磁盘待切记录已被新 revision 替换，旧 reconcile 不得误中断、误写入或删掉新记录。@return 无。"""
+        self.seed_retired_v1_environment(self.runtime, 17)
+        self.active[17] = 1
+        self.runtime._running_sender_active = Mock(return_value=0)
+        old_saved = self.apply(17, '1.6.1-v2')
+        selection_file = self.runtime.data / 'agy-kernel-selections' / (self.rows[17]['environment_id'] + '.json')
+        new_revision = '9' * 32
+        replaced = False
+        base_request = self.gateway_request
+
+        def overwrite_during_drain(method, path, body=None):
+            nonlocal replaced
+            res = base_request(method, path, body)
+            if not replaced and body and body.get('operation') == 'heartbeat':
+                replaced = True
+                current_doc = json.loads(selection_file.read_text())
+                atomic_json(selection_file, {**current_doc, 'revision': new_revision})
+                self.active[17] = 0
+            return res
+
+        actions = []
+
+        def spy_control(row, action, body):
+            actions.append(action)
+            return main._agy_kernel_control(row, action, body)
+
+        with (patch.object(self.gateway._request, 'side_effect', overwrite_during_drain),
+              patch('agy_kernel.FORCE_DRAIN_SECONDS', 2),
+              patch('agy_kernel.FORCE_SETTLE_SECONDS', 1)):
+            reconcile(self.runtime, None, spy_control)
+
+        self.assertNotIn('kernel-interrupt', actions)
+        self.assertNotIn('kernel-apply', actions)
+        self.assertEqual({}, self.leases)
+        self.assertEqual(new_revision, json.loads(selection_file.read_text())['revision'])
+        self.assertNotEqual(old_saved['revision'], new_revision)
+
+
     @unittest.skipUnless(os.environ.get('AGY_KERNEL_TEST_IMAGE'), '需要带同批归档与 V2 内核依赖的本地镜像')
     def test_running_image_probes_official_v2_kernel(self) -> None:
         """在禁止联网的 Docker 发送器内执行 1.6.1 V2 启动探针和官方二进制核验。@return 无。"""

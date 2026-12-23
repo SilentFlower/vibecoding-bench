@@ -2719,3 +2719,347 @@ async fn tui_hot_continuation_premature_eof_reconciles_to_orphaned_and_protects_
         }
     }
 }
+
+/// 核对工具续轮在真实 HTTP 发送器返回 `503 + x-v3-transport-error: before-send` 后，
+/// 网关经 `agy_rejected_before_send` 退回 `ready`（而非落盘 `failed`），同文重试可立即接续且不触发 409。
+/// @return 无。
+#[tokio::test]
+async fn tool_continuation_restores_receipt_after_before_send_503_and_retries_without_409() {
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use tokio::net::TcpListener;
+
+    use crate::store::{account_store::AccountStore, db};
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    let account_store = AccountStore::new(pool.clone(), "sqlite".into());
+    let mut account: Account = serde_json::from_value(json!({
+        "id": 0,
+        "name": "agy-before-send-retry",
+        "email": "before-send@example.invalid",
+        "platform": "antigravity",
+        "status": "active",
+        "device_id": "dev-before-send",
+        "canonical_env": {},
+        "canonical_prompt_env": {},
+        "canonical_process": {},
+        "concurrency": 4,
+        "priority": 50,
+        "created_at": Utc::now(),
+        "updated_at": Utc::now(),
+    }))
+    .unwrap();
+    account_store.create(&mut account).await.unwrap();
+    let service = Arc::new(GeminiService::new(pool));
+    let token = ApiToken {
+        id: 31,
+        name: "fixture-before-send".into(),
+        token: "fixture-before-send".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-4-neon";
+    let session = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let env_id = "c".repeat(32);
+    let source_id = Uuid::new_v4().to_string();
+    let call = json!({"id": "call_bs_1", "name": "Bash", "args": {"command": "pwd"}});
+    let body = json!({"contents": [
+        {"role": "user", "parts": [{"text": "看目录"}]},
+        {"role": "model", "parts": [{"functionCall": call.clone()}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "call_bs_1", "name": "Bash", "response": {"result": "/work"}}}]}
+    ]});
+    let batch = ToolBatch::read(&body).unwrap().unwrap();
+    let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+    let receipt = Receipt::new(
+        &key,
+        account.id,
+        tool_scope(true, Some(session.as_str())),
+        Some(&source_id),
+        vec![None],
+    );
+    assert!(service.receipts.insert(&key, &receipt).await.unwrap());
+    service
+        .receipts
+        .source_closed(&key.exact, &source_id)
+        .await
+        .unwrap();
+
+    // 使用隔离临时目录预置旧代次活跃监督器（零触碰宿主机 /native），驱动真实 HTTP sender_router 返回 503 + before-send。
+    let dir = std::env::temp_dir().join(format!("agy-tc-before-send-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let revision = "d".repeat(64);
+    let secret = "synthetic-test-secret-0123456789abcdef";
+    let config_path = dir.join("sender.json");
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({
+            "binding": {
+                "account_id": account.id,
+                "environment_id": env_id,
+                "generation": 47,
+                "endpoint": "http://127.0.0.1:1",
+                "secret": secret,
+                "release_id": "synthetic"
+            },
+            "proxy_url": "",
+            "allowed_origin": "https://cloudcode-pa.googleapis.com",
+            "agy": {
+                "protocol_version": 2,
+                "backend": "agy_tui",
+                "adapter_revision": revision,
+                "source_sha256": crate::service::agy_contract::AGY_161_SHA256,
+                "binary_path": "/usr/local/bin/agy-1.6.1",
+                "module_root": format!("/run/v3/agy-kernels/{revision}"),
+                "work_root": format!("/native/agy/kernels/{revision}"),
+                "max_workers": 1,
+                "memory_mib": 0
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let sender_cfg = runtime_transport::read_config(config_path.to_str().unwrap()).unwrap();
+    let (router, agy_pool) =
+        runtime_transport::sender_components_for_test(config_path.to_string_lossy().into_owned());
+    let old_dir = dir.join("old-gen");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    agy_pool
+        .seed_isolated_active_controller_for_test(
+            &old_dir,
+            &sender_cfg,
+            false,
+            Uuid::new_v4().to_string(),
+            token.id,
+        )
+        .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let first_http_id = Uuid::new_v4().to_string();
+    let Some(Continuation::History(hist_key, hist_body, hist_receipt)) = service
+        .continuation(
+            &token,
+            model,
+            &body,
+            &[],
+            Some(session.as_str()),
+            ResponseProtocol::Messages,
+            false,
+            &first_http_id,
+            deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("已收口原轮应进入历史续轮");
+    };
+    let Continuation::Generate(_, _, mut claim) = service
+        .begin_history(
+            &hist_key,
+            hist_body,
+            hist_receipt,
+            &token,
+            &account,
+            model,
+            &AgyModelId::Number(36),
+            ResponseProtocol::Messages,
+            Some(session.as_str()),
+            &first_http_id,
+            deadline,
+            None,
+            &body,
+            &[],
+        )
+        .unwrap()
+    else {
+        panic!("首次历史续轮应获得发送权");
+    };
+    let attempt_id = Uuid::new_v4().to_string();
+    claim.begin_submission(&attempt_id, deadline).await.unwrap();
+
+    // 1. 真实发送并经生产分支 finish_agy_sender_rejection 消费 503 + before-send，验证回执退回 ready 且重试取得发送权。
+    let transport = PreparedTransport::agy_tui_test_fixture(
+        account.id,
+        endpoint,
+        env_id,
+        47,
+        false,
+    );
+    let snapshot = AgyAccessSnapshot {
+        account_id: account.id,
+        credential_generation: 1,
+        access_token: "synthetic-at".into(),
+        expires_at: Utc::now().timestamp_millis() + 600_000,
+        email: account.email.clone(),
+    };
+    let upstream = transport
+        .send_agy(
+            &attempt_id,
+            token.id,
+            snapshot.clone(),
+            model,
+            AgyModelId::Number(36),
+            body.clone(),
+            AgySystemPromptPolicy::default(),
+            deadline,
+            false,
+            false,
+            false,
+            false,
+            AgyOperation::Generate,
+            Some(AgySession::Main(session.as_str())),
+            None,
+            true,
+            true,
+            false,
+            false,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(upstream.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let err = finish_agy_sender_rejection(&upstream, true, Some(&mut claim), None).await;
+    assert!(matches!(err, AppError::ServiceUnavailable(_)));
+    assert!(claim.settled, "生产拒绝分支必须在 before-send 时同步撤回并标记 settled");
+    drop(claim);
+
+    let restored = service.receipts.find(&key).await.unwrap().unwrap();
+    assert_eq!(
+        restored.phase, "ready",
+        "写前 503 经生产分支处理后必须将回执退回 ready，绝不能写死 failed 引爆后续 409"
+    );
+    agy_pool.stop_controller_for_test().await;
+
+    // 2. 紧接着同文重试可重新进入 History 并取得发送权；再模拟 uncertain（重复活跃 request_id）验证 fail-closed 落 failed 拦 409。
+    let retry_http_id = Uuid::new_v4().to_string();
+    let Some(Continuation::History(retry_key, retry_body, retry_receipt)) = service
+        .continuation(
+            &token,
+            model,
+            &body,
+            &[],
+            Some(session.as_str()),
+            ResponseProtocol::Messages,
+            false,
+            &retry_http_id,
+            Instant::now() + Duration::from_secs(10),
+            None,
+        )
+        .await
+        .expect("写前 503 回退后同文重试绝不能返回 409")
+    else {
+        panic!("重试应重新进入历史续轮");
+    };
+    let Continuation::Generate(_, _, mut retry_claim) = service
+        .begin_history(
+            &retry_key,
+            retry_body,
+            retry_receipt,
+            &token,
+            &account,
+            model,
+            &AgyModelId::Number(36),
+            ResponseProtocol::Messages,
+            Some(session.as_str()),
+            &retry_http_id,
+            Instant::now() + Duration::from_secs(10),
+            None,
+            &body,
+            &[],
+        )
+        .unwrap()
+    else {
+        panic!("重试应重新取得发送权");
+    };
+    let dup_attempt = Uuid::new_v4().to_string();
+    retry_claim
+        .begin_submission(&dup_attempt, Instant::now() + Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    let dup_dir = dir.join("dup-gen");
+    std::fs::create_dir_all(&dup_dir).unwrap();
+    agy_pool
+        .seed_isolated_active_controller_for_test(
+            &dup_dir,
+            &sender_cfg,
+            true,
+            dup_attempt.clone(),
+            token.id,
+        )
+        .await;
+    let uncertain_resp = transport
+        .send_agy(
+            &dup_attempt,
+            token.id,
+            snapshot,
+            model,
+            AgyModelId::Number(36),
+            body.clone(),
+            AgySystemPromptPolicy::default(),
+            Instant::now() + Duration::from_secs(10),
+            false,
+            false,
+            false,
+            false,
+            AgyOperation::Generate,
+            Some(AgySession::Main(session.as_str())),
+            None,
+            true,
+            true,
+            false,
+            false,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(uncertain_resp.status(), StatusCode::BAD_REQUEST);
+    let _ = finish_agy_sender_rejection(&uncertain_resp, true, Some(&mut retry_claim), None).await;
+    assert!(
+        !retry_claim.settled,
+        "uncertain 拒绝绝不能走 before-send 撤回，应交由外层落盘 failed"
+    );
+    retry_claim.finish_failure("failed").await.unwrap();
+    drop(retry_claim);
+
+    let failed = service.receipts.find(&key).await.unwrap().unwrap();
+    assert_eq!(failed.phase, "failed");
+    let blocked = service
+        .continuation(
+            &token,
+            model,
+            &body,
+            &[],
+            Some(session.as_str()),
+            ResponseProtocol::Messages,
+            false,
+            &Uuid::new_v4().to_string(),
+            Instant::now() + Duration::from_secs(10),
+            None,
+        )
+        .await
+        .err()
+        .expect("uncertain 落 failed 后后续同文重试必须维持 409 fail-closed");
+    assert!(matches!(blocked, AppError::AgyToolContinuationTerminal { .. }));
+
+    agy_pool.stop_controller_for_test().await;
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

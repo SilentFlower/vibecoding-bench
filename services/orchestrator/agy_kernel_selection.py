@@ -4,6 +4,7 @@ import json
 import re
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 
 from docker.errors import DockerException
@@ -121,16 +122,51 @@ def _assignment(row: dict, placement) -> int:
     return assignment['revision']
 
 
+def _is_stale(runtime, row: dict, placement, record: dict) -> bool:
+    """检查待切记录相对当前环境代次、发布版本与节点归属是否已过期。
+    @param runtime 中央运行时。@param row 最新环境行。@param placement 归属路由。@param record 待切记录。
+    @return 环境代次/归属/发布版本变化或正在退役/删除时返回 True。
+    """
+    return (record['generation'] != row['generation']
+            or record['release'] != configured_release(runtime)
+            or record['assignment_revision'] != _assignment(row, placement)
+            or row['state'] == 'retired'
+            or 'agy_account_deletion' in json.loads(row['fingerprint_json']))
+
+
 def _advance(runtime, row: dict, placement, dispatch: Callable, record: dict, observed: dict, *,
-             force: bool = False) -> dict:
+             force: bool = False, release_before_drain: Callable[[], None] | None = None) -> dict:
     path = _path(runtime, row)
     owner = _owner(record)
     target = PRESET_KERNELS[record['preset']]
+    environment_id = row['environment_id']
+    lock_released = False
+
+    def release_for_drain() -> None:
+        nonlocal lock_released
+        if release_before_drain is not None and not lock_released:
+            lock_released = True
+            release_before_drain()
+
+    def reacquire():
+        # 仅当此前已为排空释放环境锁时才重新加锁，同时兼容 RLock 与不可重入锁测试夹具。
+        return runtime.environment_lock(environment_id) if lock_released else nullcontext()
+
+    def verify_locked_record() -> dict:
+        """在重获的环境锁内复核当前环境行与待切记录 revision 未被并发改写。@return 校验通过的最新环境行。"""
+        fresh_row = lookup_environment(runtime, environment_id)
+        if fresh_row is None:
+            raise KernelBusy('账号环境已变化')
+        fresh_record = _read(runtime, fresh_row)
+        if fresh_record is None or fresh_record['revision'] != record['revision'] or fresh_record['error'] is not None:
+            raise KernelBusy('内核切换记录已被更新')
+        if _is_stale(runtime, fresh_row, placement, fresh_record):
+            raise ValueError('账号环境或生效内核已变化，请刷新后重试')
+        return fresh_row
+
     try:
         current = observed['kernel']
-        stale = (record['generation'] != row['generation'] or record['release'] != configured_release(runtime)
-            or record['assignment_revision'] != _assignment(row, placement) or row['state'] == 'retired'
-            or 'agy_account_deletion' in json.loads(row['fingerprint_json']))
+        stale = _is_stale(runtime, row, placement, record)
         if stale or current == target or current != record['expected_kernel']:
             recover_switch_lease(runtime, row, owner)
             if stale or current != target:
@@ -143,35 +179,62 @@ def _advance(runtime, row: dict, placement, dispatch: Callable, record: dict, ob
         change = {'expected_generation': row['generation'], 'expected_kernel': current, 'kernel': target}
 
         def apply(lease):
-            return dispatch(row, 'kernel-apply', {'change': change, 'lease': lease, 'startup': True})
+            with reacquire():
+                fresh_row = verify_locked_record() if lock_released else row
+                return dispatch(fresh_row, 'kernel-apply', {'change': change, 'lease': lease, 'startup': True})
 
         def interrupt():
-            try:
-                dispatch(row, 'kernel-interrupt', {})
-            except (ValueError, OSError, DockerException, RequestException) as error:
-                # 旧节点不认识中断操作时保留待切，等原请求自然收口。
-                raise KernelBusy('所属节点暂不能中断原发送器') from error
+            with reacquire():
+                fresh_row = verify_locked_record() if lock_released else row
+                try:
+                    dispatch(fresh_row, 'kernel-interrupt', {})
+                except (ValueError, OSError, DockerException, RequestException) as error:
+                    # 旧节点不认识中断操作时保留待切，等原请求自然收口。
+                    raise KernelBusy('所属节点暂不能中断原发送器') from error
 
         if force:
-            result = force_switch_lease(runtime, row, owner, interrupt, apply)
+            result = force_switch_lease(
+                runtime,
+                row,
+                owner,
+                interrupt,
+                apply,
+                before_drain=release_for_drain if release_before_drain is not None else None,
+            )
         else:
             result = switch_lease(runtime, row, owner, apply, recover=True)
-        if result.get('busy'):
-            return observed
-        if result.get('error'):
-            # 写入后回执或目录读取也可能失败，重新读取实际生效值收口。
-            observed = dispatch(row, 'kernel-read', {})
-            if observed['kernel'] != target:
-                raise ValueError(result['error'])
-        else:
-            observed = result['catalog']
-        path.unlink(missing_ok=True)
+        # 必须等待 force_switch_lease 在 finally 成功释放网关排他租约后，再重获环境锁删除待切记录，
+        # 避免释放失败或重启时丢失原 owner 恢复入口造成永久门禁。
+        with reacquire():
+            if lock_released:
+                fresh_row = lookup_environment(runtime, environment_id)
+                fresh_record = _read(runtime, fresh_row) if fresh_row is not None else None
+                if fresh_row is None or fresh_record is None or fresh_record['revision'] != record['revision']:
+                    return observed
+            else:
+                fresh_row = row
+            if result.get('busy'):
+                return observed
+            if result.get('error'):
+                # 写入后回执或目录读取也可能失败，重新读取实际生效值收口。
+                observed = dispatch(fresh_row, 'kernel-read', {})
+                if observed['kernel'] != target:
+                    raise ValueError(result['error'])
+            else:
+                observed = result['catalog']
+            path.unlink(missing_ok=True)
     except (KernelBusy, ConnectionError, TimeoutError, RuntimeError, RequestException):
         # 阻塞或节点回执不明时留给后台按原操作和实际配置继续核对。
         pass
     except (ValueError, OSError, DockerException) as error:
         detail = str(error) if isinstance(error, ValueError) else '请求内核准备失败，请核对账号环境后重试'
-        atomic_json(path, {**record, 'error': detail})
+        with reacquire():
+            if lock_released:
+                fresh_row = lookup_environment(runtime, environment_id)
+                fresh_record = _read(runtime, fresh_row) if fresh_row is not None else None
+                if fresh_record is None or fresh_record['revision'] != record['revision']:
+                    return observed
+            atomic_json(path, {**record, 'error': detail})
     return observed
 
 
@@ -206,6 +269,14 @@ def reconcile(runtime, placement, dispatch: Callable) -> None:
         lock = runtime.environment_lock(environment)
         if not lock.acquire(blocking=False):
             continue
+        lock_held = True
+
+        def release_lock() -> None:
+            nonlocal lock_held
+            if lock_held:
+                lock_held = False
+                lock.release()
+
         try:
             row = lookup_environment(runtime, environment)
             if row is None:
@@ -217,10 +288,19 @@ def reconcile(runtime, placement, dispatch: Callable) -> None:
                 if record['preset'] in RETIRED_PRESETS:
                     atomic_json(path, {**record, 'error': RETIRED_KERNEL_ERROR})
                 else:
-                    # 改选时已试过空闲切换。后台按平台换版的方式强制收口，不再无限等账号空闲。
-                    _advance(runtime, row, placement, dispatch, record, dispatch(row, 'kernel-read', {}), force=True)
+                    # 改选时已试过空闲切换。后台按平台换版的方式强制收口，且在网关 prepare 生效后释放环境锁再排空。
+                    _advance(
+                        runtime,
+                        row,
+                        placement,
+                        dispatch,
+                        record,
+                        dispatch(row, 'kernel-read', {}),
+                        force=True,
+                        release_before_drain=release_lock,
+                    )
         except (ValueError, RuntimeError, OSError, DockerException, RequestException):
             # 单个环境离线或正在维护时保留记录，下一轮按实际归属重读。
             continue
         finally:
-            lock.release()
+            release_lock()

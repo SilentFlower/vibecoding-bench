@@ -38,6 +38,17 @@ const FINALIZED_CACHE_TTL: Duration = Duration::from_secs(300);
 /// 发送器单次取消对账的硬预算，严格远小于远端隧道控制读超时（15 秒），避免误杀 SSH 隧道。
 pub(crate) const CANCEL_AWAIT_BUDGET: Duration = Duration::from_secs(5);
 const EXIT_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+/// 写前等待（admission/controller/stdin 锁）为 HTTP `before-send` 回包预留的安全余量上限，
+/// 避免发送器与网关同一截止到期导致网关收不到 `before-send` 响应头而误将工具回执落为 `failed`。
+const PRE_SEND_REPLY_MARGIN: Duration = Duration::from_secs(2);
+
+/// 计算写前等待截止：保留不超过总剩余预算 1/4 且上限 2 秒的私有回包余量。
+/// @param now 当前单调时刻。@param deadline 本次请求总截止。@return 写前等待截止时刻。
+fn pre_send_deadline(now: Instant, deadline: Instant) -> Instant {
+    let remaining = deadline.saturating_duration_since(now);
+    let margin = PRE_SEND_REPLY_MARGIN.min(remaining / 4);
+    now + remaining.saturating_sub(margin)
+}
 
 /// 发送器对携带终态等待头的 `/internal/agy/cancel` 的受控对账结果。
 #[derive(Debug)]
@@ -298,24 +309,31 @@ impl Controller {
     }
 
     async fn send(&self, value: &Value) -> Result<(), AppError> {
-        self.send_until(value, Instant::now() + Duration::from_secs(5))
+        let until = Instant::now() + Duration::from_secs(5);
+        self.send_until(value, until, until)
             .await
             .map_err(SendError::into_error)
     }
 
-    async fn send_until(&self, value: &Value, deadline: Instant) -> Result<(), SendError> {
+    async fn send_until(
+        &self,
+        value: &Value,
+        lock_deadline: Instant,
+        write_deadline: Instant,
+    ) -> Result<(), SendError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(SendError::BeforeWrite(unavailable()));
         }
         let mut raw = serde_json::to_vec(value).map_err(|_| SendError::BeforeWrite(unavailable()))?;
         raw.push(b'\n');
-        let mut input = timeout_at(deadline, self.input.lock())
+        // 仅写前取锁阶段受回包余量约束；物理 write_all/flush 沿用完整写入预算，避免截短大报文写入引发半写残帧。
+        let mut input = timeout_at(lock_deadline, self.input.lock())
             .await
             .map_err(|_| SendError::BeforeWrite(unavailable()))?;
         if self.closed.load(Ordering::Acquire) {
             return Err(SendError::BeforeWrite(unavailable()));
         }
-        timeout_at(deadline, async {
+        timeout_at(write_deadline, async {
             input.write_all(&raw).await?;
             input.flush().await
         })
@@ -612,7 +630,7 @@ impl AgyPool {
             command["first_output_timeout"] = Value::Bool(true);
         }
         controller
-            .send_until(&command, op_deadline)
+            .send_until(&command, op_deadline, op_deadline)
             .await
             .map_err(SendError::into_error)
     }
@@ -686,7 +704,7 @@ impl AgyPool {
                 {
                     command["first_output_timeout"] = Value::Bool(true);
                 }
-                match controller.send_until(&command, op_deadline).await {
+                match controller.send_until(&command, op_deadline, op_deadline).await {
                     Ok(()) => cancel_sent = true,
                     Err(_) => {
                         return Ok(if controller.closed.load(Ordering::Acquire) {
@@ -779,35 +797,73 @@ impl AgyPool {
         result
     }
 
-    async fn controller(
-        self: &Arc<Self>,
+    /// 获取匹配当前身份的活跃控制器；需要冷启动或换代时借用 `retiring` 门禁将停机与冷启动解耦到后台任务，
+    /// 防止调用方写前超时或断线中途 drop 正在拉起的监督器而在 `work_root` 遗留无 `stopped.json` 的目录。
+    /// @param config 当前请求冻结配置。@param config_path 私有配置路径。@param wait_deadline 调用方写前等待截止。
+    /// @return 持池锁的 `PoolState` 守卫与活跃控制器。
+    async fn ensure_controller<'a>(
+        self: &'a Arc<Self>,
         config: &SenderConfig,
         config_path: &str,
-        state: &mut PoolState,
-    ) -> Result<Arc<Controller>, AppError> {
+        wait_deadline: Instant,
+    ) -> Result<(MutexGuard<'a, PoolState>, Arc<Controller>), AppError> {
         let identity = controller_identity(config)?;
-        if let Some(controller) = state.controller.as_ref() {
-            if controller.identity == identity && !controller.closed.load(Ordering::Acquire) {
-                return Ok(controller.clone());
+        loop {
+            let mut state = timeout_at(wait_deadline, self.admission())
+                .await
+                .map_err(|_| unavailable())?;
+            let existing = state.controller.clone();
+            if let Some(controller) = existing {
+                if controller.identity == identity && !controller.closed.load(Ordering::Acquire) {
+                    return Ok((state, controller));
+                }
+                if !controller.ledger.lock().await.active.is_empty() {
+                    return Err(AppError::ServiceUnavailable(
+                        "AGY原代次仍有活动，请等待收口".into(),
+                    ));
+                }
             }
-            if !controller.ledger.lock().await.active.is_empty() {
-                return Err(AppError::ServiceUnavailable(
-                    "AGY原代次仍有活动，请等待收口".into(),
-                ));
+            // 等待池锁期间编辑可能已经完成。新进程须使用本代当前容量启动。
+            let fresh_config = read_config(config_path)?;
+            if controller_identity(&fresh_config)? != identity {
+                return Err(unavailable());
             }
+            let old = state.controller.take();
+            state.retiring = true;
+            drop(state);
+            let (tx, rx) = oneshot::channel();
+            let pool = self.clone();
+            let next_identity = identity.clone();
+            tokio::spawn(async move {
+                if let Some(controller) = old {
+                    controller.stop().await;
+                }
+                let outcome = Self::start_controller(&fresh_config, next_identity).await;
+                let result = match outcome {
+                    Ok(controller) => {
+                        let mut state = pool.state.lock().await;
+                        state.controller = Some(controller);
+                        state.retiring = false;
+                        drop(state);
+                        pool.start_reaper();
+                        pool.retired.notify_waiters();
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let mut state = pool.state.lock().await;
+                        state.retiring = false;
+                        drop(state);
+                        pool.retired.notify_waiters();
+                        Err(error)
+                    }
+                };
+                let _ = tx.send(result);
+            });
+            timeout_at(wait_deadline, rx)
+                .await
+                .map_err(|_| unavailable())?
+                .map_err(|_| unavailable())??;
         }
-        // 等待池锁期间编辑可能已经完成。新进程须使用本代当前容量启动。
-        let config = read_config(config_path)?;
-        if controller_identity(&config)? != identity {
-            return Err(unavailable());
-        }
-        if let Some(controller) = state.controller.as_ref() {
-            controller.stop().await;
-        }
-        let controller = Self::start_controller(&config, identity).await?;
-        state.controller = Some(controller.clone());
-        self.start_reaper();
-        Ok(controller)
     }
 
     async fn start_controller(
@@ -825,6 +881,16 @@ impl AgyPool {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(|_| unavailable())?;
         let generation_root = root.join(Uuid::new_v4().simple().to_string());
         fs::create_dir(&generation_root).map_err(|_| unavailable())?;
+        // 仅在子进程尚未拉起前遇到配置/权限错误时清理新建空目录；子进程拉起后交由显式回收分支处理。
+        struct UnspawnedDir(Option<PathBuf>);
+        impl Drop for UnspawnedDir {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
+        }
+        let mut unspawned_dir = UnspawnedDir(Some(generation_root.clone()));
         fs::set_permissions(&generation_root, fs::Permissions::from_mode(0o700))
             .map_err(|_| unavailable())?;
         // 管理停机可以清理派生进程，待核对会话仍须保存原作业归属。
@@ -864,6 +930,7 @@ impl AgyPool {
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| unavailable())?;
+        unspawned_dir.0.take();
         let input = child.stdin.take().ok_or_else(unavailable)?;
         let output = child.stdout.take().ok_or_else(unavailable)?;
         let controller = Arc::new(Controller {
@@ -991,14 +1058,30 @@ impl AgyPool {
                 controller.job_done.notify_waiters();
             }
         });
-        timeout(Duration::from_secs(10), ready_receiver)
+        if timeout(Duration::from_secs(10), ready_receiver)
             .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?;
+            .map_err(|_| ())
+            .and_then(|res| res.map_err(|_| ()))
+            .is_err()
+        {
+            // 启动阶段尚未收到 supervisor_ready（零业务作业派发），先确认子进程物理退出再清理本次未就绪目录，
+            // 避免冷启动失败遗留无 stopped.json 的目录造成后续持续 503；已就绪后异常退出仍保留对账门禁。
+            let mut child = controller.child.lock().await;
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill().await;
+                let _ = timeout(EXIT_REAP_TIMEOUT, child.wait()).await;
+            }
+            let exited = child.try_wait().ok().flatten().is_some();
+            drop(child);
+            if exited {
+                let _ = fs::remove_dir_all(&generation_root);
+            }
+            return Err(unavailable());
+        }
         Ok(controller)
     }
 
-    /// 发送独立AGY请求并交付原生私有事件流。@param config 原账号配置。@param config_path 私有配置入口。@param submission 已准入信封。@param deadline 原单调截止。@param operation 冻结的操作。@param session 已按客户隔离的会话键。@param previous_tool_attempt 原工具等待尝试。@param project_text 是否转发已归属的 TUI 正文。@return 私有NDJSON响应。
+    /// 发送独立AGY请求并交付原生私有事件流。@param config 原账号配置。@param config_path 私有配置入口。@param submission 已准入信封。@param deadline 原单调截止。@param operation 冻结的操作。@param session 已按客户隔离的会话键。@param previous_tool_attempt 原工具等待尝试。@param project_text 是否转发已归属的 TUI 正文。@param write_started 物理写入边界输出标记，仅当重复登记或进入 stdin 写出后才置为 true。@return 私有NDJSON响应。
     pub(super) async fn submit(
         self: &Arc<Self>,
         config: &SenderConfig,
@@ -1009,6 +1092,7 @@ impl AgyPool {
         session: Option<AgySession<'_>>,
         previous_tool_attempt: Option<(&str, Option<&str>)>,
         project_text: bool,
+        write_started: &mut bool,
     ) -> Result<Response, AppError> {
         submission.validate(now_ms())?;
         let mut value = json!({"schema_version":1,"type":operation.supervisor_command(),
@@ -1078,6 +1162,7 @@ impl AgyPool {
             submission.api_token_id,
             value,
             deadline,
+            write_started,
         )
         .await
     }
@@ -1090,14 +1175,12 @@ impl AgyPool {
         api_token_id: i64,
         mut value: Value,
         deadline: Instant,
+        write_started: &mut bool,
     ) -> Result<Response, AppError> {
-        let (state, controller) = timeout_at(deadline, async {
-            let mut state = self.admission().await;
-            let controller = self.controller(config, config_path, &mut state).await?;
-            Ok::<_, AppError>((state, controller))
-        })
-        .await
-        .map_err(|_| unavailable())??;
+        let wait_deadline = pre_send_deadline(Instant::now(), deadline);
+        let (state, controller) = self
+            .ensure_controller(config, config_path, wait_deadline)
+            .await?;
         // 只向已声明工具交接能力的原进程传递前一尝试。
         if value.get("previous_tool_attempt").is_some() && !controller.tool_handoff.load(Ordering::Acquire) {
             return Err(unavailable());
@@ -1150,6 +1233,8 @@ impl AgyPool {
             let mut requests = controller.requests.lock().await;
             let mut ledger = controller.ledger.lock().await;
             if requests.contains_key(&request_id) || ledger.active.contains_key(&request_id) {
+                // 该 request_id 已在途登记，无法证明未发，严格按 uncertain fail-closed。
+                *write_started = true;
                 return Err(AppError::BadRequest("AGY请求已经登记".into()));
             }
             requests.insert(
@@ -1175,12 +1260,21 @@ impl AgyPool {
             api_token_id,
             complete: Arc::new(AtomicBool::new(false)),
         };
-        let send_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
-        if let Err(error) = controller.send_until(&value, send_deadline).await {
-            controller.requests.lock().await.remove(&request_id);
-            if matches!(error, SendError::BeforeWrite(_)) {
-                // 尚未向监督器 stdin 写出任何字节（如取锁超时或已关闭），同步撤回 active 并返回 TuiSenderUnavailable
-                // 使外层发送器写出 `before-send` 响应头，允许网关安全 restore_unsent() 而不落 failed 409。
+        let now = Instant::now();
+        let lock_deadline = pre_send_deadline(now, deadline).min(now + Duration::from_secs(5));
+        let write_deadline = deadline.min(now + Duration::from_secs(5));
+        match controller
+            .send_until(&value, lock_deadline, write_deadline)
+            .await
+        {
+            Ok(()) => {
+                // 物理 stdin 写出已完成，后续即便响应构造失败也只能按 uncertain 收口。
+                *write_started = true;
+            }
+            Err(SendError::BeforeWrite(_)) => {
+                // 尚未向监督器 stdin 写出任何字节（如取锁超时或已关闭），保持 write_started=false
+                // 以便外层发送器写出 `before-send` 响应头，同时同步撤回 active 允许网关安全 restore_unsent()。
+                controller.requests.lock().await.remove(&request_id);
                 guard.complete.store(true, Ordering::Release);
                 controller.ledger.lock().await.active.remove(&request_id);
                 controller.job_done.notify_waiters();
@@ -1188,7 +1282,12 @@ impl AgyPool {
                     "AGY账号执行进程暂不可用".into(),
                 ));
             }
-            return Err(error.into_error());
+            Err(SendError::WriteFailed(error)) => {
+                // 已进入 stdin write_all/flush 阶段，监督器可能已收到部分或完整指令，严格按 uncertain fail-closed。
+                *write_started = true;
+                controller.requests.lock().await.remove(&request_id);
+                return Err(error);
+            }
         }
         let delivered = guard.complete.clone();
         let stream = ReceiverStream::new(receiver).map(move |(event, _permit)| {
@@ -1326,6 +1425,53 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> IoResult<
 }
 
 #[cfg(test)]
+impl AgyPool {
+    /// 供跨模块单测在隔离临时目录预置活跃控制器，避免测试触碰宿主机 `/native` 路径。
+    /// @param root 临时测试目录。@param config 对应发送器配置（用于计算或替换控制器身份）。
+    /// @param match_identity 为 true 时匹配配置身份（用于测试重复活跃 request_id）；为 false 时模拟旧代次身份（用于测试旧代次未收口 503）。
+    /// @param active_request_id 预置的活跃作业 ID。@param api_token_id 预置的令牌 ID。@return 无。
+    pub(crate) async fn seed_isolated_active_controller_for_test(
+        self: &Arc<Self>,
+        root: &Path,
+        config: &SenderConfig,
+        match_identity: bool,
+        active_request_id: String,
+        api_token_id: i64,
+    ) {
+        let mut fixture = tests::supervisor_fixture(root);
+        fixture.binding = config.binding.clone();
+        if let (Some(dst), Some(src)) = (fixture.agy.as_mut(), config.agy.as_ref()) {
+            dst.adapter_revision = src.adapter_revision.clone();
+        }
+        let identity = if match_identity {
+            controller_identity(config).unwrap()
+        } else {
+            format!("old-generation-{}", Uuid::new_v4().simple())
+        };
+        let controller = Self::start_controller(&fixture, identity).await.unwrap();
+        controller.history_fork.store(true, Ordering::Release);
+        controller.ledger.lock().await.active.insert(
+            active_request_id,
+            ActiveJob {
+                api_token_id,
+                tool_delivery_event: None,
+                search_result_emitted: false,
+            },
+        );
+        self.state.lock().await.controller = Some(controller);
+    }
+
+    /// 供测试清理预置的隔离监督器进程。@return 无。
+    pub(crate) async fn stop_controller_for_test(&self) {
+        let controller = self.state.lock().await.controller.take();
+        if let Some(controller) = controller {
+            controller.ledger.lock().await.active.clear();
+            controller.stop().await;
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::service::agy_contract::{AGY_161_SHA256, AGY_CANDIDATE_SHA256, AGY_SOURCE_SHA256};
@@ -1343,7 +1489,7 @@ mod tests {
         .unwrap();
     }
 
-    fn supervisor_fixture(root: &Path) -> SenderConfig {
+    pub(super) fn supervisor_fixture(root: &Path) -> SenderConfig {
         let package = root.join("agy_runtime");
         fs::create_dir_all(&package).unwrap();
         fs::write(package.join("fixture.py"), "schema = 1").unwrap();
@@ -1532,6 +1678,7 @@ for line in sys.stdin:
             pool.state.lock().await.controller = Some(controller);
             let id = Uuid::new_v4().to_string();
             let key = "b".repeat(64);
+            let mut write_started = false;
             let response = pool
                 .run_job(
                     &config,
@@ -1540,9 +1687,11 @@ for line in sys.stdin:
                     1,
                     json!({"type":"submit","request_id":id,"messages_history":true,"shadow_session":key}),
                     Instant::now() + Duration::from_secs(3),
+                    &mut write_started,
                 )
                 .await
                 .unwrap();
+            assert!(write_started);
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let event: Value = serde_json::from_slice(&body).unwrap();
             let received = &event["received"];
@@ -1555,6 +1704,7 @@ for line in sys.stdin:
 
             // 主会话与 client_cwd 独立核对能力门控，避免与只读影子轮互斥组合混测。
             let cwd_id = Uuid::new_v4().to_string();
+            let mut cwd_write_started = false;
             let cwd_response = pool
                 .run_job(
                     &config,
@@ -1564,9 +1714,11 @@ for line in sys.stdin:
                     json!({"type":"submit","request_id":cwd_id,"messages_history":true,"client_session":key,
                         "client_cwd":"/root/project/xhgj-ai-workorders","client_extension_offset":2}),
                     Instant::now() + Duration::from_secs(3),
+                    &mut cwd_write_started,
                 )
                 .await
                 .unwrap();
+            assert!(cwd_write_started);
             let cwd_body = to_bytes(cwd_response.into_body(), usize::MAX)
                 .await
                 .unwrap();
@@ -2276,6 +2428,7 @@ for line in sys.stdin:
         {
             let _hold_stdin = controller.input.lock().await;
             let req_id = Uuid::new_v4().to_string();
+            let mut write_started = false;
             let result = pool
                 .run_job(
                     &valid_config,
@@ -2284,8 +2437,10 @@ for line in sys.stdin:
                     15,
                     json!({"schema_version": 1, "type": "submit", "request_id": req_id}),
                     Instant::now() + Duration::from_millis(60),
+                    &mut write_started,
                 )
                 .await;
+            assert!(!write_started, "写前取 stdin 锁超时绝不能置位 write_started");
             assert!(
                 matches!(result, Err(AppError::TuiSenderUnavailable(_))),
                 "取 stdin 锁超时（确定写前失败）应返回 TuiSenderUnavailable 以触发 before-send 契约"
@@ -2339,5 +2494,208 @@ for line in sys.stdin:
             );
         }
         controller.stop().await;
+    }
+
+    /// 核对写前边界标记与写前截止余量：
+    /// 1) requires_reconciliation、旧代次仍有活动、启动失败均保持 write_started=false（触发 before-send）；
+    /// 2) 重复活跃 request_id 与进入 stdin 写入后的 BrokenPipe（WriteFailed）均严格置位 write_started=true（触发 uncertain）。
+    /// @return 无。
+    #[tokio::test]
+    async fn pre_send_write_boundary_distinguishes_before_write_from_uncertain() {
+        // 1. 核对 pre_send_deadline 对长/短/极短预算的回包余量计算。
+        let now = Instant::now();
+        assert_eq!(
+            pre_send_deadline(now, now + Duration::from_secs(120))
+                .saturating_duration_since(now),
+            Duration::from_secs(118)
+        );
+        assert_eq!(
+            pre_send_deadline(now, now + Duration::from_secs(4)).saturating_duration_since(now),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            pre_send_deadline(now, now + Duration::from_millis(60)).saturating_duration_since(now),
+            Duration::from_millis(45)
+        );
+
+        let root = std::env::temp_dir().join(format!("agy-before-send-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+
+        let revision = "a".repeat(64);
+        let config = supervisor_fixture(&root);
+        let mut valid_config = config.clone();
+        if let Some(agy) = valid_config.agy.as_mut() {
+            agy.module_root = format!("/run/v3/agy-kernels/{revision}");
+            agy.work_root = format!("/native/agy/kernels/{revision}");
+        }
+        let config_path = root.join("sender.json");
+        fs::write(&config_path, serde_json::to_vec(&valid_config).unwrap()).unwrap();
+
+        // 2. 复现线上 requires_reconciliation：work_root 存在无 stopped.json 的残留 supervisor.json。
+        let dirty_work = root.join("dirty-work");
+        let dirty_gen = dirty_work.join("0123456789abcdef0123456789abcdef");
+        fs::create_dir_all(&dirty_gen).unwrap();
+        fs::write(dirty_gen.join("supervisor.json"), b"{}").unwrap();
+        let mut dirty_cfg = config.clone();
+        dirty_cfg.agy.as_mut().unwrap().work_root = dirty_work.to_string_lossy().into_owned();
+        let err_reconcile = AgyPool::start_controller(&dirty_cfg, "id-dirty".into())
+            .await
+            .err()
+            .expect("缺少 stopped.json 必须触发 requires_reconciliation 拒绝");
+        assert!(matches!(
+            err_reconcile,
+            AppError::ServiceUnavailable(ref msg) if msg.contains("需要环境对账")
+        ));
+
+        // 3. 核对旧代次仍有活动（AGY原代次仍有活动）保持 write_started=false。
+        let pool = Arc::new(AgyPool::default());
+        let old_identity = "old-identity".to_string();
+        let controller = AgyPool::start_controller(&config, old_identity).await.unwrap();
+        let existing_req = Uuid::new_v4().to_string();
+        controller.ledger.lock().await.active.insert(
+            existing_req.clone(),
+            ActiveJob {
+                api_token_id: 9,
+                tool_delivery_event: None,
+                search_result_emitted: false,
+            },
+        );
+        pool.state.lock().await.controller = Some(controller.clone());
+        let mut write_started = false;
+        let err_active = pool
+            .run_job(
+                &valid_config,
+                config_path.to_str().unwrap(),
+                Uuid::new_v4().to_string(),
+                9,
+                json!({"schema_version": 1, "type": "submit"}),
+                Instant::now() + Duration::from_secs(5),
+                &mut write_started,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_active,
+            AppError::ServiceUnavailable(ref msg) if msg.contains("原代次仍有活动")
+        ));
+        assert!(!write_started, "旧代次仍有活动属于写前拒绝，绝不能置位 write_started");
+        controller.stop().await;
+
+        // 4. 核对重复活跃 request_id 严格置位 write_started=true（fail-closed uncertain）。
+        let pool_dup = Arc::new(AgyPool::default());
+        let identity = controller_identity(&valid_config).unwrap();
+        let ctrl_dup = AgyPool::start_controller(&config, identity).await.unwrap();
+        let dup_id = Uuid::new_v4().to_string();
+        ctrl_dup.ledger.lock().await.active.insert(
+            dup_id.clone(),
+            ActiveJob {
+                api_token_id: 9,
+                tool_delivery_event: None,
+                search_result_emitted: false,
+            },
+        );
+        pool_dup.state.lock().await.controller = Some(ctrl_dup.clone());
+        let mut dup_started = false;
+        let err_dup = pool_dup
+            .run_job(
+                &valid_config,
+                config_path.to_str().unwrap(),
+                dup_id.clone(),
+                9,
+                json!({"schema_version": 1, "type": "submit", "request_id": dup_id}),
+                Instant::now() + Duration::from_secs(5),
+                &mut dup_started,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_dup, AppError::BadRequest(_)));
+        assert!(dup_started, "重复 request_id 必须按 uncertain fail-closed");
+        ctrl_dup.ledger.lock().await.active.clear();
+        ctrl_dup.stop().await;
+
+        // 5. 核对进入 stdin write_all 后触发 BrokenPipe（SendError::WriteFailed）时严格置位 write_started=true。
+        let broken_root = root.join("broken-stdin");
+        let broken_pkg = broken_root.join("agy_runtime");
+        fs::create_dir_all(&broken_pkg).unwrap();
+        fs::write(
+            broken_pkg.join("tui_supervisor.py"),
+            r#"
+from pathlib import Path
+import json, os, sys, time
+config = json.loads(Path(sys.argv[-1]).read_text())
+Path(config['work_root']).mkdir(parents=True, exist_ok=True)
+binding = {key: config[key] for key in ('account_id', 'environment_id', 'environment_generation',
+                                        'source_sha256', 'adapter_revision')}
+print(json.dumps({'type': 'supervisor_ready', 'protocol': 'agy-account-supervisor', 'backend': 'agy_tui',
+                  'protocol_version': 2, 'schema_version': 1, **binding}), flush=True)
+# 立即关闭 stdin 读端但保持 stdout 打开，使后续 write_all 在 closed=false 时真实触发 BrokenPipe。
+os.close(0)
+time.sleep(5)
+"#,
+        )
+        .unwrap();
+        let mut broken_cfg = config.clone();
+        broken_cfg.agy.as_mut().unwrap().module_root = broken_root.to_string_lossy().into_owned();
+        broken_cfg.agy.as_mut().unwrap().work_root =
+            broken_root.join("work").to_string_lossy().into_owned();
+        let pool_broken = Arc::new(AgyPool::default());
+        let broken_identity = controller_identity(&valid_config).unwrap();
+        let ctrl_broken = AgyPool::start_controller(&broken_cfg, broken_identity)
+            .await
+            .unwrap();
+        // 等待子进程完成 os.close(0)。
+        sleep(Duration::from_millis(80)).await;
+        pool_broken.state.lock().await.controller = Some(ctrl_broken.clone());
+        let mut broken_started = false;
+        let big_payload = "x".repeat(256 * 1024);
+        let err_broken = pool_broken
+            .run_job(
+                &valid_config,
+                config_path.to_str().unwrap(),
+                Uuid::new_v4().to_string(),
+                9,
+                json!({"schema_version": 1, "type": "submit", "pad": big_payload}),
+                Instant::now() + Duration::from_secs(5),
+                &mut broken_started,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_broken, AppError::ServiceUnavailable(_)));
+        assert!(
+            broken_started,
+            "进入 stdin write_all 后失败（WriteFailed）必须置位 write_started=true 以维持 uncertain fail-closed"
+        );
+        ctrl_broken.stop().await;
+
+        // 6. P0-1：冷启动未发出 supervisor_ready 即退出时，start_controller 必须回收子进程并清理未就绪目录，
+        // 确保 requires_reconciliation 保持 false，不会将账号拖入永久 503。
+        let unready_root = root.join("unready-startup");
+        let unready_pkg = unready_root.join("agy_runtime");
+        fs::create_dir_all(&unready_pkg).unwrap();
+        fs::write(
+            unready_pkg.join("tui_supervisor.py"),
+            "import sys\nsys.exit(1)\n",
+        )
+        .unwrap();
+        let unready_work = unready_root.join("work");
+        let mut unready_cfg = config.clone();
+        unready_cfg.agy.as_mut().unwrap().module_root = unready_root.to_string_lossy().into_owned();
+        unready_cfg.agy.as_mut().unwrap().work_root = unready_work.to_string_lossy().into_owned();
+        let err_unready = AgyPool::start_controller(&unready_cfg, "id-unready".into())
+            .await
+            .err()
+            .expect("未发出 supervisor_ready 即退出必须启动失败");
+        assert!(matches!(err_unready, AppError::ServiceUnavailable(_)));
+        assert!(
+            !requires_reconciliation(&unready_work).unwrap(),
+            "未就绪启动失败清理 generation_root 后，不应误触发 requires_reconciliation 永久 503"
+        );
     }
 }

@@ -599,10 +599,13 @@ def switch_lease(runtime, row: dict, owner: str, apply: Callable[[dict], dict], 
 
 
 def force_switch_lease(runtime, row: dict, owner: str, interrupt: Callable[[], None],
-                       apply: Callable[[dict], dict]) -> dict:
+                       apply: Callable[[dict], dict], *,
+                       before_drain: Callable[[], None] | None = None) -> dict:
     """挡住新请求并限时等待在途请求，超时后中断原发送器再提交切换。
     @param runtime 中央运行时。@param row 环境归属。@param owner 本操作。@param interrupt 中断原发送器的节点操作。
-    @param apply 受保护的写入，返回 `busy` 表示原发送器仍持有工作。@return 实际结果。
+    @param apply 受保护的写入，返回 `busy` 表示原发送器仍持有工作。
+    @param before_drain 在网关 `prepare` 排他许可生效后、进入排空等待前调用的可选回调（用于释放环境锁消除 ABBA 死锁）。
+    @return 实际结果。
     """
     path = f"/admin/runtime/accounts/{row['gateway_account_id']}/lease"
     recover_switch_lease(runtime, row, owner)
@@ -642,6 +645,9 @@ def force_switch_lease(runtime, row: dict, owner: str, interrupt: Callable[[], N
             renewer.join(timeout=2)
 
     try:
+        # 排他许可已落网关并挡住新请求；进入排空前先释放环境锁，让排空中的在途请求可完成 transport 准备（对齐迁移锁序）。
+        if before_drain is not None:
+            before_drain()
         # 排他许可期间新请求在网关排队，切换后按新内核执行，这里只等已经接纳的请求。
         interrupted = not drained(FORCE_DRAIN_SECONDS)
         if interrupted:

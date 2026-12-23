@@ -1642,15 +1642,13 @@ pub(super) async fn execute(
                 }
             }
             if !upstream.status().is_success() {
-                if runtime_transport::agy_rejected_before_send(&upstream, submit_history_fork)
-                    && let Some(claim) = claim.as_mut()
-                {
-                    claim.restore_unsent().await?;
-                }
-                if let Some(observer) = observation.as_mut() {
-                    observer.finish("upstream_error", Some("sender_rejection"));
-                }
-                return Err(AppError::ServiceUnavailable("AGY账号发送器拒绝请求".into()));
+                return Err(finish_agy_sender_rejection(
+                    &upstream,
+                    submit_history_fork,
+                    claim.as_mut(),
+                    observation.as_mut(),
+                )
+                .await);
             }
             drive(
                 upstream,
@@ -1785,6 +1783,31 @@ pub(super) async fn select_portable_history_account(
             Err(error) => return Err(error),
         }
     }
+}
+
+/// 处理账号发送器返回非 2xx 响应时的工具回执写前撤回与观测收尾。
+/// 仅当发送器签发可信 `before-send`（或旧发送器对历史分叉返回 422）时撤回本次发送权，避免误锁 409。
+/// @param upstream 账号发送器的非 2xx HTTP 响应。
+/// @param submit_history_fork 本次请求是否携带历史分叉字段。
+/// @param claim 当前持有的工具续轮认领（如有）。
+/// @param observation 本次尝试诊断观测器（如有）。
+/// @return 固定返回 503 `AGY账号发送器拒绝请求`（撤回存储失败时返回存储错误）。
+pub(super) async fn finish_agy_sender_rejection(
+    upstream: &reqwest::Response,
+    submit_history_fork: bool,
+    claim: Option<&mut ContinuationClaim>,
+    observation: Option<&mut AgyAttemptTrace>,
+) -> AppError {
+    if runtime_transport::agy_rejected_before_send(upstream, submit_history_fork)
+        && let Some(claim) = claim
+        && let Err(error) = claim.restore_unsent().await
+    {
+        return error;
+    }
+    if let Some(observer) = observation {
+        observer.finish("upstream_error", Some("sender_rejection"));
+    }
+    AppError::ServiceUnavailable("AGY账号发送器拒绝请求".into())
 }
 
 pub(super) async fn acquire_admission(

@@ -5649,16 +5649,27 @@ async fn agy_operation(
             && headers
                 .get("x-v3-agy-egress-body")
                 .is_some_and(|value| value == "full");
-        started = true;
+        // 由 AgyPool::submit 在真正跨越物理写入边界（重复登记或进入 stdin 写入）时才置位 started，
+        // 避免写前拒绝（如 requires_reconciliation、旧代次未收口、启动超时等）误标 uncertain 导致网关锁死工具回执 409。
         let response = state
             .agy_pool
-            .submit(&config, &state.config_path, submission, deadline, operation, session, previous_tool_attempt.map(|attempt| (attempt, tui_revision)), project_text)
+            .submit(
+                &config,
+                &state.config_path,
+                submission,
+                deadline,
+                operation,
+                session,
+                previous_tool_attempt.map(|attempt| (attempt, tui_revision)),
+                project_text,
+                &mut started,
+            )
             .await?;
         Ok::<Response, AppError>(hold_agy_stream(response, guard, transition))
     }
     .await;
     result.unwrap_or_else(|error| {
-        let before_send = !started || matches!(error, AppError::TuiSenderUnavailable(_));
+        let before_send = !started;
         let mut response = error.into_response();
         response.headers_mut().insert(
             ERROR_HEADER,
@@ -6003,6 +6014,13 @@ async fn native_forward(
 /// 组装独立账号发送器路由。@param config_path 私有绑定文件。@return 发送器路由。
 pub fn sender_router(config_path: String) -> Router {
     sender_components(config_path).0
+}
+
+/// 供跨模块单测取得发送器路由及底层 AGY 监督池，在临时目录预置状态而不触碰宿主机 `/native`。
+/// @param config_path 临时配置文件路径。@return `(发送器 Router, 关联的 AgyPool)`。
+#[cfg(test)]
+pub(crate) fn sender_components_for_test(config_path: String) -> (Router, Arc<AgyPool>) {
+    sender_components(config_path)
 }
 
 /// 提供账号发送服务，正常停止时让原监督器写入真实退出回执。
@@ -9507,5 +9525,171 @@ mod tests {
             }
             server.abort();
         }
+    }
+
+    /// 核对真实 HTTP `sender_router` 的 `/internal/agy/generate` 在隔离测试监督器下：
+    /// 1) 写前拒绝（旧代次仍有活动 503）签发 `x-v3-transport-error: before-send`；
+    /// 2) 重复活跃 `request_id`（400）签发 `x-v3-transport-error: uncertain`（守住 fail-closed 红线），
+    /// 全程仅使用临时目录，绝不触碰宿主机 `/native`。@return 无。
+    #[tokio::test]
+    async fn agy_generate_sender_router_emits_before_send_on_pre_write_startup_unavailable() {
+        let dir = temp_dir().join(format!("agy-sender-before-send-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let revision = "f".repeat(64);
+        let secret = "synthetic-service-secret-32-bytes";
+        let env_id = "e".repeat(32);
+        let config_path = dir.join("sender.json");
+        let cfg_json = json!({
+            "binding": {
+                "account_id": 27,
+                "environment_id": env_id,
+                "generation": 47,
+                "endpoint": "http://127.0.0.1:1",
+                "secret": secret,
+                "release_id": "synthetic"
+            },
+            "proxy_url": "",
+            "allowed_origin": "https://cloudcode-pa.googleapis.com",
+            "agy": {
+                "protocol_version": 2,
+                "backend": "agy_tui",
+                "adapter_revision": revision,
+                "source_sha256": crate::service::agy_contract::AGY_161_SHA256,
+                "binary_path": "/usr/local/bin/agy-1.6.1",
+                "module_root": format!("/run/v3/agy-kernels/{revision}"),
+                "work_root": format!("/native/agy/kernels/{revision}"),
+                "max_workers": 1,
+                "memory_mib": 0
+            }
+        });
+        fs::write(&config_path, serde_json::to_vec(&cfg_json).unwrap()).unwrap();
+        let sender_cfg = read_config(config_path.to_str().unwrap()).unwrap();
+
+        let (router, agy_pool) = sender_components_for_test(config_path.to_string_lossy().into_owned());
+        // 1. 预置隔离临时目录中的旧代次活跃监督器，触发真实写前 503（AGY原代次仍有活动），零触碰 /native。
+        let old_dir = dir.join("old-gen");
+        fs::create_dir_all(&old_dir).unwrap();
+        agy_pool
+            .seed_isolated_active_controller_for_test(
+                &old_dir,
+                &sender_cfg,
+                false,
+                Uuid::new_v4().to_string(),
+                5,
+            )
+            .await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(axum::serve(listener, router).into_future());
+        let transport = PreparedTransport::agy_tui_test_fixture(27, endpoint, env_id, 47, false);
+        let PreparedRoute::V3 { client, mut binding } = transport.route else {
+            unreachable!();
+        };
+        binding.secret = secret.into();
+        let transport = PreparedTransport {
+            route: PreparedRoute::V3 { client, binding },
+            ..transport
+        };
+        let snapshot = AgyAccessSnapshot {
+            account_id: 27,
+            credential_generation: 398,
+            access_token: "synthetic-at".into(),
+            expires_at: now_ms() as i64 + 600_000,
+            email: "agy@example.invalid".into(),
+        };
+        let response = transport
+            .send_agy(
+                &Uuid::new_v4().to_string(),
+                5,
+                snapshot.clone(),
+                "gemini-4-neon",
+                AgyModelId::Number(36),
+                json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
+                AgySystemPromptPolicy::default(),
+                Instant::now() + Duration::from_secs(10),
+                false,
+                false,
+                false,
+                false,
+                AgyOperation::Generate,
+                None,
+                None,
+                true,
+                true,
+                false,
+                false,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(ERROR_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("before-send"),
+            "写前拒绝必须签发 before-send，绝不能因提前置位 started 错标 uncertain"
+        );
+        assert!(agy_rejected_before_send(&response, false));
+        agy_pool.stop_controller_for_test().await;
+
+        // 2. 负例对照：预置匹配身份的隔离监督器并登记同一 request_id，验证重复提交签发 uncertain（fail-closed）。
+        let dup_dir = dir.join("dup-gen");
+        fs::create_dir_all(&dup_dir).unwrap();
+        let dup_req_id = Uuid::new_v4().to_string();
+        agy_pool
+            .seed_isolated_active_controller_for_test(
+                &dup_dir,
+                &sender_cfg,
+                true,
+                dup_req_id.clone(),
+                5,
+            )
+            .await;
+        let dup_resp = transport
+            .send_agy(
+                &dup_req_id,
+                5,
+                snapshot,
+                "gemini-4-neon",
+                AgyModelId::Number(36),
+                json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
+                AgySystemPromptPolicy::default(),
+                Instant::now() + Duration::from_secs(10),
+                false,
+                false,
+                false,
+                false,
+                AgyOperation::Generate,
+                None,
+                None,
+                true,
+                true,
+                false,
+                false,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            dup_resp
+                .headers()
+                .get(ERROR_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("uncertain"),
+            "重复活跃 request_id 必须签发 uncertain 以守住 fail-closed"
+        );
+        assert!(!agy_rejected_before_send(&dup_resp, false));
+        agy_pool.stop_controller_for_test().await;
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
