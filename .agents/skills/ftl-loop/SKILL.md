@@ -13,8 +13,8 @@ description: "显式触发的单任务挂机与多任务 DAG 自动推进循环�
 2. **空 PRD 与 Open Questions 前置门禁**：启动前自动扫描队列内各未完成任务的 `prd.md`：若 `prd.md` 缺失/为空骨架，或 `Open Questions` 存在未决问题，均以 `exit 2` 阻断，必须先补齐/向用户确认（显式豁免分别使用 `--allow-empty-prd` / `--allow-open-questions`）。
 3. **显式 DAG 依赖与局部阻断**：支持 `--depends-on <child:parent>` 及 `task.json` `depends_on` 合并并自动检环；某项任务失败仅将传递下游标为 `blocked`，无依赖的并行任务继续推进。
 4. **单项质量闭环、异步红队与停损规则**：
-   - 默认不启用红队硬门禁：高风险任务由主 Agent 走异步 `ftl loop red-team start / wait / send / recover` 并按 `ftl-red-team` 三分类自行分诊（0 条可采纳 P0/P1 直接收口提交，不硬卡）；
-   - 显式加 `--require-red-team` 后，`ftl loop commit` 由 CLI 硬阻断未绑定有效 `diff PASS` 的任务（`design PASS` 不替代 `diff PASS`，代码变动后自动失效）；单任务 diff 红队默认最多 **2 轮停损**（`red_team.max_rounds` 默认 `2`），满轮仍为 `REVISE` 时停止推进交由用户人工裁决，仅人工明确授权时允许 `--force` 放行（`ftl loop commit --force`，兼容别名 `--allow-no-red-team`）；
+   - 默认不启用红队硬门禁：高风险任务由主 Agent 走异步 `ftl loop red-team start / wait / send / recover` 并按 `ftl-red-team` 三分类自行分诊（不硬卡提交；若在 `REVISE`/`PASS` 后任务改动快照又发生变化且未复核，或红队异常未出结论，CLI 会在状态与终态清单标出 `⚠` 供人工 push 前抽查）；
+   - 显式加 `--require-red-team` 后，`ftl loop commit` 由 CLI 硬阻断未绑定有效 `diff PASS` 的任务（`design PASS` 不替代 `diff PASS`，代码变动后自动失效）；单任务 diff 红队默认最多 **2 轮停损**（`red_team.max_rounds` 默认 `2`），满轮仍为 `REVISE` 时停止推进交由用户人工裁决，仅人工明确授权时允许 `--force` 放行（`ftl loop commit --force`，兼容别名 `--allow-no-red-team`）；如需针对末轮修补显式追加复核，可使用 `ftl loop red-team start --mode diff --force` 覆写轮次上限；
    - 单测/构建失败通过 `ftl loop fail --retry` 独立计入修复预算上限；`send` / `recover` 严禁作用于已产出 `PASS`/`REVISE` 的终态作业。
 5. **精确本地 `commit-only` 终态与活跃任务锁**：循环运行期间 CLI 自动锁定受管任务的手动 `ftl task complete/switch/clear/archive` 操作防止状态脱节；`ftl loop commit` 仅对当前任务自有改动范围（`--files` 仅允许在其内收缩，不得夹带未审查文件）执行本地 `git commit --only`（不传 `--no-verify`、不碰无关暂存），**严禁自动 `git push`、打 tag、发版或部署**。
 
@@ -47,6 +47,6 @@ ftl loop status
 ftl loop stop [--reset]
 ```
 
-当 `ftl loop next` 返回 `completed` 或 `finished_with_blocks` 时，引擎会自动将本轮已完成任务归档至 `.trellis/tasks/archive/<YYYY-MM>/<id>/` 并做精确本地提交（`chore(task): archive completed loop tasks`，跳过 `.gitignore` 忽略与合并中场景、保留无关暂存/脏改动，失败/超时自动回滚且不阻塞终态收敛）；随后汇总已完成 commit、归档结果与阻塞原因，交由用户决定后续 `git push`。
+当 `ftl loop next` 返回 `completed` 或 `finished_with_blocks` 时，引擎会自动将本轮已完成任务归档至 `.trellis/tasks/archive/<YYYY-MM>/<id>/` 并做精确本地提交（`chore(task): archive completed loop tasks`，跳过 `.gitignore` 忽略与合并中场景、保留无关暂存/脏改动，失败/超时自动回滚且不阻塞终态收敛）；随后汇总已完成 commit（含带 `⚠` 未复核/异常标记的提交）、归档结果与阻塞原因，交由用户决定后续 `git push`。
 
 > **多仓边界**：`ftl loop` 按单个 Git 仓库边界执行脏基线隔离与精确提交；在 Submodule 或“仓库清单 + 脚本”多仓工作区中如需批跑，请针对单个目标子仓分别执行（`--target <子仓路径>`）。

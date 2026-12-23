@@ -37,7 +37,7 @@ ftl red-team wait <jobId> --timeout <sec>
 
 | 提醒类型 (`attention.kind`) | 主 Agent 标准处置动作 |
 | --- | --- |
-| `trust_prompt` / `hooks_review` / `update_prompt` / `mcp_review` / `onboarding_prompt` / `api_key_prompt` / `permission_prompt` / `daemon_conflict`（显式 `--hc` 保活等待确认） | **不轻易丢掉 `hc` 围观**：先提示用户可执行 `ftl channel attach <terminal>` 完成一次确认（确认后原作业自动续跑）；若用户希望直接跳过或无人交互，主 Agent 执行 `ftl red-team recover <jobId> --headless` 立即自愈续跑（注：`auto` 模式已自动预检/自愈，Claude 只读模式默认带 `--strict-mcp-config --permission-mode dontAsk`，Codex 只读模式按 `features list` 探测自动关闭 `hooks`、`in_app_updates` 与启动更新检查）。 |
+| `trust_prompt` / `hooks_review` / `update_prompt` / `mcp_review` / `onboarding_prompt` / `api_key_prompt` / `permission_prompt` / `daemon_conflict`（显式 `--hc` 保活等待确认） | **不轻易丢掉 `hc` 围观**：先提示用户可执行 `ftl channel attach <terminal>` 完成一次确认（确认后原作业自动续跑）；若用户希望直接跳过或无人交互，主 Agent 执行 `ftl red-team recover <jobId> --headless` 立即自愈续跑（注：`auto` 模式已自动预检/自愈，Claude 只读模式默认带 `--permission-mode dontAsk`，Codex 只读模式按 `features list` 探测自动关闭 `hooks`、`in_app_updates` 与启动更新检查）。 |
 | `approaching_timeout`（临近硬超时）或 `excessive_tools`（工具调用过密/疑似深挖跑偏） | **主动发消息收口/纠偏**：运行 `ftl red-team send <jobId> "请停止继续调用新工具或深挖，直接基于已查证的源码证据输出最终结论与 VERDICT"`（`hc` 模式实时注入 TUI；`headless` 模式自动基于同 `sessionId` 无缝 `--resume` 续接）。 |
 | `stalled`（持续无新进展） | 运行 `ftl red-team status <jobId> --screen` 查看屏幕尾部：若只是慢思考可继续 `wait`；若卡在报错/死循环，用 `ftl red-team send` 干预或 `ftl red-team recover` 自愈。 |
 
@@ -66,4 +66,4 @@ ftl red-team wait <jobId> --timeout <sec>
    - **❌ 驳回**：假想本地攻击者（伪造本地状态、手工构造极端畸形语法）、过度防御、与上一轮意见左右互搏或正常产品权衡 → **不改代码**，记录 1 句驳回理由；
    - **📌 忽略 / 优先删简**：低优装饰性 `P2`（3 行内顺手改就改，否则跳过）；若为高确定性的 `P2 [BLOAT]`（删掉不影响真实外部边界安全），**优先做减法删简**，不留防御债务。
 2. **第 1 轮直接停损条件**：若分诊后 **0 条可采纳的 P0/P1**，直接向用户汇报分诊结果并收口，**不跑第 2 轮**。
-3. **第 2 轮封顶条件**：仅当第 1 轮确实改了代码时才跑第 2 轮，且必须附带 `--context` 列出第 1 轮驳回项；第 2 轮修完新引入的真 P0/P1 后**强制退出循环**（若有产品权衡直接请用户拍板，**严禁第 3 轮**）。
+3. **第 2 轮封顶条件**：仅当第 1 轮确实改了代码时才跑第 2 轮，且必须附带 `--context` 列出第 1 轮驳回项；第 2 轮修完新引入的真 P0/P1 后**默认强制退出自动审查循环**（若有产品权衡直接请用户拍板）；仅在人工明确要求或确需针对末轮修补做收尾复核时，按需显式追加复核（循环内使用 `ftl loop red-team start --mode diff --force --context "<仅复核末轮修补范围>"` 覆写轮次上限，区别于放行提交门禁的 `ftl loop commit --force`）。
