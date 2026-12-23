@@ -30,7 +30,16 @@ async fn main() {
     let internal_token = env::var("V3_INTERNAL_TOKEN").unwrap_or_default();
     let update_token = env::var("V3_INGRESS_UPDATE_TOKEN")
         .ok()
-        .filter(|v| !v.is_empty());
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let dir = env::var("V3_UPDATE_SOCKET_DIR").ok()?;
+            if dir.is_empty() {
+                return None;
+            }
+            let raw = std::fs::read_to_string(Path::new(&dir).join("token")).ok()?;
+            let trimmed = raw.trim().to_owned();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
 
     let initial_upstream =
         IngressState::load_initial_upstream(Path::new(&upstream_file), &default_upstream);

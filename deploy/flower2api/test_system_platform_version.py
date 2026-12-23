@@ -56,11 +56,12 @@ class PlatformVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             for relative in ('cc2api/src', 'cc2api/vendor', 'cc2api/craftls', 'cc2api/web',
+                    'sender/crates/account-sender/src', 'sender/crates/sender-protocol/src',
                     'images/account', 'images/sidecar', 'images/worker', 'images/v3', 'images/pi-agent',
                     'orchestrator', 'webui', 'project_library', 'research/github-projects', 'deploy/v3'):
                 (root / relative).mkdir(parents=True, exist_ok=True)
             for relative in ('cc2api/src/main.rs', 'cc2api/web/index.html', 'cc2api/Cargo.toml',
-                    'cc2api/Cargo.lock', 'topics.md', 'images/v3/Dockerfile',
+                    'cc2api/Cargo.lock', 'sender/Cargo.toml', 'sender/Cargo.lock', 'topics.md', 'images/v3/Dockerfile',
                     'images/account/tui_session.py', 'images/account/tui_source.py', 'images/account/tui_direct.py',
                     'images/account/passthrough.py'):
                 (root / relative).write_text('synthetic-source\n')

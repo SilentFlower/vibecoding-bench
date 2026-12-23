@@ -206,7 +206,7 @@ assert receipt['source'] == 'cortex_user_reminder' and receipt['replaced_codepoi
     def test_candidate_subagent_prompt_combines_with_existing_prompts(self) -> None:
         """分别核对 V1 和 V2 的附加提示落点、原生默认与合并回执。@return 无。"""
         orchestrator = artifact.REPO / 'services/orchestrator'
-        account = artifact.REPO / 'services/gateway/src/model/account.rs'
+        account = artifact.REPO / 'services/sender/crates/sender-protocol/src/model.rs'
         instruction = account.read_text().split('const CLAUDE_SUBAGENT_INSTRUCTION:', 1)[1].split('"', 2)[1]
         program = r"""
 import copy
