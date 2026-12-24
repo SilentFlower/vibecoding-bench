@@ -3625,6 +3625,8 @@ class Actor(supervisor.interactive.Conversation):
             answer['calls'] = [{'id': 'native-call', 'name': 'Agent', 'args': {'prompt': '合成派工'}}]
         if prompt == '普通工具等待':
             answer['calls'] = [{'id': 'bash-call', 'name': 'Bash', 'args': {'command': 'printf synthetic'}}]
+        if prompt == '联网搜索工具等待':
+            answer['calls'] = [{'id': 'websearch-call', 'name': 'WebSearch', 'args': {'query': 'aliyun snapshot'}}]
         if prompt == '准备两种资料':
             self.tool_session = answer['session']
             answer['calls'] = fetch_calls
@@ -4303,7 +4305,8 @@ with tempfile.TemporaryDirectory() as folder:
                 else:
                     raise AssertionError('用户取消的原问题没有按取消回执拦截')
 
-            # 受管刷新送来到期更晚的新代次时，可停放工具轮等待截止和停放记录跟随新快照；不可停放或未启用受管刷新时仍以原快照为准。
+            # 受管刷新送来到期更晚的新代次时，有会话作用域的工具轮（含不可停放的 WebSearch）等待截止跟随新快照；
+            # 匿名无会话轮或未启用受管刷新时仍以原快照为准。
             def tool_wait_expiry(number, session):
                 flags = park_bash(number, session)
                 pending = [item['event'] for item in events if item.get('request_id') == str(UUID(int=number))
@@ -4327,9 +4330,24 @@ with tempfile.TemporaryDirectory() as folder:
                 scoped_gemini_pending = [item['event'] for item in events if item.get('request_id') == scoped_gemini
                                          and item.get('event', {}).get('native_tool_pending')][-1]
                 assert scoped_gemini_pending['native_tui_tool_can_park'] is True
+                assert scoped_gemini_pending['native_tui_credential_relay'] is True
                 assert scoped_gemini_pending['tool_wait_expires_at_ms'] == later
                 assert owner.cancel(scoped_gemini, 3)
                 assert settle(scoped_gemini)[-1]['status'] == 'cancelled'
+                # 有会话作用域的 WebSearch 虽不可停放，但启用受管刷新时仍应跟随新快照延续等待截止与热续轮能力，
+                # 防止长会话跨原启动快照到期点发出 WebSearch 时向网关上报已过期的 tool_wait_expires_at_ms。
+                websearch_tools = [{'functionDeclarations': [{'name': 'WebSearch', 'parametersJsonSchema': {'type': 'object'}}]}]
+                tool_waiting.clear()
+                scoped_websearch = submit(246, [row('联网搜索工具等待')], session='dd' * 32, tools=websearch_tools,
+                                          generation=3, messages_history=True)
+                assert tool_waiting.wait(3)
+                scoped_websearch_pending = [item['event'] for item in events if item.get('request_id') == scoped_websearch
+                                            and item.get('event', {}).get('native_tool_pending')][-1]
+                assert scoped_websearch_pending['native_tui_tool_can_park'] is False
+                assert scoped_websearch_pending['native_tui_credential_relay'] is True
+                assert scoped_websearch_pending['tool_wait_expires_at_ms'] == later
+                assert owner.cancel(scoped_websearch, 3)
+                assert settle(scoped_websearch)[-1]['status'] == 'cancelled'
                 tool_waiting.clear()
                 unparkable = submit(244, bash_input, session=None, tools=bash_tools, generation=3,
                                     messages_history=False)
@@ -4337,6 +4355,7 @@ with tempfile.TemporaryDirectory() as folder:
                 unparkable_pending = [item['event'] for item in events if item.get('request_id') == unparkable
                                       and item.get('event', {}).get('native_tool_pending')][-1]
                 assert not unparkable_pending['native_tui_tool_can_park']
+                assert 'native_tui_credential_relay' not in unparkable_pending
                 assert unparkable_pending['tool_wait_expires_at_ms'] == original_expiry
                 assert owner.cancel(unparkable, 3)
                 assert settle(unparkable)[-1]['status'] == 'cancelled'
@@ -5024,7 +5043,7 @@ contents = [
 history_key = supervisor._history_key(contents)
 prev_id = str(UUID(int=100))
 
-def make_original(*, relay_enabled=True, until_offset=300.):
+def make_original(*, relay_enabled=True, parkable=None, until_offset=300.):
     now_mono = time.monotonic()
     job = supervisor.TurnJob(
         api_token_id=3,
@@ -5047,7 +5066,7 @@ def make_original(*, relay_enabled=True, until_offset=300.):
         checkpoint_scope=scope,
         calls=[call],
         receipt=(history_key, [{'id': 'call-1', 'name': 'Read', 'response': {'ok': True}}]),
-        parkable=relay_enabled,
+        parkable=relay_enabled if parkable is None else parkable,
         relay_enabled=relay_enabled,
         wait_cap=now_mono + supervisor.TOOL_WAIT_SECONDS,
     )
@@ -5098,22 +5117,198 @@ owner.relay = object()
 owner.jobs.clear()
 unparkable = make_original(relay_enabled=False, until_offset=10.)
 expect_rejected(make_raw(106, expired_orig, relay=fresh_next), 'invalid_access_snapshot')
-# 不可停放轮次在 _record_refresh 时不得被延长等待截止。
+# 未启用受管刷新的轮次在 _record_refresh 时不得被延长等待截止。
 before_unparkable = unparkable.until
 with owner.condition:
     owner._record_refresh(fresh_next)
 assert unparkable.until == before_unparkable
 
-# 2. 正例：可停放且启用受管刷新的等待轮，即使原 until 已近到期，携带有效新代次仍可延长并热续轮成功。
-owner.jobs.clear()
-owner.refresh_snapshot = None
-live = make_original(relay_enabled=True, until_offset=-1.)
-far_future = {**fresh_next, 'expires_at': now_ms + (supervisor.TOOL_WAIT_SECONDS + 3600) * 1000}
-owner.submit(make_raw(107, expired_orig, relay=far_future))
-assert live.following is not None and live.following.value['request_id'] == str(UUID(int=107))
-assert owner.refresh_snapshot['access_token'] == 'at-new-85'
-# 等待截止延展不得突破 TOOL_WAIT_SECONDS 的硬上限。
-assert live.until <= live.wait_cap + 1e-6 and live.until > time.monotonic() + 1000
+# 2. 正例：启用受管刷新的等待轮（含 parkable=False 的有会话 WebSearch 轮次），即使原 until 已近到期，携带有效新代次仍可延长并热续轮成功。
+for case_num, case_parkable in ((107, True), (108, False)):
+    owner.jobs.clear()
+    owner.refresh_snapshot = None
+    live = make_original(relay_enabled=True, parkable=case_parkable, until_offset=-1.)
+    far_future = {**fresh_next, 'expires_at': now_ms + (supervisor.TOOL_WAIT_SECONDS + 3600) * 1000}
+    owner.submit(make_raw(case_num, expired_orig, relay=far_future))
+    assert live.following is not None and live.following.value['request_id'] == str(UUID(int=case_num))
+    assert owner.refresh_snapshot['access_token'] == 'at-new-85'
+    # 等待截止延展不得突破 TOOL_WAIT_SECONDS 的硬上限。
+    assert live.until <= live.wait_cap + 1e-6 and live.until > time.monotonic() + 1000
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+                       check=True)
+
+    def test_tui_scoped_websearch_after_original_expiry_continues_hot_via_relay(self) -> None:
+        """核对长会话跨越原启动快照到期点后发出 WebSearch 时，仍按受管刷新最新快照计算 tool_wait_expires_at_ms 并允许热续轮，
+        且超时不落盘停放、匿名无会话轮仍保持原快照到期约束。@return 无。"""
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import hashlib, json, os, sys, tempfile, threading, time
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import UUID
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import tui_supervisor
+from agy_runtime.system_prompt import default_policy
+
+with tempfile.TemporaryDirectory() as root_dir:
+    root = Path(root_dir)
+    owner = tui_supervisor.TuiSupervisor.__new__(tui_supervisor.TuiSupervisor)
+    owner.config = {'account_id': 27, 'environment_id': 'env-27', 'environment_generation': 1,
+                    'max_workers': 2, 'proxy_url': None}
+    owner.root = root
+    owner.sessions = root / 'sessions'
+    owner.sessions.mkdir()
+    owner.condition = tui_supervisor.threading.Condition()
+    owner.diagnostic_lock = tui_supervisor.threading.Lock()
+    owner.jobs = {}
+    owner.finished = tui_supervisor.deque(maxlen=16)
+    owner.receipts = tui_supervisor.OrderedDict()
+    owner.controls = {}
+    owner.attached = set()
+    owner.idle = tui_supervisor.OrderedDict()
+    owner.running = 0
+    owner.reaping = []
+    owner.closed = False
+    owner.revision = 'e' * 64
+    owner.relay = object()
+    now_ms = int(time.time() * 1000)
+    # 模拟热进程启动时第 412 代尚有效，但在模型思考期间跨过过期点；同时第 413 代刷新快照已就绪。
+    expiring_at = now_ms + 120
+    later_ms = now_ms + 30 * 60 * 1000
+    orig_snap = {'account_id': 27, 'credential_generation': 412, 'access_token': 'at-412',
+                 'expires_at': expiring_at, 'email': 'acct27@example.invalid'}
+    fresh_snap = {'account_id': 27, 'credential_generation': 413, 'access_token': 'at-413',
+                  'expires_at': later_ms, 'email': 'acct27@example.invalid'}
+    owner.refresh_snapshot = dict(fresh_snap)
+    owner.credential_generation = 412
+    owner.credential_identity = hashlib.sha256(b'at-412').digest()
+    owner.pool = SimpleNamespace(acquire=lambda: os.dup(0))
+    events = []
+    waiting = Event()
+    def emit(kind, req_id=None, **fields):
+        events.append({'type': kind, 'request_id': req_id, **fields})
+        if kind == 'native_event' and fields.get('event', {}).get('native_tool_pending'):
+            waiting.set()
+    owner.emit = emit
+
+    session = 'a' * 64
+    scope = hashlib.sha256(json.dumps([27, 'env-27', 1, 3, session]).encode()).hexdigest()
+    owner.attached.add(scope)
+    req1 = str(UUID(int=901))
+    req2 = str(UUID(int=902))
+    tools = [{'functionDeclarations': [{'name': 'WebSearch', 'parametersJsonSchema': {'type': 'object'}}]}]
+    tool_defs = tui_supervisor.interactive.tool_definitions({'tools': tools})
+    call = {'id': 'ws-1', 'name': 'WebSearch', 'args': {'query': 'aliyun snapshot billing'}}
+    contents1 = [{'role': 'user', 'parts': [{'text': '核实阿里云官方计费规则'}]}]
+    contents2 = [
+        *contents1,
+        {'role': 'model', 'parts': [{'text': '我最后向阿里云官方文档核实一下。'}, {'functionCall': call}]},
+        {'role': 'user', 'parts': [{'functionResponse': {'id': 'ws-1', 'name': 'WebSearch', 'response': {'result': 'ok'}}}]},
+    ]
+    value1 = {
+        'request_id': req1, 'api_token_id': 3, 'account_id': 27,
+        'environment_id': 'env-27', 'environment_generation': 1,
+        'credential_snapshot': dict(orig_snap),
+        'model': 'gemini-4-neon', 'native_model': 'MODEL_PLACEHOLDER_M535',
+        'body': {'contents': contents1, 'tools': tools},
+        'input_prefix': (1, tui_supervisor._history_key(contents1)),
+        'generation_config': {}, 'tool_definitions': tool_defs, 'current_images': [],
+        'prior_history': [], 'history_reminder': '', 'tui_projection': False,
+        'messages_history': True, 'capture_enabled': False, 'policy_report': None,
+        'agent_system': '', 'agent_system_sha256': None, 'applied_reminder': None,
+        'effective_progress_prompt': None, 'effective_subagent_prompt': None,
+        'reminder_sha256': None, 'system_prompt_policy': default_policy(),
+        'allow_empty_suggestion': False, 'history_prompt_key': False,
+        'prompt_sha256': 'f' * 64, 'plain_input_key': None,
+        'requested_safety_settings': [], 'auto_compact_override': '',
+    }
+    cancelled = Event()
+    owner.jobs[req1] = tui_supervisor.TurnJob(3, cancelled, value1, time.monotonic() + 60, scope, owner.revision,
+                                              checkpoint_scope=scope)
+    created, resumed = [], []
+
+    class WebSearchActor:
+        compact = ''
+        can_add_tools = False
+        page_reader = None
+        def __init__(self, image, folder, *args, **kwargs):
+            self.home = Path(folder) / 'home'
+            self.home.mkdir(parents=True, exist_ok=True)
+            self.tools = tool_defs
+            self.closed = False
+            created.append(self)
+        def alive(self):
+            return not self.closed
+        def close(self):
+            self.closed = True
+        def ask(self, prompt, until, cancel_event, *, before_write, **options):
+            before_write()
+            # 等原启动快照真正跨过过期时刻后再返回 WebSearch 工具调用，精准复现线上故障窗口。
+            while int(time.time() * 1000) <= expiring_at:
+                time.sleep(0.02)
+            return {'session': str(UUID(int=999)), 'worker_id': str(UUID(int=998)),
+                    'step': 1, 'text': '我最后向阿里云官方文档核实一下。', 'usage': {}, 'calls': [call]}
+        def resume_tools(self, results, until, cancel_event, *, on_delivered, **options):
+            resumed.append(results)
+            on_delivered()
+            return {'session': str(UUID(int=999)), 'worker_id': str(UUID(int=998)),
+                    'step': 2, 'text': '已核实完成。', 'usage': {}}
+
+    fake_module = SimpleNamespace(
+        Conversation=WebSearchActor,
+        ATTEMPT_DIAGNOSTICS=True,
+        TRACKS_SUBMISSION=True,
+        MANAGED_REFRESH=True,
+        AUTO_COMPACT=False,
+        TEXT_PROJECTION=False,
+        TOOL_PROJECTION=False,
+        TOOL_TEXT_FOLLOWUP=False,
+    )
+    chosen = (None, 'builtin', owner.revision, fake_module, None)
+    worker = threading.Thread(
+        target=owner._execute,
+        args=(value1, '核实阿里云官方计费规则', time.monotonic() + 60, scope, cancelled, chosen),
+        daemon=True,
+    )
+    worker.start()
+    assert waiting.wait(3), events
+    observed_ms = int(time.time() * 1000)
+    assert expiring_at < observed_ms
+    pending = [ev['event'] for ev in events if ev['type'] == 'native_event' and ev.get('request_id') == req1
+               and ev['event'].get('native_tool_pending')][-1]
+    assert pending['native_tui_tool_can_park'] is False, pending
+    assert pending['native_tui_credential_relay'] is True, pending
+    assert pending['tool_wait_expires_at_ms'] == later_ms and pending['tool_wait_expires_at_ms'] > observed_ms, pending
+
+    done = Event()
+    owner.finish_tools({'request_id': str(UUID(int=903)), 'previous_request_id': req1,
+                        'api_token_id': 3, 'body': {'contents': contents2, 'tools': tools}}, done)
+    owner.submit({
+        'schema_version': 1, 'type': 'submit', 'request_id': req2,
+        'account_id': 27, 'environment_id': 'env-27', 'environment_generation': 1,
+        'api_token_id': 3, 'credential_snapshot': dict(orig_snap),
+        'credential_relay': dict(fresh_snap),
+        'model': 'gemini-4-neon', 'native_model': 'MODEL_PLACEHOLDER_M535',
+        'body': {'contents': contents2, 'tools': tools},
+        'deadline_unix_ms': int((time.time() + 60) * 1000),
+        'client_session': session, 'messages_history': True,
+        'previous_tool_attempt': req1, 'previous_tool_revision': owner.revision,
+    })
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+
+    assert len(created) == 1, '应复用同一活体进程完成 WebSearch 跨代热续轮'
+    assert len(resumed) == 1 and resumed[0][0]['id'] == 'ws-1', resumed
+    final2 = [ev for ev in events if ev['type'] == 'job_finalized' and ev.get('request_id') == req2][-1]
+    assert final2['status'] == 'completed', final2
+    # 确认没有写入任何停放检查点。
+    state_file = owner.sessions / scope / 'session.json'
+    assert not state_file.exists() or 'parked_tool' not in tui_supervisor.read_private(state_file)
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
                        check=True)
@@ -5469,7 +5664,7 @@ assert state_db['phase'] == 'active', state_db
 
     def test_tui_supervisor_ready_emits_credential_relay_capability(self) -> None:
         """核对 tui_supervisor.main() 在 supervisor_ready 握手按 TokenRelay 可用性声明 tui_credential_relay，
-        且不可停放工具轮不会误发 native_tui_credential_relay。@return 无。"""
+        且未启用受管刷新的工具轮不会误发 native_tui_credential_relay。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime'
         orchestrator = artifact.REPO / 'services/orchestrator'
         program = r"""

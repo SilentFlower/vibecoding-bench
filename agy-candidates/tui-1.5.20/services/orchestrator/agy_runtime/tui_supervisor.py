@@ -3675,8 +3675,10 @@ class TuiSupervisor:
                 )
                 del model_parts, model_turn, full_text
                 original.text_followup = getattr(chosen[3], 'TOOL_TEXT_FOLLOWUP', False) is True
-                # 可停放轮次在受管刷新启用时跟随网关最新快照，原快照到期后可继续热续轮或按需停放；不可停放轮次仍受原快照到期约束，避免白占工位。
-                original.relay_enabled = bool(original.parkable and self._relay_options(chosen[3]))
+                # 有会话作用域的轮次（含不可停放的 WebSearch）在受管刷新启用时跟随网关最新快照延续热等截止与热续轮，
+                # 避免长会话跨启动代次到期点后发出 WebSearch 导致 tool_wait_expires_at_ms 退回已过期原快照；
+                # 匿名无会话轮仍受原快照到期约束，不可停放轮次的热等槽位仍受 MCP_HOT_WAIT_SECONDS 上限保护。
+                original.relay_enabled = bool(scope and self._relay_options(chosen[3]))
                 refresh = self.refresh_snapshot if original.relay_enabled else None
                 valid_until = max(expires_at, refresh['expires_at']) if refresh else expires_at
                 now_ms = time.time_ns() // 1_000_000
@@ -3699,7 +3701,7 @@ class TuiSupervisor:
                            'native_tui_tool_can_park': original.parkable,
                            'native_tui_tool_text_followup': original.text_followup,
                            'native_tui_tool_client_args': True,
-                           # 与 original.relay_enabled 保持同口径，避免不可停放工具轮误声明受管刷新导致跨小时续轮被拒。
+                           # 与 original.relay_enabled 保持同口径，仅向有会话作用域且启用受管刷新的工具轮声明该能力。
                            **({'native_tui_credential_relay': True} if original.relay_enabled else {}),
                            'tool_wait_expires_at_ms': expires, 'cli_model': value['model'], **observed})
                 # 已交付的助手正文只通过摘要参与回填。原调用参数仍由搜索和停放证明使用。
