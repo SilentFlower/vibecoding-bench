@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.72.3",
-  "changes": "- **蓝绿切流预检与切前静止收口加固（宿主更新底座）**：\n  - 蓝绿预检精确放行编排短周期后台巡检（`background:QuotaGuard.tick` / `OAuthRefreshScheduler._tick`），不再因 1 秒周期巡检误判长任务而回退离线停机；同时继续严格拦截管理写、节点后台作业、定时批任务与长任务。\n  - 将原槽位编排静止确认前移至 `/_ingress/hold` 与不可逆提交点之前（零入口流量停顿），并在静止证明中同步核验 `activities` 不含 `node_image_fetch` 等非流活动；同时在 `_retention_change()` 提交锁内复核 3.2s 短租期安全预算，超期切前无副作用回退蓝组并自动恢复已激活内核。\n  - 补齐部分 `slot-drain` 失败先恢复蓝组再 `abort-hold`、旧槽排空期拦截连续安装并核验归属守卫（含 Docker 瞬断容忍与失活排空线程自愈），以及 `capture(control_only=True)` 与蓝绿预检共享 1.5s 瞬时环境锁竞争有界重读。\n- **数据库迁移与镜像影响**：\n  - **零数据库迁移**：`bench`（#6）与 `gateway`（#32）表结构与 `v1.72.2` 一致。\n  - **零账号容器重建**：控制面走蓝绿零中断切流，本机及远端账号容器免重建。"
+  "version": "v1.72.4",
+  "changes": "- **修复蓝绿旧槽退场误删新槽远端 SSH 隧道 socket 导致在途流中断与 409**：\n  - `compose-updates.yml` 为 `orchestrator-blue` / `orchestrator-green` 显式配置容器私有短路径 `V3_CLUSTER_TRANSPORT_DIR`（`/run/v3-ct-blue`、`/run/v3-ct-green`），彻底消除双槽共用 `/data/cluster-transport` 引发的旧槽退场 `unlink` 互踩。\n  - 编排 `_cluster_transport_dir()` 在蓝绿模式下默认按槽位物理隔离，对显式公共配置也自动按槽位区分并在超出 100 字节 UDS 上限时回退槽位私有短目录；`SshNode._stop()` 严格校验 `(st_dev, st_ino)` 归属并在检测到磁盘套接字已被接管时直接 `SIGKILL` 旧进程组，杜绝 OpenSSH `SIGTERM` 误删新槽 `control.sock`。\n  - 补齐 `SIGKILL` 异常重启残留死 `control.sock` 探活自动清理与短等登记，确保 ControlMaster 多路复用自动恢复。\n- **蓝绿切流 hold 窗口压至亚秒级（宿主更新底座）**：\n  - 将候选槽 `activate-serving`、`verify_slot_health` 与 `stage_local_rollout` 前移至 `/_ingress/hold` 窗口之外（由 15s 原编排静止短租期护航），入口暂存仅保留轻量化提交与切流动作。\n- **数据库迁移与镜像影响**：\n  - **零数据库迁移**：`bench`（#6）与 `gateway`（#32）表结构与 `v1.72.3` 一致。\n  - **仅更新控制面镜像**：`account` 镜像源码无变更，升级期间免重建本机及远端账号容器。"
 }
