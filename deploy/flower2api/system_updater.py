@@ -58,7 +58,10 @@ SSE_KEEPALIVE_SECONDS = 15.0
 PREFETCH_JOIN_TIMEOUT_SECONDS = 25
 BLUE_ORCH_QUIESCE_HOLD_MS = 15000
 BLUE_ORCH_QUIESCE_TIMEOUT_SECONDS = 10.0
-# hold 阶段短租期为 4.0s（严格短于 5.0s 入口 hold）；预提交校验须在 3.2s 内完成，
+# 切前静止刷新后的 15s 原编排短租期内，须在 13.0s 内完成候选槽 activate-serving、健康验收与滚动登记，
+# 确保进入 /_ingress/hold 前原编排绝无一毫秒退出排空态重新放开后台巡检。
+BLUE_ORCH_PRE_HOLD_VERIFY_BUDGET_SECONDS = 13.0
+# hold 阶段短租期为 4.0s（严格短于 5.0s 入口 hold）；仅保留极轻的排空收紧/提交/切流在 hold 窗内，
 # 为原子提交、/_ingress/switch 与升级持久排空预留至少 0.8s 安全余量，杜绝旧编排租期失效后仍跨提交点。
 BLUE_CUTOVER_PRE_COMMIT_BUDGET_SECONDS = 3.2
 _LOG = logging.getLogger(__name__)
@@ -1110,9 +1113,24 @@ class SystemUpdater:
             except RuntimeError as error:
                 raise TimeoutError(f'原槽位编排在切流前未能收口（{error}），蓝组保持在线运行，请稍后重试') from error
 
-            # 3. 有界暂存热切（典型 200~800ms，上限 5s）：切前失败零副作用回退蓝组。
-            operation['bluegreen']['phase'] = 'holding'
+            # 2.6 在原网关持续正常接流（零入口暂存）期间完成目标槽 serving 激活、健康验收与滚动计划落盘：
+            # 此时原编排已确认静止，先刷新原编排 15s 短租期以覆盖十余次 docker inspect 与只读 SQLite 校验，
+            # 把真正的 /_ingress/hold 窗口压缩到亚秒级；任一步失败均零流量扰动直接回退。
             self._phase(operation, 'verifying')
+            orch_verify_started = time.monotonic()
+            self.backend.slot_request(
+                source_slot, 'orchestrator', '/internal/slot-drain',
+                {'drain_hold_ms': BLUE_ORCH_QUIESCE_HOLD_MS, 'persistent': False},
+            )
+            self.backend.slot_request(target_slot, 'gateway', '/internal/standby/activate-serving', {})
+            self.backend.slot_request(target_slot, 'orchestrator', '/internal/standby/activate-serving', {})
+            self.backend.verify_slot_health(target_slot, operation, selected, plan)
+            operation['account_rollout'] = self.backend.stage_local_rollout(operation, selected)
+            if time.monotonic() - orch_verify_started >= BLUE_ORCH_PRE_HOLD_VERIFY_BUDGET_SECONDS:
+                raise TimeoutError('目标槽验收耗时超过原编排静止租期安全预算，蓝组保持在线运行，请稍后重试')
+
+            # 3. 亚秒级有界暂存热切（仅含排空收紧、可选内核激活、提交落盘与 /_ingress/switch）：切前失败零副作用回退蓝组。
+            operation['bluegreen']['phase'] = 'holding'
             hold_started = time.monotonic()
             holding = True
             self.backend.ingress_request('/_ingress/hold', {'hold_timeout_ms': DEFAULT_INGRESS_HOLD_MS})
@@ -1126,10 +1144,6 @@ class SystemUpdater:
                 source_slot, 'orchestrator', '/internal/slot-drain',
                 {'drain_hold_ms': DEFAULT_BLUE_DRAIN_HOLD_MS, 'persistent': False},
             )
-            self.backend.slot_request(target_slot, 'gateway', '/internal/standby/activate-serving', {})
-            self.backend.slot_request(target_slot, 'orchestrator', '/internal/standby/activate-serving', {})
-            self.backend.verify_slot_health(target_slot, operation, selected, plan)
-            operation['account_rollout'] = self.backend.stage_local_rollout(operation, selected)
             if time.monotonic() - hold_started >= BLUE_CUTOVER_PRE_COMMIT_BUDGET_SECONDS:
                 raise TimeoutError('切流前校验耗时超过蓝组短租期安全预算，已自动回退蓝组，请稍后重试')
             if kernel and 'applied' not in kernel and not operation['account_rollout']:

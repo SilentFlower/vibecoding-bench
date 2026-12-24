@@ -319,7 +319,7 @@ class BlueGreenUpgradeTests(unittest.TestCase):
         self.assertIn(('destroy_slot', 'blue', 30), stub.events)
 
     def test_pre_commit_green_verify_failure_rolls_back_zero_side_effects(self) -> None:
-        """绿组 serving/健康验收失败：销毁绿组、slot-resume 蓝组、abort-hold 入口、收敛防火墙，绝不触发离线 restore。"""
+        """绿组 serving/健康验收在 /_ingress/hold 之前执行：失败时零入口暂存、零网关排空，仅销毁绿组、恢复蓝组编排并收敛防火墙。"""
         base, engine, stub = self._new_updater_base(fail_at='verify_slot_health')
         submitted = engine.submit('install', base.request())
         result = self._wait_terminal(engine, submitted['operation_id'])
@@ -327,9 +327,9 @@ class BlueGreenUpgradeTests(unittest.TestCase):
         self.assertFalse(stub.env_committed)
         self.assertNotIn('offline_restore_called', [e[0] for e in stub.events])
         self.assertIn(('destroy_slot', 'green', 5), stub.events)
-        self.assertIn(('slot_request', 'blue', 'gateway', '/admin/runtime/system-update/slot-resume', {}), stub.events)
         self.assertIn(('slot_request', 'blue', 'orchestrator', '/internal/slot-resume', {}), stub.events)
-        self.assertIn(('ingress_request', '/_ingress/abort-hold', {}), stub.events)
+        self.assertFalse(any(e[0] == 'ingress_request' and e[1] == '/_ingress/hold' for e in stub.events))
+        self.assertFalse(any(e[:4] == ('slot_request', 'blue', 'gateway', '/admin/runtime/system-update/slot-drain') for e in stub.events))
         self.assertEqual(stub.firewall_updates[-1], ['gw-blue', 'orch-blue'])
 
     def test_post_release_started_failure_never_rolls_back_and_marks_reconcile(self) -> None:
@@ -941,7 +941,8 @@ class BlueGreenUpgradeTests(unittest.TestCase):
             engine.blue_drain_worker.join(5)
 
     def test_p1_01_hold_pre_commit_budget_exceeded_aborts_before_commit(self) -> None:
-        """P1-01 回归：hold 内激活/验收耗时超过短租期安全预算时，严禁跨过不可逆提交点，必须恢复蓝组并取消暂存。"""
+        """P1-01 回归：切前验收超过原编排静止租期预算或 hold 内耗时超过短租期安全预算时，均在不可逆提交点前安全回退。"""
+        # 1. 目标槽验收（在 hold 之外）耗时超过原编排静止租期预算 → 零入口暂存、零网关排空直接回退。
         base, engine, stub = self._new_updater_base(local_account_id=0)
         orig_verify = stub.verify_slot_health
 
@@ -950,21 +951,18 @@ class BlueGreenUpgradeTests(unittest.TestCase):
             return orig_verify(slot, operation, selected, plan)
 
         with patch.object(stub, 'verify_slot_health', side_effect=slow_verify), \
-             patch.object(system_updater_mod, 'BLUE_CUTOVER_PRE_COMMIT_BUDGET_SECONDS', 0.12):
+             patch.object(system_updater_mod, 'BLUE_ORCH_PRE_HOLD_VERIFY_BUDGET_SECONDS', 0.12):
             submitted = engine.submit('install', base.request())
             result = self._wait_terminal(engine, submitted['operation_id'])
         self.assertEqual(result['phase'], 'failed')
         self.assertFalse(stub.env_committed)
-        self.assertIn('短租期安全预算', result.get('error') or '')
-        gw_resume_idx = stub.events.index(('slot_request', 'blue', 'gateway', '/admin/runtime/system-update/slot-resume', {}))
-        orch_resume_idx = stub.events.index(('slot_request', 'blue', 'orchestrator', '/internal/slot-resume', {}))
-        abort_hold_idx = stub.events.index(('ingress_request', '/_ingress/abort-hold', {}))
-        self.assertLess(gw_resume_idx, abort_hold_idx)
-        self.assertLess(orch_resume_idx, abort_hold_idx)
+        self.assertIn('静止租期安全预算', result.get('error') or '')
+        self.assertFalse(any(e[0] == 'ingress_request' and e[1] == '/_ingress/hold' for e in stub.events))
+        self.assertIn(('slot_request', 'blue', 'orchestrator', '/internal/slot-resume', {}), stub.events)
         self.assertIn(('destroy_slot', 'green', 5), stub.events)
 
-        # P1-01 + P1-08：若切前 update_tui_kernel('apply') 成功但进入 _retention_change() 锁时因取锁抖动跨过短租期安全预算，
-        # 锁内复核必须拦截提交并在回退阶段调用 update_tui_kernel('restore') 还原中央内核选择，不留脏激活态。
+        # 2. hold 窗内短租期耗时超限 + P1-08：若切前 update_tui_kernel('apply') 成功但进入 _retention_change() 锁时
+        # 因取锁抖动跨过短租期安全预算，锁内复核必须拦截提交，先恢复蓝组再 abort-hold 并调用 update_tui_kernel('restore')。
         base2, engine2, stub2 = self._new_updater_base(local_account_id=0)
         kernel_plan = {'image': 'img-acct-new', 'request': {'operation_id': 'op-k1', 'target_image': 'img-acct-new'}}
         kernel_actions: list[str] = []
@@ -991,6 +989,12 @@ class BlueGreenUpgradeTests(unittest.TestCase):
         self.assertEqual(result2['phase'], 'failed')
         self.assertFalse(stub2.env_committed)
         self.assertIn('短租期安全预算', result2.get('error') or '')
+        gw_resume_idx = stub2.events.index(('slot_request', 'blue', 'gateway', '/admin/runtime/system-update/slot-resume', {}))
+        orch_resume_idx = stub2.events.index(('slot_request', 'blue', 'orchestrator', '/internal/slot-resume', {}))
+        abort_hold_idx = stub2.events.index(('ingress_request', '/_ingress/abort-hold', {}))
+        self.assertLess(gw_resume_idx, abort_hold_idx)
+        self.assertLess(orch_resume_idx, abort_hold_idx)
+        self.assertIn(('destroy_slot', 'green', 5), stub2.events)
         self.assertEqual(kernel_actions, ['stage', 'apply', 'restore'])
         self.assertNotIn('applied', result2.get('tui_kernel') or {})
 
