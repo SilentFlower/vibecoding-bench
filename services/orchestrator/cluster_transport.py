@@ -420,14 +420,16 @@ def node_transport_router(registry) -> APIRouter:
             loop.call_soon_threadsafe(task.cancel)
 
         try:
-            # 取消类控制端点仅终止已在途的上游推理或准备；部署更新排空期间放行透传以避免拖慢收口，生成类准入仍严格拦截。
+            # 取消类控制端点仅终止已在途的上游推理或准备；离线维护排空期间放行透传以避免拖慢收口。
+            # 蓝绿槽位排空期（slot-drain 且 phase == 'idle'）仅静止控制面调度，允许只读数据面中继（node-stream:*）
+            # 继续服务同槽网关切前与排空中的在途请求（standby 与离线维护 phase != 'idle' 仍严格拦截）。
             if path in _CANCEL_PATHS:
                 try:
-                    activity = UPDATE_GATE.reserve('node-stream:' + environment_id)
+                    activity = UPDATE_GATE.reserve('node-stream:' + environment_id, allow_slot_drain=True)
                 except RuntimeError:
                     activity = None
             else:
-                activity = UPDATE_GATE.reserve('node-stream:' + environment_id)
+                activity = UPDATE_GATE.reserve('node-stream:' + environment_id, allow_slot_drain=True)
             acquisition = asyncio.create_task(asyncio.to_thread(transports.acquire, node_key, environment_id,
                 revision, request.headers.get('authorization', ''), path=path, cancel=cancel))
             entry = await asyncio.shield(acquisition)

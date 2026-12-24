@@ -346,19 +346,24 @@ class DeploymentGate:
         with self.lock:
             return next((identifier for identifier in reversed(ADMISSIONS.get()) if identifier in self.active), None)
 
-    def reserve(self, source: str) -> str | None:
+    def reserve(self, source: str, *, allow_slot_drain: bool = False) -> str | None:
         """登记跨请求的真实作业，结束时由原作业定向释放。
 
         :param source: 不可复用的原执行来源。
+        :param allow_slot_drain: 仅限数据面只读中继（`node-stream:*`）在蓝绿 `slot-drain`
+            （`phase == 'idle'` 且非 `standby`）期间继续放行；`standby`、离线维护（`phase != 'idle'`）
+            及任意非 `node-stream:` 作业均继续严格拦截。
         :return: 启用底座时的私有活动 ID。
         """
         with self.lock:
             state = self.state()
+            data_plane_exempt = allow_slot_drain and source.startswith('node-stream:')
+            slot_blocked = self._slot_stage == 'standby' or (self.is_slot_draining() and not data_plane_exempt)
             if not state['enabled']:
-                if (self._slot_stage == 'standby' or self.is_slot_draining()) and not self.continuing():
+                if slot_blocked and not self.continuing():
                     raise RuntimeError('控制面槽位正在切换，新作业等待切换完成')
                 return None
-            if (state['phase'] != 'idle' or self._slot_stage == 'standby' or self.is_slot_draining()) and not self.continuing():
+            if (state['phase'] != 'idle' or slot_blocked) and not self.continuing():
                 raise RuntimeError('平台维护中，新的作业等待更新完成')
             identifier = uuid.uuid4().hex
             self.active[identifier] = 'job:' + source

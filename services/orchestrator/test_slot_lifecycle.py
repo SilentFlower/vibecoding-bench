@@ -87,6 +87,24 @@ class OrchestratorSlotLifecycleTests(unittest.TestCase):
                     pass
             with self.assertRaises(RuntimeError):
                 gate.reserve('new-job')
+            with self.assertRaises(RuntimeError):
+                gate.reserve('new-job', allow_slot_drain=True)
+            # 蓝绿 slot-drain（phase == 'idle' 且非 standby）放行数据面 node-stream:* 且不计入 control_active。
+            stream_id = gate.reserve('node-stream:e1', allow_slot_drain=True)
+            self.assertIsNotNone(stream_id)
+            try:
+                drain_snap = gate.slot_status()
+                self.assertEqual(drain_snap['active'], 2)
+                self.assertEqual(drain_snap['control_active'], 1)
+            finally:
+                gate.release_reserved(stream_id)
+            # standby 阶段即使携带 allow_slot_drain=True 也必须严格拦截。
+            gate.set_slot_stage('standby')
+            try:
+                with self.assertRaises(RuntimeError):
+                    gate.reserve('node-stream:e1', allow_slot_drain=True)
+            finally:
+                gate.set_slot_stage('active')
             time.sleep(0.32)
             self.assertFalse(gate.is_slot_draining())
             with gate.admission('after-heal'):

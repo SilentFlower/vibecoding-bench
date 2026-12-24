@@ -639,6 +639,69 @@ class ClusterTransportRecoveryTests(_ClusterTransportFixture):
         self.assertEqual({}, self.registry.account_active)
         self.assertEqual({}, self.gate.active)
 
+    async def test_bluegreen_slot_drain_allows_node_stream_relay_while_standby_blocks(self) -> None:
+        """蓝绿槽位排空期（phase=idle）继续放行数据面远端中继且不抬升 control_active；standby 阶段严格拦截。:return: None。"""
+        agy_eid = 'f' * 32
+        with closing(self.database()) as connection, connection:
+            connection.execute(
+                "INSERT INTO account_environments(environment_id,name,account_id,fingerprint_json,generation,state) "
+                "VALUES(?,'agy:17',NULL,'{}',2,'ready')", (agy_eid,))
+            connection.execute(
+                "INSERT INTO platform_api_environments(gateway_account_id,environment_id,platform) "
+                "VALUES(17,?,'antigravity')", (agy_eid,))
+            connection.execute(
+                "UPDATE agy_node_assignments SET node_id=?,revision=1,phase='ready' WHERE account_id=17",
+                (self.node_id,))
+        agy_entry = NodeTransport(self.node_id, 'a' * 32, 17, agy_eid, 1, 2,
+            self.socket_path, self.secret, agy=True, gateway_account_id=17, release_id='synthetic')
+        self.registry.register(agy_entry)
+        agy_base = self.path.replace('/' + 'e' * 32 + '/1/internal/send', '/' + agy_eid + '/1')
+        cc_base = self.path.removesuffix('/internal/send')
+
+        # 1. 蓝绿切前静止/排空态（admission.json 仍为 idle，仅本槽进入 slot-drain）：数据面中继应全部 200 放行且 control_active=0。
+        self.gate.enter_slot_drain(drain_hold_ms=15000, persistent=False)
+        observed_control_active: list[int] = []
+
+        def handle_sender(req):
+            observed_control_active.append(self.gate.state()['control_active'])
+            return SenderResponse(200, stream=ByteStream(b'ok'))
+
+        with patch('cluster_transport.AsyncHTTPTransport', return_value=MockTransport(handle_sender)):
+            for method, url in (
+                ('POST', f'{agy_base}/internal/agy/tools'),
+                ('POST', f'{agy_base}/internal/agy/generate'),
+                ('POST', f'{cc_base}/internal/send'),
+                ('GET', f'{cc_base}/internal/status'),
+            ):
+                response = await self.client.request(
+                    method, url, content=b'{}' if method == 'POST' else None, headers=self.headers(),
+                )
+                self.assertEqual(200, response.status_code, url)
+                self.assertEqual(b'ok', response.content, url)
+        self.assertEqual([0, 0, 0, 0], observed_control_active)
+
+        # 2. standby 阶段必须严格拒绝一切非取消中继端点。
+        self.gate.set_slot_stage('standby')
+        try:
+            with patch('cluster_transport.AsyncHTTPTransport', return_value=MockTransport(handle_sender)):
+                for method, url in (
+                    ('POST', f'{agy_base}/internal/agy/tools'),
+                    ('POST', f'{agy_base}/internal/agy/generate'),
+                    ('POST', f'{cc_base}/internal/send'),
+                ):
+                    response = await self.client.request(
+                        method, url, content=b'{}', headers=self.headers(),
+                    )
+                    self.assertEqual(503, response.status_code, url)
+                    self.assertEqual('before-send', response.headers['x-v3-transport-error'])
+        finally:
+            self.gate.set_slot_stage('active')
+            self.gate.resume_slot()
+
+        self.assertEqual({}, self.registry.active)
+        self.assertEqual({}, self.registry.account_active)
+        self.assertEqual({}, self.gate.active)
+
     async def test_read_timeout_invalidates_attempted_pid_while_remote_protocol_error_preserves_live_tunnel(self) -> None:
         """短控制端点 ReadTimeout 按本次隧道 pid 失效并重建；单流 RemoteProtocolError 仅传 pid=None 不误杀并发活隧道。:return: None。"""
         status_path = self.path.replace('/internal/send', '/internal/status')
