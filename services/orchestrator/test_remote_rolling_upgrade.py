@@ -315,6 +315,141 @@ class RemoteRollingUpgradeTests(unittest.TestCase):
         }):
             self.assertIsNone(remote_node_rollout(None, self.node_key))
 
+    def test_remote_nodes_preserves_distinct_account_release_from_cluster_store_and_db_fallback(self) -> None:
+        """纯控制面连续发版后再改账号镜像时，ClusterStore._public 与 stage_local_rollout 兜底均保留真实旧账号批次。"""
+        import system_update_host
+
+        prev_control = 'ci-51519537263-1'
+        prev_account = 'ci-51465894738-1'
+        target_rel = 'ci-51539450074-1'
+
+        data_dir = self.tmp / 'host-data-distinct'
+        bench_dir = data_dir / 'bench'
+        bench_dir.mkdir(parents=True)
+        bench_db = bench_dir / 'db.sqlite'
+
+        def db_factory() -> sqlite3.Connection:
+            conn = sqlite3.connect(bench_db)
+            conn.row_factory = sqlite3.Row
+            return conn
+
+        conn = db_factory()
+        try:
+            apply_migrations(conn)
+            import base64
+            valid_host_key = 'ssh-ed25519 ' + base64.b64encode(
+                b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00 ' + b'\x02' * 32
+            ).decode('ascii')
+            with conn:
+                conn.execute(
+                    "INSERT INTO cluster_nodes(id,node_key,name,kind,enabled,config_json,preparation_json,revision,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        4, self.node_key, '德国', 'ssh', 1,
+                        json.dumps({
+                            'name': '德国', 'host': 'de.example.invalid', 'port': 22,
+                            'username': 'root', 'auth_method': 'password',
+                            'host_key': valid_host_key,
+                            'data_root': '/srv/node-de',
+                        }),
+                        json.dumps({
+                            'state': 'prepared', 'phase': 'ready', 'protocol': 1,
+                            'release': prev_control, 'current_release': prev_control,
+                            'target_release': prev_control, 'account_release': prev_account,
+                            'updated_at': time.time(),
+                        }),
+                        1, time.time(),
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO accounts(id,name,profile_path,cc2api_account_id) VALUES(?,?,?,?)",
+                    (11, 'cc-remote', 'profiles/cc-remote', 13),
+                )
+                conn.execute(
+                    "INSERT INTO account_environments(environment_id,name,account_id,fingerprint_json,generation,state) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (self.env_cc, 'cc-remote', 11, '{}', 8, 'ready'),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO account_node_assignments(account_id,node_id,revision,phase) "
+                    "VALUES(?,?,?,?)",
+                    (11, 4, 2, 'ready'),
+                )
+                conn.execute(
+                    "INSERT INTO account_environments(environment_id,name,account_id,fingerprint_json,generation,state) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (self.env_agy, 'agy:27', None, '{}', 49, 'ready'),
+                )
+                conn.execute(
+                    "INSERT INTO platform_api_environments(platform,gateway_account_id,environment_id) "
+                    "VALUES(?,?,?)",
+                    ('antigravity', 27, self.env_agy),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO agy_node_assignments(account_id,node_id,revision,phase) "
+                    "VALUES(?,?,?,?)",
+                    (27, 4, 4, 'ready'),
+                )
+        finally:
+            conn.close()
+
+        # 1. 核对真实 ClusterStore.list() 投影保留了 account_release。
+        store = ClusterStore(db_factory, threading.RLock())
+        ssh_nodes = [row for row in store.list() if row['kind'] == 'ssh']
+        self.assertEqual(len(ssh_nodes), 1)
+        self.assertEqual(ssh_nodes[0]['preparation'].get('release'), prev_control)
+        self.assertEqual(ssh_nodes[0]['preparation'].get('account_release'), prev_account)
+
+        # 2. 分别验证新控制端快照（含 account_release）与旧控制端快照（缺 account_release，从 bench 库兜底）。
+        for mode, strip_account_release in (('projected', False), ('legacy_snapshot_fallback', True)):
+            with self.subTest(mode=mode):
+                gate_dir = self.tmp / f'gate-{mode}'
+                gate_dir.mkdir(parents=True, exist_ok=True)
+                host = system_update_host.HostDeployment.__new__(system_update_host.HostDeployment)
+                host.policy = {'schema_version': 2, 'deployment': self.deployment, 'data_root': str(data_dir)}
+                host.data = data_dir
+                host.gate = gate_dir
+                host.verify_images = Mock(return_value={
+                    'account': {'Id': 'sha256:' + '3' * 64, 'Config': {'Labels': {}}},
+                    'control': {'Id': 'sha256:' + '4' * 64, 'Config': {'Labels': {}}},
+                })
+                node_snapshot = json.loads(json.dumps(ssh_nodes[0]))
+                if strip_account_release:
+                    node_snapshot['preparation'].pop('account_release', None)
+                operation = {
+                    'operation_id': '33333333-3333-3333-3333-333333333333',
+                    'epoch': '44444444-4444-4444-4444-444444444444',
+                    'action': 'install',
+                    'rolling_accounts': True,
+                    'original': {'selection': {
+                        'control': {'release': prev_control, 'reference': f'img-ctrl:{prev_control}'},
+                        'account': {'release': prev_account, 'reference': f'img-acct:{prev_account}'},
+                    }},
+                    # 模拟 central_only=True：活跃远端 SSH 环境不在 before.environments 中，完全依赖 bench 库与 prev_account 补齐。
+                    'before': {'nodes': [node_snapshot], 'environments': []},
+                }
+                selected = {'selection': {
+                    'control': {'release': target_rel, 'reference': f'img-ctrl:{target_rel}'},
+                    'account': {'release': target_rel, 'reference': f'img-acct:{target_rel}'},
+                }}
+                host.stage_local_rollout(operation, selected)
+                with patch.dict(os.environ, {
+                    'V3_UPDATE_GATE_DIR': str(gate_dir),
+                    'V3_DEPLOYMENT_ID': self.deployment,
+                    'V3_RELEASE': target_rel,
+                    'V3_ACCOUNT_RELEASE': target_rel,
+                }):
+                    node_entry = remote_node_rollout(None, self.node_key)
+                    self.assertIsNotNone(node_entry)
+                    self.assertEqual(prev_control, node_entry['previous_control_release'])
+                    self.assertEqual(prev_account, node_entry['previous_account_release'])
+                    agy_env = remote_node_environment_rollout(None, self.node_key, self.env_agy)
+                    cc_env = remote_node_environment_rollout(None, self.node_key, self.env_cc)
+                    self.assertIsNotNone(agy_env)
+                    self.assertIsNotNone(cc_env)
+                    self.assertEqual(prev_account, agy_env['release_id'])
+                    self.assertEqual(prev_account, cc_env['release_id'])
+
     def test_cross_version_prewarm_admission_and_switching_control_binding_reuse(self) -> None:
         """预热与 switching_control 阶段跨版本 CC/AGY 均零 503 放行，并直接复用运行中隧道不调 node-control。"""
         store = ClusterStore(self._db, threading.RLock())

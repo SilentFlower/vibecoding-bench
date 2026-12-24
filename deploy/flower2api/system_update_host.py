@@ -1243,6 +1243,25 @@ class HostDeployment:
                 managed.append({'node_id': int(row['id']), 'name': str(row['name'] or f"节点 {row['id']}")[:64]})
         return managed
 
+    @staticmethod
+    def _read_ssh_node_fingerprints(db_path: Path) -> dict[int, tuple[str, int, str]]:
+        """只读采集当前受管 SSH 节点的关键身份，用于识别预取窗口内的节点配置漂移。
+
+        @param db_path 中央 bench SQLite 文件路径。
+        @return ``{node_id: (node_key, revision, config_json)}`` 映射；缺表或缺列时返回空字典。
+        """
+        with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('PRAGMA busy_timeout=5000')
+            cols = {row[1] for row in db.execute('PRAGMA table_info(cluster_nodes)')}
+            if not {'id', 'node_key', 'revision', 'config_json', 'kind', 'deleted_at'} <= cols:
+                return {}
+            return {
+                int(row[0]): (row[1], int(row[2]), row[3])
+                for row in db.execute(
+                    "SELECT id, node_key, revision, config_json FROM cluster_nodes WHERE kind='ssh' AND deleted_at IS NULL"
+                )
+            }
+
     def prefetch_nodes(self, operation: dict, selected: dict, save, cancelled, *, emit=None,
                        include_disabled: bool = False) -> None:
         """在原版接单时用可信候选预取节点材料，取消只收口本维护容器。
@@ -1288,128 +1307,158 @@ class HostDeployment:
             operation['cluster_nodes']['phase'] = 'cancelled'
             save()
             return
-        command = ['docker', 'run', '--rm', '-i', '--name', name, '--label', label,
-            '--network', 'host', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-            '--mount', f'type=bind,src={bench},dst=/data,readonly',
-            '--mount', f'type=bind,src={folder},dst=/operation,readonly',
-            '--mount', 'type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock',
-            '--tmpfs', '/run/node-prefetch:mode=0700', '--tmpfs', '/tmp:mode=1777',
-            '--entrypoint', 'python3', image['Id'], '-m', 'system_update_prefetch']
-        if (image['Config'].get('Labels') or {}).get(PREFETCH_RECORD_LABEL) == '1':
-            receipts = folder / 'prefetch-records'
-            private_directory(receipts)
-            operation['node_prefetch_records'] = True
-            save()
-            # 只有逐角色回执目录可写，节点库、SSH 凭据与原操作撤销凭证保持只读。
-            command[2:2] = ['--mount', f'type=bind,src={receipts},dst={PREFETCH_RECORD_MOUNT}']
-        payload = json.dumps(request).encode()
-        stopping = False
-        live_lock = Lock()
-        live_nodes: dict[int, dict] = {}
-
-        def handle_progress_line(raw_line: bytes) -> None:
-            if not raw_line or len(raw_line) > 4096:
-                return
-            try:
-                event = json.loads(raw_line.decode('utf-8', errors='strict'))
-            except (ValueError, UnicodeError):
-                return
-            if (not isinstance(event, dict) or event.get('type') != 'node_progress'
-                    or type(event.get('node_id')) is not int):
-                return
-            node_id = event['node_id']
-            node_name = str(event.get('name') or f'节点 {node_id}')[:64]
-            event_phase = event.get('phase')
-            role = event.get('role')
-            strategy = event.get('strategy')
-            duration_ms = event.get('duration_ms')
-            reason = event.get('reason')
-            node_phase = ('prepared' if event_phase == 'ready' and role is None
-                else 'waiting' if event_phase == 'waiting'
-                else 'failed' if event_phase == 'failed'
-                else 'prefetching_cli' if event_phase == 'prefetching_cli'
-                else 'prefetching')
-            prep_phase = ('prefetched' if node_phase == 'prepared' else node_phase)
-            prep_state = ('prepared' if node_phase == 'prepared'
-                else 'failed' if node_phase == 'failed' else 'preparing')
-            with live_lock:
-                entry = live_nodes.setdefault(node_id, {
-                    'node_id': node_id, 'name': node_name, 'phase': node_phase, 'running': False,
-                    'preparation': {'state': prep_state, 'phase': prep_phase},
-                })
-                entry['name'] = node_name
-                entry['phase'] = node_phase
-                entry['preparation'] = {'state': prep_state, 'phase': prep_phase,
-                    **({'reason': str(reason)[:160]} if isinstance(reason, str) and reason else {})}
-                if strategy in ('cached', 'registry', 'ssh', 'ssh_fallback'):
-                    entry['strategy'] = strategy
-                operation['cluster_nodes'] = {'phase': 'prefetching', 'nodes': [
-                    dict(item) for _, item in sorted(live_nodes.items())]}
+        bench_db = bench / 'db.sqlite'
+        if bench_db.is_symlink():
+            raise ValueError('节点材料准备数据库不能为链接')
+        staging_dir: Path | None = None
+        pre_nodes: dict[int, tuple[str, int, str]] | None = None
+        data_mounts = ['--mount', f'type=bind,src={bench},dst=/data,readonly']
+        try:
+            if bench_db.is_file():
+                # bench/db.sqlite 启用了 WAL 模式，直接按 readonly 挂载会导致容器内 SQLite 无法建/映射 -shm；
+                # 在宿主经 SQLite 在线备份生成独立 DELETE 模式副本供容器只读消费，cluster-private 仍直挂只读不复制私钥。
+                private_root = bench / 'cluster-private'
+                if private_root.is_symlink():
+                    raise ValueError('节点材料准备凭据目录不能为链接')
+                staging_dir = folder / f'.prefetch-data-{uuid.uuid4().hex[:12]}'
+                private_directory(staging_dir)
+                snapshot_db = staging_dir / 'db.sqlite'
+                with closing(sqlite3.connect(bench_db.as_uri() + '?mode=ro', uri=True)) as source_db:
+                    source_db.execute('PRAGMA busy_timeout=5000')
+                    with closing(sqlite3.connect(snapshot_db)) as target_db:
+                        source_db.backup(target_db)
+                        target_db.execute('PRAGMA journal_mode=DELETE')
+                os.chmod(snapshot_db, 0o600)
+                pre_nodes = self._read_ssh_node_fingerprints(snapshot_db)
+                data_mounts = ['--mount', f'type=bind,src={staging_dir},dst=/data,readonly']
+                if private_root.is_dir():
+                    (staging_dir / 'cluster-private').mkdir(mode=0o700)
+                    data_mounts.extend(['--mount', f'type=bind,src={private_root},dst=/data/cluster-private,readonly'])
+            command = ['docker', 'run', '--rm', '-i', '--name', name, '--label', label,
+                '--network', 'host', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+                *data_mounts,
+                '--mount', f'type=bind,src={folder},dst=/operation,readonly',
+                '--mount', 'type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock',
+                '--tmpfs', '/run/node-prefetch:mode=0700', '--tmpfs', '/tmp:mode=1777',
+                '--entrypoint', 'python3', image['Id'], '-m', 'system_update_prefetch']
+            if (image['Config'].get('Labels') or {}).get(PREFETCH_RECORD_LABEL) == '1':
+                receipts = folder / 'prefetch-records'
+                private_directory(receipts)
+                operation['node_prefetch_records'] = True
                 save()
-            if emit is not None:
-                role_label = {'control': '控制镜像', 'account': '账号镜像'}.get(role, '')
-                strategy_label = {'cached': '命中缓存', 'registry': 'GHCR 增量拉取',
-                    'ssh': 'SSH 传输', 'ssh_fallback': '降级 SSH 传输'}.get(strategy, '')
-                seconds = f' ({duration_ms / 1000:.1f}s)' if isinstance(duration_ms, int) and duration_ms >= 0 else ''
-                if event_phase == 'starting':
-                    emit('node', 'info', f'节点 {node_name} 开始准备目标镜像')
-                elif event_phase == 'pulling' and role_label:
-                    emit('node', 'info', f'节点 {node_name} {role_label}：{strategy_label or "准备中"}')
-                elif event_phase == 'fallback_ssh' and role_label:
-                    emit('node', 'warning', f'节点 {node_name} {role_label} 仓库拉取失败，降级 SSH 传输')
-                elif event_phase == 'ready' and role_label:
-                    emit('node', 'info', f'节点 {node_name} {role_label} 已就绪（{strategy_label}）{seconds}')
-                elif event_phase == 'ready':
-                    emit('node', 'success', f'节点 {node_name} 目标镜像准备完成')
-                elif event_phase == 'waiting':
-                    emit('node', 'warning', f'节点 {node_name} 暂未连通，待安装后自动同步')
-                elif event_phase == 'failed':
-                    emit('node', 'warning', f'节点 {node_name} 镜像预取未完成，安装后将独立重试')
+                # 只有逐角色回执目录可写，节点库、SSH 凭据与原操作撤销凭证保持只读。
+                command[2:2] = ['--mount', f'type=bind,src={receipts},dst={PREFETCH_RECORD_MOUNT}']
+            payload = json.dumps(request).encode()
+            stopping = False
+            live_lock = Lock()
+            live_nodes: dict[int, dict] = {}
 
-        def read_stderr(stream) -> None:
-            try:
-                while True:
-                    line = stream.readline(4097)
-                    if not line:
-                        break
-                    handle_progress_line(line)
-            finally:
+            def handle_progress_line(raw_line: bytes) -> None:
+                if not raw_line or len(raw_line) > 4096:
+                    return
                 try:
-                    stream.close()
-                except OSError:
-                    pass
+                    event = json.loads(raw_line.decode('utf-8', errors='strict'))
+                except (ValueError, UnicodeError):
+                    return
+                if (not isinstance(event, dict) or event.get('type') != 'node_progress'
+                        or type(event.get('node_id')) is not int):
+                    return
+                node_id = event['node_id']
+                node_name = str(event.get('name') or f'节点 {node_id}')[:64]
+                event_phase = event.get('phase')
+                role = event.get('role')
+                strategy = event.get('strategy')
+                duration_ms = event.get('duration_ms')
+                reason = event.get('reason')
+                node_phase = ('prepared' if event_phase == 'ready' and role is None
+                    else 'waiting' if event_phase == 'waiting'
+                    else 'failed' if event_phase == 'failed'
+                    else 'prefetching_cli' if event_phase == 'prefetching_cli'
+                    else 'prefetching')
+                prep_phase = ('prefetched' if node_phase == 'prepared' else node_phase)
+                prep_state = ('prepared' if node_phase == 'prepared'
+                    else 'failed' if node_phase == 'failed' else 'preparing')
+                with live_lock:
+                    entry = live_nodes.setdefault(node_id, {
+                        'node_id': node_id, 'name': node_name, 'phase': node_phase, 'running': False,
+                        'preparation': {'state': prep_state, 'phase': prep_phase},
+                    })
+                    entry['name'] = node_name
+                    entry['phase'] = node_phase
+                    entry['preparation'] = {'state': prep_state, 'phase': prep_phase,
+                        **({'reason': str(reason)[:160]} if isinstance(reason, str) and reason else {})}
+                    if strategy in ('cached', 'registry', 'ssh', 'ssh_fallback'):
+                        entry['strategy'] = strategy
+                    operation['cluster_nodes'] = {'phase': 'prefetching', 'nodes': [
+                        dict(item) for _, item in sorted(live_nodes.items())]}
+                    save()
+                if emit is not None:
+                    role_label = {'control': '控制镜像', 'account': '账号镜像'}.get(role, '')
+                    strategy_label = {'cached': '命中缓存', 'registry': 'GHCR 增量拉取',
+                        'ssh': 'SSH 传输', 'ssh_fallback': '降级 SSH 传输'}.get(strategy, '')
+                    seconds = f' ({duration_ms / 1000:.1f}s)' if isinstance(duration_ms, int) and duration_ms >= 0 else ''
+                    if event_phase == 'starting':
+                        emit('node', 'info', f'节点 {node_name} 开始准备目标镜像')
+                    elif event_phase == 'pulling' and role_label:
+                        emit('node', 'info', f'节点 {node_name} {role_label}：{strategy_label or "准备中"}')
+                    elif event_phase == 'fallback_ssh' and role_label:
+                        emit('node', 'warning', f'节点 {node_name} {role_label} 仓库拉取失败，降级 SSH 传输')
+                    elif event_phase == 'ready' and role_label:
+                        emit('node', 'info', f'节点 {node_name} {role_label} 已就绪（{strategy_label}）{seconds}')
+                    elif event_phase == 'ready':
+                        emit('node', 'success', f'节点 {node_name} 目标镜像准备完成')
+                    elif event_phase == 'waiting':
+                        emit('node', 'warning', f'节点 {node_name} 暂未连通，待安装后自动同步')
+                    elif event_phase == 'failed':
+                        emit('node', 'warning', f'节点 {node_name} 镜像预取未完成，安装后将独立重试')
 
-        stderr_thread = None
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-            # 具备真实可读 stderr 管道时在独立线程实时消费进度行，保持 communicate(timeout=0.2) 仅处理 stdin/stdout 无死锁。
-            if isinstance(getattr(process, 'stderr', None), io.IOBase):
-                stderr_stream = process.stderr
-                process.stderr = None
-                stderr_thread = Thread(target=read_stderr, args=(stderr_stream,), daemon=True, name='v3-node-prefetch-stderr')
-                stderr_thread.start()
-            try:
-                while True:
+            def read_stderr(stream) -> None:
+                try:
+                    while True:
+                        line = stream.readline(4097)
+                        if not line:
+                            break
+                        handle_progress_line(line)
+                finally:
                     try:
-                        raw, _ = process.communicate(payload, timeout=0.2)
-                        break
-                    except subprocess.TimeoutExpired:
-                        payload = None
-                        if cancelled():
-                            stopping = True
-                            # create可能尚未完成。撤销先落盘，并继续等原CLI实际结束及精确清理。
+                        stream.close()
+                    except OSError:
+                        pass
+
+            stderr_thread = None
+            with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                # 具备真实可读 stderr 管道时在独立线程实时消费进度行，保持 communicate(timeout=0.2) 仅处理 stdin/stdout 无死锁。
+                if isinstance(getattr(process, 'stderr', None), io.IOBase):
+                    stderr_stream = process.stderr
+                    process.stderr = None
+                    stderr_thread = Thread(target=read_stderr, args=(stderr_stream,), daemon=True, name='v3-node-prefetch-stderr')
+                    stderr_thread.start()
+                try:
+                    while True:
+                        try:
+                            raw, _ = process.communicate(payload, timeout=0.2)
+                            break
+                        except subprocess.TimeoutExpired:
+                            payload = None
+                            if cancelled():
+                                stopping = True
+                                # create可能尚未完成。撤销先落盘，并继续等原CLI实际结束及精确清理。
+                                self.cancel_node_prefetch(operation, save)
+                except BaseException:
+                    self.cancel_node_prefetch(operation, save)
+                    while True:
+                        try:
+                            process.communicate(timeout=0.2)
+                            break
+                        except subprocess.TimeoutExpired:
                             self.cancel_node_prefetch(operation, save)
-            except BaseException:
-                self.cancel_node_prefetch(operation, save)
-                while True:
-                    try:
-                        process.communicate(timeout=0.2)
-                        break
-                    except subprocess.TimeoutExpired:
-                        self.cancel_node_prefetch(operation, save)
-                raise
-            finally:
-                if stderr_thread is not None:
-                    stderr_thread.join(timeout=2)
+                    raise
+                finally:
+                    if stderr_thread is not None:
+                        stderr_thread.join(timeout=2)
+        finally:
+            if staging_dir is not None:
+                shutil.rmtree(staging_dir, ignore_errors=True)
         if stopping or cancelled():
             self.cancel_node_prefetch(operation, save)
             operation['cluster_nodes']['phase'] = 'cancelled'
@@ -1421,6 +1470,19 @@ class HostDeployment:
         if any(receipt.get(key) != request[key] for key in ('operation_id', 'epoch', 'target_release')):
             raise ValueError('节点材料准备回执归属无效')
         nodes = list(receipt['nodes'])
+        if pre_nodes is not None:
+            # 预取容器消费的是静态备份副本；宿主在落盘前对活库复核节点配置漂移，维持原一致性边界。
+            live_after = self._read_ssh_node_fingerprints(bench_db)
+            for item in nodes:
+                if not isinstance(item, dict) or type(item.get('node_id')) is not int:
+                    continue
+                node_id = item['node_id']
+                if node_id in pre_nodes and live_after.get(node_id) != pre_nodes[node_id]:
+                    item['phase'] = 'waiting'
+                    prep = item.setdefault('preparation', {})
+                    if isinstance(prep, dict):
+                        prep.update(state='preparing', phase='waiting', reason='节点配置已变化，安装时重新准备')
+                    item.pop('images', None)
         if include_disabled:
             # 历史候选镜像可能忽略 include_disabled 并漏报已暂停受管节点；宿主按只读中央库补齐缺失集合以防绕过停机门禁。
             reported_ids = {item.get('node_id') for item in nodes if isinstance(item, dict)}
@@ -1474,6 +1536,12 @@ class HostDeployment:
             except RuntimeError:
                 if docker('ps', '-aq', '--no-trunc', '--filter', 'id=' + item['Id']).strip():
                     raise
+        # 宿主异常重启后经 resume 调起本清理时，同步回收可能遗留的预取只读库临时副本。
+        op_folder = self.root / 'operations' / operation['operation_id']
+        if op_folder.is_dir() and not op_folder.is_symlink():
+            for leftover in op_folder.glob('.prefetch-data-*'):
+                if not leftover.is_symlink() and leftover.is_dir():
+                    shutil.rmtree(leftover, ignore_errors=True)
 
     def resume_nodes(self, operation: dict, selected: dict, save) -> None:
         """等待新中央沿同一操作恢复托管Node。
@@ -3248,6 +3316,27 @@ class HostDeployment:
             'control_release': target['control']['release'], 'account_release': target['account']['release'],
             'target_image_id': target_id, 'environments': entries, 'stopped_environments': stopped_entries,
             'rebuilt_environments': rebuilt_entries}
+        bench_db = self.data / 'bench/db.sqlite'
+        db_node_account_releases: dict[int, str] = {}
+        if operation['before'].get('nodes') and bench_db.is_file() and not bench_db.is_symlink():
+            # 旧版控制端快照（ClusterStore._public）未投影 account_release；提前从只读 bench 库补齐各 SSH 节点
+            # 实际运行中的账号批次，确保纯控制面发版后再次改动账号镜像时跨版本放行与 TUI 交接仍命中旧账号批次。
+            with closing(sqlite3.connect(bench_db.as_uri() + '?mode=ro', uri=True)) as db:
+                db.execute('PRAGMA busy_timeout=5000')
+                if db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cluster_nodes'"
+                ).fetchone() is not None:
+                    for nid, raw_prep in db.execute(
+                            "SELECT id, preparation_json FROM cluster_nodes WHERE kind='ssh' AND deleted_at IS NULL"
+                    ):
+                        try:
+                            prep_doc = json.loads(raw_prep) if raw_prep else {}
+                        except ValueError:
+                            prep_doc = {}
+                        if (isinstance(prep_doc, dict)
+                                and isinstance(prep_doc.get('account_release'), str)
+                                and prep_doc['account_release']):
+                            db_node_account_releases[int(nid)] = prep_doc['account_release']
         if operation.get('action') == 'install' and operation.get('rolling_accounts'):
             images = self.verify_images(target)
             if all((image.get('Config', {}).get('Labels') or {}).get('vibebench.tui-install-handoff') == '1'
@@ -3257,12 +3346,14 @@ class HostDeployment:
                 for node in operation['before'].get('nodes', []):
                     prepared = node['preparation']
                     control = prepared.get('current_release') or prepared.get('release')
+                    account_rel = prepared.get('account_release') or db_node_account_releases.get(node['id'])
                     if control and (control != record['control_release']
-                            or prepared.get('account_release') != record['account_release']):
+                            or account_rel != record['account_release']):
                         nodes[str(node['id'])] = {'node_key': node['node_key'], 'revision': node['revision'],
                             'release': control, 'environments': {}}
                 if nodes:
-                    with closing(sqlite3.connect((self.data / 'bench/db.sqlite').as_uri() + '?mode=ro', uri=True)) as db:
+                    with closing(sqlite3.connect(bench_db.as_uri() + '?mode=ro', uri=True)) as db:
+                        db.execute('PRAGMA busy_timeout=5000')
                         for node_id, environment, account_id, gateway_id, generation in db.execute(
                                 'SELECT b.node_id,e.environment_id,a.id,a.cc2api_account_id,e.generation '
                                 'FROM account_node_assignments b JOIN accounts a ON a.id=b.account_id '
@@ -3279,7 +3370,11 @@ class HostDeployment:
         for node in operation['before'].get('nodes', []):
             prepared = node.get('preparation') or {}
             prev_control = prepared.get('current_release') or prepared.get('release')
-            prev_account = prepared.get('account_release') or prev_control
+            prev_account = (
+                prepared.get('account_release')
+                or db_node_account_releases.get(node.get('id'))
+                or prev_control
+            )
             node_key = node.get('node_key')
             if (prev_control and isinstance(node_key, str) and re.fullmatch(r'[a-f0-9]{32}', node_key)
                     and (prev_control != record['control_release'] or prev_account != record['account_release'])):
@@ -3323,9 +3418,9 @@ class HostDeployment:
                     'origin': origin,
                 }
             # 若快照缺少个别 SSH 账号，从只读 bench 库补齐未停机远程环境元数据（CC 与 AGY 均覆盖）。
-            bench_db = self.data / 'bench/db.sqlite'
-            if bench_db.is_file():
+            if bench_db.is_file() and not bench_db.is_symlink():
                 with closing(sqlite3.connect(bench_db.as_uri() + '?mode=ro', uri=True)) as db:
+                    db.execute('PRAGMA busy_timeout=5000')
                     for node_id, env_id, account_id, gateway_id, generation in db.execute(
                             'SELECT b.node_id,e.environment_id,a.id,a.cc2api_account_id,e.generation '
                             'FROM account_node_assignments b JOIN accounts a ON a.id=b.account_id '

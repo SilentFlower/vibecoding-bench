@@ -1217,6 +1217,102 @@ class HostNetworkNamesTests(unittest.TestCase):
             self.assertIn('GHCR 增量拉取', emitted[1][2])
             self.assertIn('1.2s', emitted[2][2])
 
+    def test_prefetch_nodes_snapshots_wal_db_for_readonly_container_and_detects_drift(self) -> None:
+        """WAL 模式 bench 库在预取前生成 DELETE 模式独立副本供只读容器读取，私钥目录仍直挂只读且能检出活库配置漂移。@return None。"""
+        import sqlite3
+        from contextlib import closing
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            bench = root / 'data/bench'
+            private_root = bench / 'cluster-private'
+            private_root.mkdir(parents=True)
+            (private_root / 'secret.key').write_text('synthetic-private-key', encoding='utf-8')
+            db_path = bench / 'db.sqlite'
+            with closing(sqlite3.connect(db_path)) as db:
+                db.execute('PRAGMA journal_mode=WAL')
+                db.execute(
+                    'CREATE TABLE cluster_nodes('
+                    'id INTEGER PRIMARY KEY, node_key TEXT, name TEXT, kind TEXT, enabled INTEGER, '
+                    'revision INTEGER, config_json TEXT, preparation_json TEXT, deleted_at REAL)'
+                )
+                db.execute(
+                    "INSERT INTO cluster_nodes VALUES(2, ?, 'main', 'ssh', 1, 5, '{\"host\":\"a\"}', '{}', NULL)",
+                    ('a' * 32,),
+                )
+                db.execute(
+                    "INSERT INTO cluster_nodes VALUES(4, ?, '德国', 'ssh', 1, 1, '{\"host\":\"b\"}', '{}', NULL)",
+                    ('b' * 32,),
+                )
+                db.commit()
+
+            host = HostDeployment({'state_root': str(root), 'data_root': str(root / 'data'),
+                'env_file': str(root / 'env'), 'deployment': 'test'})
+            operation = {'operation_id': str(uuid.uuid4()), 'epoch': str(uuid.uuid4()),
+                'target_release': 'system-ci-124-1', 'phase': 'prepared'}
+            receipt = {
+                'operation_id': operation['operation_id'],
+                'epoch': operation['epoch'],
+                'target_release': operation['target_release'],
+                'nodes': [
+                    {'node_id': 2, 'name': 'main', 'phase': 'prepared', 'running': False,
+                     'images': {'control': 'c1', 'account': 'a1'},
+                     'preparation': {'state': 'prepared', 'phase': 'prefetched'}},
+                    {'node_id': 4, 'name': '德国', 'phase': 'prepared', 'running': False,
+                     'images': {'control': 'c1', 'account': 'a1'},
+                     'preparation': {'state': 'prepared', 'phase': 'prefetched'}},
+                ],
+            }
+            observed_staging: list[Path] = []
+            observed_mounts: list[str] = []
+
+            def fake_popen(command, **_kwargs):
+                for idx, token in enumerate(command):
+                    if token == '--mount' and idx + 1 < len(command):
+                        observed_mounts.append(command[idx + 1])
+                data_mount = next(m for m in observed_mounts if m.endswith(',dst=/data,readonly'))
+                src = Path(data_mount.split('src=', 1)[1].split(',', 1)[0])
+                observed_staging.append(src)
+                self.assertNotEqual(src, bench)
+                snap_db = src / 'db.sqlite'
+                self.assertTrue(snap_db.is_file())
+                # 确认副本已脱离 WAL 且不产生 -wal/-shm 伴生文件，纯只读挂载下可正常查询。
+                self.assertFalse((src / 'db.sqlite-wal').exists())
+                self.assertFalse((src / 'db.sqlite-shm').exists())
+                # 确认私钥目录仅作挂载点存在，未向临时快照目录复制任何私钥文件。
+                self.assertEqual(list((src / 'cluster-private').iterdir()), [])
+                self.assertIn(f'type=bind,src={private_root},dst=/data/cluster-private,readonly', observed_mounts)
+                with closing(sqlite3.connect(snap_db.as_uri() + '?mode=ro', uri=True)) as ro:
+                    self.assertEqual(ro.execute('PRAGMA journal_mode').fetchone()[0].lower(), 'delete')
+                    self.assertEqual(len(ro.execute('SELECT id FROM cluster_nodes').fetchall()), 2)
+
+                # 模拟预取运行期间活库中节点 #2 的配置发生变更，验证宿主收口能检出漂移。
+                with closing(sqlite3.connect(db_path)) as live:
+                    live.execute('UPDATE cluster_nodes SET revision=6 WHERE id=2')
+                    live.commit()
+
+                proc = Mock(returncode=0)
+                proc.stderr = None
+                proc.__enter__ = Mock(return_value=proc)
+                proc.__exit__ = Mock(return_value=False)
+                proc.communicate.return_value = (json.dumps(receipt).encode(), b'')
+                return proc
+
+            with patch.object(host, 'verify_images', return_value={'control': {'Id': 'verified-id',
+                    'Config': {'Labels': {'vibebench.node-image-prefetch': '1'}}}}), \
+                    patch('system_update_host.subprocess.Popen', side_effect=fake_popen):
+                host.prefetch_nodes(operation, {'selection': {}}, lambda: None, lambda: False)
+
+            self.assertEqual(len(observed_staging), 1)
+            self.assertFalse(observed_staging[0].exists(), '临时预取快照目录必须在收口后自动清理')
+            self.assertEqual(operation['cluster_nodes']['phase'], 'partial')
+            by_id = {item['node_id']: item for item in operation['cluster_nodes']['nodes']}
+            self.assertEqual(by_id[2]['phase'], 'waiting')
+            self.assertNotIn('images', by_id[2])
+            self.assertEqual(by_id[2]['preparation']['reason'], '节点配置已变化，安装时重新准备')
+            self.assertEqual(by_id[4]['phase'], 'prepared')
+            self.assertEqual(by_id[4]['images'], {'control': 'c1', 'account': 'a1'})
+
     def test_control_capture_retries_local_lock_unknown_before_freezing(self) -> None:
         """控制快照全局就绪时仍等原账号维护锁收口，角色来源沿原预算冻结。@return 无。"""
         with tempfile.TemporaryDirectory() as folder:

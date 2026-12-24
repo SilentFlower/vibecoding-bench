@@ -461,7 +461,7 @@ class ClusterStore:
                     removal = self.public_removal(record['removal'])
                 if record.get('state') in ('preparing', 'prepared', 'failed', 'needs_check'):
                     preparation = {key: record[key] for key in (
-                        'state', 'release', 'protocol', 'updated_at', 'reason', 'phase',
+                        'state', 'release', 'account_release', 'protocol', 'updated_at', 'reason', 'phase',
                         'current_release', 'target_release', 'reason_code', 'retry_at',
                         'cli_version', 'restored_accounts_count', 'total_accounts_count',
                     ) if key in record}
