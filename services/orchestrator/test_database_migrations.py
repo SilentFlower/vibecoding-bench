@@ -201,6 +201,114 @@ class DatabaseMigrationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '迁移基线'):
                     apply_migrations(self.database)
 
+    def test_online_apply_skips_write_lock_integrity_check_and_supports_concurrent_rw(self) -> None:
+        """回归：--online 模式在真 SQLite WAL 库上不于写锁内扫全库 integrity_check，回报 ddl_duration_ms 且并发读写零失败。"""
+        import database_migrations
+        import json
+        import subprocess
+        import sys
+        import tempfile
+        import threading
+        import uuid
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / 'db.sqlite'
+            # 先离线初始化到版本 4（node_login_drafts），保留版本 5/6 待在线增量应用。
+            with sqlite3.connect(db_path) as init_conn:
+                init_conn.row_factory = sqlite3.Row
+                init_conn.execute('PRAGMA journal_mode=WAL')
+                apply_migrations(init_conn, str(uuid.uuid4()), target=4)
+                init_conn.execute(
+                    "INSERT INTO accounts(name,profile_path,enabled) VALUES('acct-live','/profiles/live',1)"
+                )
+                init_conn.commit()
+
+            # 1. 验证 online=True 不在 BEGIN IMMEDIATE 写事务内运行 PRAGMA integrity_check，且拒绝 baseline.1。
+            integrity_flags: list[bool] = []
+            orig_validate = database_migrations.validate_structure
+
+            def spy_validate(conn, *, completed: bool, check_integrity: bool = True):
+                integrity_flags.append(check_integrity)
+                return orig_validate(conn, completed=completed, check_integrity=check_integrity)
+
+            with sqlite3.connect(db_path, timeout=15.0) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute('PRAGMA busy_timeout=15000')
+                with patch.object(database_migrations, 'validate_structure', side_effect=spy_validate):
+                    res5 = apply_migrations(conn, str(uuid.uuid4()), target=5, online=True)
+            self.assertEqual(res5['current_version'], 5)
+            self.assertIsInstance(res5.get('ddl_duration_ms'), int)
+            self.assertGreaterEqual(res5['ddl_duration_ms'], 0)
+            self.assertTrue(integrity_flags and all(flag is False for flag in integrity_flags))
+
+            # 2. 在并发读写线程持续访问 accounts 表时，通过 CLI `--online` 执行版本 6 增量迁移。
+            stop_flag = threading.Event()
+            worker_errors: list[Exception] = []
+            rw_count = {'n': 0}
+
+            def live_reader_writer() -> None:
+                try:
+                    with sqlite3.connect(db_path, timeout=15.0) as live_conn:
+                        live_conn.row_factory = sqlite3.Row
+                        live_conn.execute('PRAGMA busy_timeout=15000')
+                        while not stop_flag.is_set():
+                            row = live_conn.execute("SELECT id,name,enabled FROM accounts WHERE name='acct-live'").fetchone()
+                            if row is None:
+                                raise AssertionError('accounts 记录丢失')
+                            live_conn.execute("UPDATE accounts SET enabled=1 WHERE id=?", (row['id'],))
+                            live_conn.commit()
+                            rw_count['n'] += 1
+                except Exception as exc:
+                    worker_errors.append(exc)
+
+            worker = threading.Thread(target=live_reader_writer, daemon=True)
+            worker.start()
+            try:
+                proc = subprocess.run(
+                    [
+                        sys.executable, '-m', 'database_migrations', 'apply',
+                        '--operation-id', str(uuid.uuid4()),
+                        '--target-version', '6',
+                        '--database', str(db_path),
+                        '--online',
+                    ],
+                    cwd=str(Path(__file__).resolve().parent),
+                    capture_output=True, text=True, check=True, timeout=30,
+                )
+            finally:
+                stop_flag.set()
+                worker.join(5)
+            self.assertEqual(worker_errors, [])
+            self.assertGreater(rw_count['n'], 0)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload['current_version'], 6)
+            self.assertIsInstance(payload.get('ddl_duration_ms'), int)
+            self.assertGreaterEqual(payload['ddl_duration_ms'], 0)
+
+            # 3. 幂等重跑返回 ddl_duration_ms == 0；非 apply 动作拒绝 --online；空库 baseline.1 拒绝 online=True。
+            with sqlite3.connect(db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                rerun = apply_migrations(conn, str(uuid.uuid4()), target=6, online=True)
+            self.assertEqual(rerun['ddl_duration_ms'], 0)
+            bad = subprocess.run(
+                [
+                    sys.executable, '-m', 'database_migrations', 'plan',
+                    '--operation-id', str(uuid.uuid4()),
+                    '--target-version', '6',
+                    '--database', str(db_path),
+                    '--online',
+                ],
+                cwd=str(Path(__file__).resolve().parent),
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            with sqlite3.connect(':memory:') as fresh:
+                fresh.row_factory = sqlite3.Row
+                with self.assertRaisesRegex(ValueError, '不支持在线模式'):
+                    apply_migrations(fresh, str(uuid.uuid4()), target=1, online=True)
+
 
 if __name__ == '__main__':
     unittest.main()

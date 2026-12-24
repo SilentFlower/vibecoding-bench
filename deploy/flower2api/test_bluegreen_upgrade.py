@@ -20,13 +20,19 @@ from runtime_files import atomic_json, atomic_text
 from source_layout import source_path
 from system_update_bluegreen import (
     FallbackToOfflinePath,
+    ONLINE_DDL_MAX_DURATION_MS,
     TRANSIENT_ENV_LOCK_BLOCKER,
+    check_additive_schema_only,
+    describe_orchestrator_blockers,
     drain_retired_slot,
     has_only_transient_env_lock_blockers,
+    inspect_bluegreen_migrations,
     online_backup_databases,
     orchestrator_has_long_tasks,
+    read_sqlite_schema_snapshot,
     reconcile_bluegreen_commit,
     supports_bluegreen_images,
+    supports_online_ddl_image,
     wait_source_orchestrator_quiesced,
     write_ingress_upstream,
     zero_ddl_migrations_required,
@@ -99,7 +105,15 @@ class BlueGreenDeploymentStub(updater_tests.FakeDeployment):
 
     def can_bluegreen_cutover(self, operation, selected, plan):
         self.events.append(('can_bluegreen_cutover',))
-        return True, 'blue'
+        if hasattr(self, 'cutover_verdict') and self.cutover_verdict is not None:
+            return self.cutover_verdict
+        return {
+            'decision': 'bluegreen',
+            'source_slot': 'blue',
+            'reason': '数据库迁移台账已与目标版本一致',
+            'migration_mode': 'zero',
+            'pending_migrations': {'bench': [], 'gateway': []},
+        }
 
     def online_backup_databases(self, operation):
         self.events.append(('online_backup_databases',))
@@ -771,6 +785,8 @@ class BlueGreenUpgradeTests(unittest.TestCase):
         base, engine, stub = self._new_updater_base(blue_active_accounts=[27], local_account_id=0)
         submitted = engine.submit('install', base.request())
         result = self._wait_terminal(engine, submitted['operation_id'])
+        if engine.worker:
+            engine.worker.join(5)
         self.assertEqual(result['phase'], 'succeeded')
         self.assertIsNotNone(engine.blue_drain_worker)
         self.assertTrue(engine.blue_drain_worker.is_alive())
@@ -821,8 +837,15 @@ class BlueGreenUpgradeTests(unittest.TestCase):
         base.setUp()
         self.addCleanup(base.doCleanups)
         host = HostDeployment(base.policy)
-        op = {'action': 'install', 'rolling_accounts': True, 'original': {'selection': {'control': {'reference': 'img-old'}}}}
-        sel = {'selection': {'control': {'reference': 'img-new'}}}
+        op = {
+            'action': 'install',
+            'rolling_accounts': True,
+            'original': {'selection': {'control': {'reference': 'img-old'}}, 'release': {'schema_version': 2, 'data_compatibility': {'bench': {'contract': 'a' * 64, 'rollback_compatible': ['a' * 64]}, 'gateway': {'contract': 'b' * 64, 'rollback_compatible': ['b' * 64]}}}},
+        }
+        sel = {
+            'selection': {'control': {'reference': 'img-new'}},
+            'release': {'schema_version': 2, 'data_compatibility': {'bench': {'contract': 'a' * 64, 'rollback_compatible': ['a' * 64]}, 'gateway': {'contract': 'b' * 64, 'rollback_compatible': ['b' * 64]}}},
+        }
         snapshots = iter([
             transient,
             {'control_active': 1, 'activities': ['background:QuotaGuard.tick'], 'environments': [{'environment_id': 'e1', 'blockers': []}]},
@@ -830,24 +853,29 @@ class BlueGreenUpgradeTests(unittest.TestCase):
         with patch.object(host, 'active_slot', return_value='blue'), \
              patch.object(host, 'verify_images', return_value={'control': {'Config': {'Labels': {'vibebench.control-bluegreen': '1'}}}}), \
              patch.object(host, '_image_inspect', return_value={'Config': {'Labels': {'vibebench.control-bluegreen': '1'}}}), \
-             patch('system_update_host.zero_ddl_migrations_required', return_value=True), \
+             patch('system_update_host.inspect_bluegreen_migrations', return_value={'mode': 'zero', 'reason': '零迁移', 'pending': {'bench': [], 'gateway': []}}), \
              patch.object(host, 'ingress_container', return_value={'Id': 'ing-1'}), \
              patch.object(host, 'ingress_request', return_value={'active_upstream': 'http://gateway-blue:5674'}), \
              patch.object(host, '_runtime_snapshot', side_effect=lambda **kwargs: next(snapshots)), \
              patch('system_update_host.time.sleep', return_value=None):
-            eligible, slot = host.can_bluegreen_cutover(op, sel, None)
-        self.assertTrue(eligible)
-        self.assertEqual(slot, 'blue')
+            verdict = host.can_bluegreen_cutover(op, sel, None)
+        self.assertEqual(verdict['decision'], 'bluegreen')
+        self.assertEqual(verdict['source_slot'], 'blue')
+        self.assertEqual(verdict['migration_mode'], 'zero')
 
-        # 存在未清理的 draining_slot 时，can_bluegreen_cutover 也必须同步拦截。
+        # 存在未清理的 draining_slot 时，can_bluegreen_cutover 必须返回 abort（保持原槽在线，绝不静默降级离线）。
         write_ingress_upstream(host.gate, active_slot='blue', draining_slot='green', draining_gateway_url='http://10.88.1.2:5674', activation_epoch=2)
-        with patch.object(host, 'active_slot', return_value='blue'):
-            eligible2, slot2 = host.can_bluegreen_cutover(op, sel, None)
-        self.assertFalse(eligible2)
-        self.assertIsNone(slot2)
+        with patch.object(host, 'active_slot', return_value='blue'), \
+             patch.object(host, 'verify_images', return_value={'control': {'Config': {'Labels': {'vibebench.control-bluegreen': '1'}}}}), \
+             patch.object(host, '_image_inspect', return_value={'Config': {'Labels': {'vibebench.control-bluegreen': '1'}}}), \
+             patch('system_update_host.inspect_bluegreen_migrations', return_value={'mode': 'zero', 'reason': '零迁移', 'pending': {'bench': [], 'gateway': []}}), \
+             patch.object(host, 'ingress_container', return_value={'Id': 'ing-1'}):
+            verdict2 = host.can_bluegreen_cutover(op, sel, None)
+        self.assertEqual(verdict2['decision'], 'abort')
+        self.assertEqual(verdict2['source_slot'], 'blue')
 
-        # P1-07：capture(control_only=True) 首次撞锁时同样执行有界重读，确保写入 operation['before'] 的环境角色完整；
-        # 若 before 仍留有阻断项，can_bluegreen_cutover 必须拒绝放行蓝绿，避免 stage_local_rollout 误判 needs_check。
+        # P1-07：capture(control_only=True) 首次撞锁（含并发 agy-environment-preparation）时同样执行有界重读，
+        # 确保写入 operation['before'] 的环境角色完整；若 before 仍留有阻断项，can_bluegreen_cutover 必须 abort 保持在线。
         complete_env = {
             'environment_id': 'e1', 'generation': 1, 'state': 'ready', 'name': 'acct-1',
             'account_id': 1, 'gateway_account_id': 27,
@@ -856,7 +884,7 @@ class BlueGreenUpgradeTests(unittest.TestCase):
             'blockers': [],
         }
         capture_snapshots = iter([
-            {'phase': 'idle', 'control_active': 0, 'activities': [],
+            {'phase': 'idle', 'control_active': 1, 'activities': ['agy-environment-preparation'],
              'environments': [{'environment_id': 'e1', 'roles': {}, 'origin': None, 'blockers': [TRANSIENT_ENV_LOCK_BLOCKER]}]},
             {'phase': 'idle', 'control_active': 0, 'activities': [], 'environments': [complete_env]},
         ])
@@ -878,19 +906,19 @@ class BlueGreenUpgradeTests(unittest.TestCase):
             captured = host.capture(current_sel, central_only=True, control_only=True)
         self.assertEqual(captured['environments'], [complete_env])
 
-        # 若 before 仍保留缺项阻断，即便后续预检快照正常，can_bluegreen_cutover 也必须拦截蓝绿。
+        # 若 before 仍保留缺项阻断，即便后续预检快照正常，can_bluegreen_cutover 必须返回 abort（不降级离线）。
         write_ingress_upstream(host.gate, active_slot='blue', draining_slot=None, draining_gateway_url=None, activation_epoch=2)
         op_incomplete_before = {**op, 'before': {'environments': [{'environment_id': 'e1', 'blockers': [TRANSIENT_ENV_LOCK_BLOCKER]}]}}
         with patch.object(host, 'active_slot', return_value='blue'), \
              patch.object(host, 'verify_images', return_value={'control': {'Config': {'Labels': {'vibebench.control-bluegreen': '1'}}}}), \
              patch.object(host, '_image_inspect', return_value={'Config': {'Labels': {'vibebench.control-bluegreen': '1'}}}), \
-             patch('system_update_host.zero_ddl_migrations_required', return_value=True), \
+             patch('system_update_host.inspect_bluegreen_migrations', return_value={'mode': 'zero', 'reason': '零迁移', 'pending': {'bench': [], 'gateway': []}}), \
              patch.object(host, 'ingress_container', return_value={'Id': 'ing-1'}), \
              patch.object(host, 'ingress_request', return_value={'active_upstream': 'http://gateway-blue:5674'}), \
              patch.object(host, '_runtime_snapshot', return_value={'control_active': 0, 'activities': [], 'environments': [complete_env]}):
-            eligible3, slot3 = host.can_bluegreen_cutover(op_incomplete_before, sel, None)
-        self.assertFalse(eligible3)
-        self.assertIsNone(slot3)
+            verdict3 = host.can_bluegreen_cutover(op_incomplete_before, sel, None)
+        self.assertEqual(verdict3['decision'], 'abort')
+        self.assertEqual(verdict3['source_slot'], 'blue')
 
     def test_p1_06_drain_survives_transient_docker_error_and_auto_revives_dead_worker(self) -> None:
         """P1-06 回归：排空期间遇到一次性 Docker 查询异常不断链；排空线程意外退出后下次提交自动补启排空收口，避免永久 409。"""
@@ -1016,6 +1044,476 @@ class BlueGreenUpgradeTests(unittest.TestCase):
             self.assertFalse(slot_dir.startswith('/data'), f'蓝绿隧道目录不得落在共享 /data 卷：{slot_dir}')
             sample_sock = Path(slot_dir) / ('5' * 32) / 'c491a4ba-27a1-4990-b910-21804535b3e2.sock'
             self.assertLessEqual(len(os.fsencode(sample_sock)), 100)
+
+    def test_transient_auto_activities_pass_and_bluegreen_runtime_blockers_abort_without_offline(self) -> None:
+        """回归：5 类自动短周期活动放行蓝绿；真实长任务/探针异常/未知决策在蓝绿部署严格 abort 保持在线，绝不静默降级停服。"""
+        for act in (
+            'background:QuotaGuard.tick',
+            'agy-environment-preparation',
+            'agy-auth:cleanup',
+            'cluster-node-image-cleanup',
+            'account-work-recovery',
+        ):
+            snap = {'control_active': 1, 'activities': [act], 'environments': []}
+            self.assertFalse(orchestrator_has_long_tasks(snap), f'自动短周期活动 {act} 不得误阻断蓝绿')
+            self.assertEqual(describe_orchestrator_blockers(snap), [])
+
+        # 与瞬时环境锁同时出现时，has_only_transient_env_lock_blockers 必须为 True 以触发 capture() 重读。
+        mixed_auto_lock = {
+            'control_active': 2,
+            'activities': ['agy-environment-preparation', 'agy-auth:cleanup'],
+            'environments': [{'environment_id': 'e1', 'blockers': [TRANSIENT_ENV_LOCK_BLOCKER]}],
+        }
+        self.assertTrue(has_only_transient_env_lock_blockers(mixed_auto_lock))
+
+        # 真实长任务、写管理请求与定时批任务继续严格拦截并输出具体活动名。
+        for blocking in ('job:node-migration:op1', 'scheduler:_execute', 'http:management', 'job:node-background'):
+            snap = {'control_active': 1, 'activities': [blocking], 'environments': []}
+            self.assertTrue(orchestrator_has_long_tasks(snap), f'{blocking} 必须严格拦截')
+            self.assertTrue(any(blocking in item for item in describe_orchestrator_blockers(snap)))
+
+        # HostDeployment.can_bluegreen_cutover 遇到真实长任务或探针异常必须返回 abort（不返回 offline）。
+        base = updater_tests.SystemUpdaterTests()
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        host = HostDeployment(base.policy)
+        op = {'action': 'install', 'rolling_accounts': True, 'original': {'selection': {'control': {'reference': 'img-old'}}}}
+        sel = {'selection': {'control': {'reference': 'img-new'}}}
+        with patch.object(host, 'active_slot', return_value='green'), \
+             patch.object(host, 'verify_images', return_value={'control': {'Config': {'Labels': {'vibebench.control-bluegreen': '1'}}}}), \
+             patch.object(host, '_image_inspect', return_value={'Config': {'Labels': {'vibebench.control-bluegreen': '1'}}}), \
+             patch('system_update_host.inspect_bluegreen_migrations', return_value={'mode': 'zero', 'reason': '零迁移', 'pending': {'bench': [], 'gateway': []}}), \
+             patch.object(host, 'ingress_container', return_value={'Id': 'ing-1'}), \
+             patch.object(host, 'ingress_request', side_effect=TimeoutError('ingress timeout')):
+            probe_verdict = host.can_bluegreen_cutover(op, sel, None)
+        self.assertEqual(probe_verdict['decision'], 'abort')
+        self.assertIn('TimeoutError', probe_verdict['reason'])
+
+        # SystemUpdater._try_execute_bluegreen 收到 abort 或非法决策时绝不调用离线 block()/cancel_inference()。
+        for bad_verdict in (
+            {'decision': 'abort', 'source_slot': 'blue', 'reason': '活跃长任务(job:node-migration:1)'},
+            {'decision': 'unknown_mode'},
+            (False, None),
+        ):
+            base_u, engine_u, stub_u = self._new_updater_base(local_account_id=0)
+            stub_u.cutover_verdict = bad_verdict
+            with patch.object(stub_u, 'block', wraps=stub_u.block) as spy_block, \
+                 patch.object(stub_u, 'cancel_inference', wraps=stub_u.cancel_inference) as spy_cancel:
+                submitted = engine_u.submit('install', base_u.request())
+                result = self._wait_terminal(engine_u, submitted['operation_id'])
+            self.assertEqual(result['phase'], 'failed')
+            self.assertEqual(spy_block.call_count, 0, 'abort/非法决策绝不可静默退回离线停服')
+            self.assertEqual(spy_cancel.call_count, 0, 'abort/非法决策绝不可调用 cancel_inference 砍流')
+
+    def test_step25_quiesce_refreshes_environments_before_stage_local_rollout(self) -> None:
+        """P1-03 回归：Step 2.5 编排静止后刷新本机环境快照，确保切前自动活动将账号由 stopped 唤醒为 running 后滚动不漏登。"""
+        base, engine, stub = self._new_updater_base(local_account_id=0)
+        initial_env = {
+            'environment_id': 'e' * 32, 'name': 'acct-9', 'state': 'stopped', 'generation': 1,
+            'account_id': 9, 'gateway_account_id': 90, 'roles': {}, 'origin': None, 'blockers': [],
+        }
+        woken_env = {
+            'environment_id': 'e' * 32, 'name': 'acct-9', 'state': 'ready', 'generation': 2,
+            'account_id': 9, 'gateway_account_id': 90,
+            'roles': {'cli': {'id': 'c1', 'image_id': 'img', 'state': 'running'}},
+            'origin': {'release': 'ci-123-1'}, 'blockers': [],
+        }
+        observed_at_stage: list = []
+
+        def fake_capture(*args, **kwargs):
+            return {
+                'controls': {},
+                'environments': [dict(initial_env)],
+                'metadata': {'identity_sha256': 'keep-original'},
+                'env_sha256': 'a' * 64,
+            }
+
+        def fake_stage(operation, selected, *, rebuilt=None):
+            observed_at_stage.append((
+                list(operation['before']['environments']),
+                dict(operation['before']['metadata']),
+            ))
+            return {}
+
+        with patch.object(stub, 'capture', side_effect=fake_capture), \
+             patch.object(stub, 'refresh_bluegreen_environments', return_value=[dict(woken_env)], create=True), \
+             patch.object(stub, 'stage_local_rollout', side_effect=fake_stage):
+            submitted = engine.submit('install', base.request())
+            result = self._wait_terminal(engine, submitted['operation_id'])
+        self.assertEqual(result['phase'], 'succeeded')
+        if engine.blue_drain_worker:
+            engine.blue_drain_worker.join(5)
+        self.assertEqual(len(observed_at_stage), 1)
+        staged_envs, staged_meta = observed_at_stage[0]
+        self.assertEqual(staged_envs[0]['state'], 'ready')
+        self.assertEqual(staged_envs[0]['generation'], 2)
+        self.assertEqual(staged_meta['identity_sha256'], 'keep-original')
+
+    def test_online_ddl_static_contract_additive_check_dryrun_fallback_and_retry(self) -> None:
+        """P1-01/P1-02/P1-05 回归：覆盖静态合同判定、只增结构快照、副本预演成功/重型/非只增降级、空间不足 abort 及重试识别 zero。"""
+        step1_b = {'id': 'bench.baseline.1', 'version': 1, 'predecessor': 0, 'checksum': '1' * 64, 'engine': 'sqlite', 'kind': 'schema', 'rollback_mode': 'compatible'}
+        step2_b = {'id': 'bench.new-col.2', 'version': 2, 'predecessor': 1, 'checksum': '2' * 64, 'engine': 'sqlite', 'kind': 'schema', 'rollback_mode': 'compatible'}
+        step1_g = {'id': 'gateway.baseline.1', 'version': 1, 'predecessor': 0, 'checksum': '3' * 64, 'engine': 'sqlite', 'kind': 'schema', 'rollback_mode': 'compatible'}
+        step2_g_data = {'id': 'gateway.backfill.2', 'version': 2, 'predecessor': 1, 'checksum': '4' * 64, 'engine': 'sqlite', 'kind': 'data', 'rollback_mode': 'compatible'}
+        orig_compat = {'bench': {'contract': 'a' * 64, 'rollback_compatible': ['a' * 64]}, 'gateway': {'contract': 'c' * 64, 'rollback_compatible': ['c' * 64]}}
+        new_compat = {'bench': {'contract': 'b' * 64, 'rollback_compatible': ['a' * 64, 'b' * 64]}, 'gateway': {'contract': 'c' * 64, 'rollback_compatible': ['c' * 64]}}
+        op_meta = {'action': 'install', 'original': {'release': {'schema_version': 2, 'data_compatibility': orig_compat}}}
+        sel_meta = {'release': {'schema_version': 2, 'data_compatibility': new_compat}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench_db = root / 'bench/db.sqlite'
+            gw_db = root / 'gateway/gateway.sqlite'
+            _init_migrated_sqlite(bench_db, [('bench.baseline.1', 1, '1' * 64)])
+            _init_migrated_sqlite(gw_db, [('gateway.baseline.1', 1, '3' * 64)])
+            with sqlite3.connect(bench_db) as c:
+                c.execute('CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)')
+                c.execute('CREATE INDEX idx_items_name ON items(name)')
+                c.commit()
+                c.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+
+            schema_plan = {'schema_version': 1, 'databases': {'bench': {'version': 2, 'contract': 'b' * 64, 'steps': [step1_b, step2_b]}, 'gateway': {'version': 1, 'contract': 'c' * 64, 'steps': [step1_g]}}}
+            data_plan = {'schema_version': 1, 'databases': {'bench': {'version': 1, 'contract': 'a' * 64, 'steps': [step1_b]}, 'gateway': {'version': 2, 'contract': 'd' * 64, 'steps': [step1_g, step2_g_data]}}}
+
+            # 1. 静态合同判定：缺 online-ddl 标签或 kind='data' 均转离线；轻量 schema + online-ddl=1 返回 online_candidate。
+            self.assertFalse(supports_online_ddl_image({'vibebench.control-bluegreen': '1'}))
+            self.assertTrue(supports_online_ddl_image({'vibebench.online-ddl': '1'}))
+            self.assertEqual(inspect_bluegreen_migrations(root, op_meta, sel_meta, schema_plan, online_ddl_supported=False)['mode'], 'offline')
+            cand = inspect_bluegreen_migrations(root, op_meta, sel_meta, schema_plan, online_ddl_supported=True)
+            self.assertEqual(cand['mode'], 'online_candidate')
+            self.assertEqual([s['id'] for s in cand['pending']['bench']], ['bench.new-col.2'])
+            self.assertEqual(inspect_bluegreen_migrations(root, op_meta, sel_meta, data_plan, online_ddl_supported=True)['mode'], 'offline')
+
+            # 2. 只增结构快照：允许加列/加表/加索引；删列、删表或改索引均检出违例。
+            snap_before = read_sqlite_schema_snapshot(bench_db)
+            add_copy = root / 'add.sqlite'
+            add_copy.write_bytes(bench_db.read_bytes())
+            with sqlite3.connect(add_copy) as c:
+                c.execute('ALTER TABLE items ADD COLUMN note TEXT')
+                c.execute('CREATE TABLE extra (id INTEGER PRIMARY KEY)')
+                c.commit()
+            self.assertIsNone(check_additive_schema_only(snap_before, read_sqlite_schema_snapshot(add_copy)))
+            drop_copy = root / 'drop.sqlite'
+            drop_copy.write_bytes(bench_db.read_bytes())
+            with sqlite3.connect(drop_copy) as c:
+                c.execute('DROP INDEX idx_items_name')
+                c.commit()
+            self.assertIsNotNone(check_additive_schema_only(snap_before, read_sqlite_schema_snapshot(drop_copy)))
+
+            # 3. P1-02：在线 DDL 成功后即便 original 与 target 合同字符串不同，二次重试判定必须为 zero！
+            with sqlite3.connect(bench_db) as c:
+                c.execute("INSERT INTO system_schema_migrations VALUES('bench.new-col.2', 2, ?)", ('2' * 64,))
+                c.commit()
+            retry_check = inspect_bluegreen_migrations(root, op_meta, sel_meta, schema_plan, online_ddl_supported=True)
+            self.assertEqual(retry_check['mode'], 'zero')
+
+        # 4. P1-01 + 副本预演与真库在线执行 + 降级离线空间不足 abort（P1-05）。
+        base = updater_tests.SystemUpdaterTests()
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        host = HostDeployment(base.policy)
+        op_id = str(uuid.uuid4())
+        op_dir = host.root / 'operations' / op_id
+        backup_dir = op_dir / 'online-backup'
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        bench_live = host.data / 'bench/db.sqlite'
+        gw_live = host.data / 'gateway/gateway.sqlite'
+        _init_migrated_sqlite(bench_live, [('bench.baseline.1', 1, '1' * 64)])
+        _init_migrated_sqlite(gw_live, [('gateway.baseline.1', 1, '3' * 64)])
+        with sqlite3.connect(bench_live) as c:
+            c.execute('CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)')
+            c.commit()
+            c.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        (backup_dir / 'bench.sqlite').write_bytes(bench_live.read_bytes())
+        (backup_dir / 'gateway.sqlite').write_bytes(gw_live.read_bytes())
+        op_obj = {
+            'operation_id': op_id,
+            'action': 'install',
+            'original': {'release': {'schema_version': 2, 'data_compatibility': orig_compat}},
+            'selected': {'selection': {'control': {'reference': 'img-new'}}},
+        }
+        sel_obj = {'selection': {'control': {'reference': 'img-new'}}, 'release': {'schema_version': 2, 'data_compatibility': new_compat}}
+        plan_obj = {'schema_version': 1, 'databases': {'bench': {'version': 2, 'contract': 'b' * 64, 'steps': [step1_b, step2_b]}, 'gateway': {'version': 1, 'contract': 'c' * 64, 'steps': [step1_g]}}}
+        pending_obj = {'bench': [step2_b], 'gateway': []}
+
+        # 4a. stop_database_jobs 允许本操作 dryrun 容器挂载并拒绝跨库错挂。
+        dryrun_mount = str(op_dir / 'online-migration-dryrun/bench')
+        valid_dryrun_inspect = [{
+            'Id': 'cid-dry',
+            'Name': f'/bench-database-dryrun-{op_id}-bench',
+            'Image': 'sha256:img-ctrl',
+            'Config': {'Labels': {'vibebench.role': 'database-migration'}},
+            'Mounts': [{'Source': dryrun_mount, 'Destination': '/data'}],
+            'State': {'Running': False},
+        }]
+        bad_mount_inspect = [{
+            **valid_dryrun_inspect[0],
+            'Mounts': [{'Source': str(host.data / 'bench'), 'Destination': '/data'}],
+        }]
+        docker_cmds: list[tuple] = []
+
+        def fake_docker_valid(*args, **kwargs):
+            docker_cmds.append(args)
+            if args[:2] == ('ps', '-aq'):
+                return 'cid-dry\n'
+            if args[0] == 'inspect':
+                return json.dumps(valid_dryrun_inspect)
+            return ''
+
+        with patch.object(host, 'verify_images', return_value={'control': {'Id': 'sha256:img-ctrl', 'Config': {'Labels': {'vibebench.online-ddl': '1'}}}}), \
+             patch('system_update_host.docker', side_effect=fake_docker_valid):
+            host.stop_database_jobs(op_obj)
+        self.assertIn(('rm', 'cid-dry'), docker_cmds)
+
+        with patch.object(host, 'verify_images', return_value={'control': {'Id': 'sha256:img-ctrl'}}), \
+             patch('system_update_host.docker', side_effect=lambda *a, **k: 'cid-dry\n' if a[:2] == ('ps', '-aq') else json.dumps(bad_mount_inspect)):
+            with self.assertRaisesRegex(ValueError, '归属或挂载不符'):
+                host.stop_database_jobs(op_obj)
+
+        # 4b. 预演耗时超阈值（2000ms > 1500ms）触发 FallbackToOfflinePath 且先清 dryrun 目录不碰真库。
+        def slow_runner(op, img, name, entry, mount_dir, save, *, online=False, dryrun=False, timeout=300):
+            return {'database': name, 'current_version': 2, 'target_version': 2, 'steps': [{**s, 'state': 'completed'} for s in entry['steps']], 'ddl_duration_ms': ONLINE_DDL_MAX_DURATION_MS + 500}
+
+        with patch.object(host, 'verify_images', return_value={'control': {'Id': 'sha256:img-ctrl', 'Config': {'Labels': {'vibebench.online-ddl': '1'}}}}), \
+             patch.object(host, '_run_database_migration_container', side_effect=slow_runner), \
+             patch.object(host, 'stop_database_jobs', return_value=None):
+            with self.assertRaises(FallbackToOfflinePath):
+                host.execute_online_migrations(op_obj, sel_obj, plan_obj, pending_obj, lambda: None)
+        self.assertFalse((op_dir / 'online-migration-dryrun').exists())
+
+        # 4c. 预演通过（25ms + 只增加列）后对真库在线执行成功。
+        run_calls: list[tuple[bool, Path]] = []
+
+        def fast_additive_runner(op, img, name, entry, mount_dir, save, *, online=False, dryrun=False, timeout=300):
+            run_calls.append((dryrun, mount_dir))
+            db_file = mount_dir / ('db.sqlite' if name == 'bench' else 'gateway.sqlite')
+            with sqlite3.connect(db_file) as c:
+                c.execute('ALTER TABLE items ADD COLUMN extra_tag TEXT')
+                c.execute("INSERT INTO system_schema_migrations VALUES('bench.new-col.2', 2, ?)", ('2' * 64,))
+                c.commit()
+            return {'database': name, 'current_version': 2, 'target_version': 2, 'steps': [{**s, 'state': 'completed'} for s in entry['steps']], 'ddl_duration_ms': 25}
+
+        with patch.object(host, 'verify_images', return_value={'control': {'Id': 'sha256:img-ctrl', 'Config': {'Labels': {'vibebench.online-ddl': '1'}}}}), \
+             patch.object(host, '_run_database_migration_container', side_effect=fast_additive_runner), \
+             patch.object(host, 'stop_database_jobs', return_value=None):
+            mig_summary = host.execute_online_migrations(op_obj, sel_obj, plan_obj, pending_obj, lambda: None)
+        self.assertEqual(len(run_calls), 2)
+        self.assertTrue(run_calls[0][0])
+        self.assertFalse(run_calls[1][0])
+        self.assertEqual(mig_summary['bench']['state'], 'completed')
+        self.assertEqual(mig_summary['bench']['live_ddl_duration_ms'], 25)
+        self.assertFalse((op_dir / 'online-migration-dryrun').exists())
+
+        # 4d. P1-05：FallbackToOfflinePath 时若清理热备后空间仍不足，直接 abort 保持在线且不调用 block()/cancel_inference()。
+        base_sp, engine_sp, stub_sp = self._new_updater_base(local_account_id=0, fallback_after_backup=True)
+        cleaned_backups: list[bool] = []
+        with patch.object(stub_sp, 'cleanup_online_migration_artifacts', side_effect=lambda op, include_backup=False: cleaned_backups.append(include_backup), create=True), \
+             patch.object(stub_sp, 'offline_snapshot_space_ok', return_value=(False, '可用空间不足'), create=True), \
+             patch.object(stub_sp, 'block', wraps=stub_sp.block) as spy_block, \
+             patch.object(stub_sp, 'cancel_inference', wraps=stub_sp.cancel_inference) as spy_cancel:
+            sub_sp = engine_sp.submit('install', base_sp.request())
+            res_sp = self._wait_terminal(engine_sp, sub_sp['operation_id'])
+        self.assertEqual(res_sp['phase'], 'failed')
+        self.assertEqual(cleaned_backups, [True])
+        self.assertIn('空间预检未通过', res_sp.get('error') or '')
+        self.assertEqual(spy_block.call_count, 0)
+        self.assertEqual(spy_cancel.call_count, 0)
+
+    def test_p1_06_commit_crash_between_operation_and_state_reconciles_current_and_rollout(self) -> None:
+        """P1-06 回归：operation.json 已落盘 release_started=True 但 state.json 尚未落盘前崩溃，重启前向恢复必须幂等补齐 current/history/rollout。"""
+        base, engine, stub = self._new_updater_base(local_account_id=0)
+        req = base.request()
+        op_id = req['operation_id']
+        original_release = engine.state['current']['release']['release']
+        # 正常执行到提交点后强制模拟“operation.json 有 release_started=True，而 state.json 仍停留在旧版本”的双写崩溃态。
+        base_f, engine_f, stub_f = self._new_updater_base(local_account_id=0, fail_at='after_release_switch')
+        sub = engine_f.submit('install', base_f.request())
+        res = self._wait_terminal(engine_f, sub['operation_id'])
+        self.assertEqual(res['phase'], 'reconcile')
+        # 人工把 state.json 回退至旧版（模拟 operation.json 先写成功、state.json 未写入即崩溃）。
+        stored_op = engine_f._operation(sub['operation_id'])
+        engine_f.state['current'] = stored_op['original']
+        engine_f.state['history'] = []
+        engine_f.state['account_rollout_operation'] = None
+        engine_f.state['active_operation'] = sub['operation_id']
+        engine_f._persist()
+
+        # 启动新引擎执行恢复，验证前向收口并补齐 state['current'] / history / account_rollout_operation。
+        stub_f.fail_at = None
+        with patch.object(stub_f, 'reconcile_bluegreen_commit', return_value=('blue', 'green'), create=True):
+            restarted = SystemUpdater(base_f.policy, backend=stub_f)
+            restarted.resume()
+            self.assertIsNotNone(restarted.worker)
+            restarted.worker.join(10)
+            recovered = restarted.operation(sub['operation_id'])
+        self.assertEqual(recovered['phase'], 'succeeded')
+        self.assertEqual(restarted.state['current']['release']['release'], stored_op['selected']['release']['release'])
+        self.assertEqual(restarted.state['account_rollout_operation'], sub['operation_id'])
+        self.assertEqual(restarted.state['history'][0]['release']['release'], original_release)
+        # 2. P1-07：第二次双写中断（operation.json 已写 succeeded 且 release_started=True，但 state.json 仍停旧版），
+        # resume() 命中 DONE 分支时也必须先幂等补齐 state.json 再释放 active_operation。
+        restarted.state['current'] = stored_op['original']
+        restarted.state['history'] = []
+        restarted.state['account_rollout_operation'] = None
+        restarted.state['active_operation'] = sub['operation_id']
+        restarted._persist()
+        restarted2 = SystemUpdater(base_f.policy, backend=stub_f)
+        restarted2.resume()
+        self.assertIsNone(restarted2.state.get('active_operation'))
+        self.assertEqual(restarted2.state['current']['release']['release'], stored_op['selected']['release']['release'])
+        self.assertEqual(restarted2.state['account_rollout_operation'], sub['operation_id'])
+        self.assertEqual(restarted2.state['history'][0]['release']['release'], original_release)
+        if restarted2.blue_drain_worker:
+            restarted2.blue_drain_worker.join(5)
+
+    def test_redteam_r1_ledger_probe_abort_static_space_lease_order_agy_identity_and_cleanup_reconcile(self) -> None:
+        """第一轮红队全收口回归：P1-02 台账探针 abort、P1-03 静态离线空间预检、P1-04 续租先于刷新、P1-05 AGY 首启摘要兼容、P1-06 清理失败进 reconcile。"""
+        # 1. P1-02：SQLite 临时锁冲突返回 abort，真正缺迁移台账表才返回 offline。
+        step1_b = {'id': 'bench.baseline.1', 'version': 1, 'predecessor': 0, 'checksum': '1' * 64, 'engine': 'sqlite', 'kind': 'schema', 'rollback_mode': 'compatible'}
+        step1_g = {'id': 'gateway.baseline.1', 'version': 1, 'predecessor': 0, 'checksum': '3' * 64, 'engine': 'sqlite', 'kind': 'schema', 'rollback_mode': 'compatible'}
+        compat = {'bench': {'contract': 'a' * 64, 'rollback_compatible': ['a' * 64]}, 'gateway': {'contract': 'c' * 64, 'rollback_compatible': ['c' * 64]}}
+        op_meta = {'action': 'install', 'original': {'release': {'schema_version': 2, 'data_compatibility': compat}}}
+        sel_meta = {'release': {'schema_version': 2, 'data_compatibility': compat}}
+        plan_obj = {'schema_version': 1, 'databases': {'bench': {'version': 1, 'contract': 'a' * 64, 'steps': [step1_b]}, 'gateway': {'version': 1, 'contract': 'c' * 64, 'steps': [step1_g]}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'bench').mkdir()
+            (root / 'gateway').mkdir()
+            # 无台账表的旧库 → 明确 offline。
+            with sqlite3.connect(root / 'bench/db.sqlite') as c:
+                c.execute('CREATE TABLE accounts(id INTEGER PRIMARY KEY)')
+            with sqlite3.connect(root / 'gateway/gateway.sqlite') as c:
+                c.execute('CREATE TABLE accounts(id INTEGER PRIMARY KEY)')
+            self.assertEqual(inspect_bluegreen_migrations(root, op_meta, sel_meta, plan_obj)['mode'], 'offline')
+            # SQLite 临时锁冲突 → 必须返回 abort（绝不误踢去离线停服）。
+            with patch('system_update_bluegreen.sqlite3.connect', side_effect=sqlite3.OperationalError('database is locked')):
+                locked_check = inspect_bluegreen_migrations(root, op_meta, sel_meta, plan_obj)
+            self.assertEqual(locked_check['mode'], 'abort')
+
+        # 2. P1-03：静态判定 decision='offline'（已处于蓝绿槽）也必须先验离线快照空间；空间不足时直接 abort 零停服，且 sqlite3.Error 不漏抛。
+        base_s, engine_s, stub_s = self._new_updater_base(local_account_id=0)
+        stub_s.cutover_verdict = {'decision': 'offline', 'source_slot': 'blue', 'reason': 'kind=data 需离线迁移'}
+        with patch.object(stub_s, 'offline_snapshot_space_ok', return_value=(False, '数据库快照空间不足'), create=True), \
+             patch.object(stub_s, 'block', wraps=stub_s.block) as spy_block, \
+             patch.object(stub_s, 'cancel_inference', wraps=stub_s.cancel_inference) as spy_cancel:
+            sub_s = engine_s.submit('install', base_s.request())
+            res_s = self._wait_terminal(engine_s, sub_s['operation_id'])
+        self.assertEqual(res_s['phase'], 'failed')
+        self.assertIn('空间预检未通过', res_s.get('error') or '')
+        self.assertEqual(spy_block.call_count, 0)
+        self.assertEqual(spy_cancel.call_count, 0)
+
+        base_h = updater_tests.SystemUpdaterTests()
+        base_h.setUp()
+        self.addCleanup(base_h.doCleanups)
+        host = HostDeployment(base_h.policy)
+        with patch('system_update_host.check_snapshot_space', side_effect=sqlite3.OperationalError('locked')):
+            ok_sp, err_sp = host.offline_snapshot_space_ok({'operation_id': str(uuid.uuid4())})
+        self.assertFalse(ok_sp)
+        self.assertIn('locked', err_sp or '')
+
+        # 3. P1-04：Step 2.5 静止确认后必须先续租 15s slot-drain，再调用 refresh_bluegreen_environments，并紧接着复核编排静止。
+        base_l, engine_l, stub_l = self._new_updater_base(local_account_id=0)
+        order_log: list[str] = []
+        orig_slot_req = stub_l.slot_request
+
+        def tracking_slot_req(slot, service, path, body=None, timeout=15.0):
+            if slot == 'blue' and service == 'orchestrator' and path == '/internal/slot-drain':
+                order_log.append(f"drain:{(body or {}).get('drain_hold_ms')}")
+            elif slot == 'blue' and service == 'orchestrator' and path == '/internal/standby/ready':
+                order_log.append('quiesce_check')
+            return orig_slot_req(slot, service, path, body=body, timeout=timeout)
+
+        def tracking_refresh(op):
+            order_log.append('refresh_envs')
+            return []
+
+        with patch.object(stub_l, 'slot_request', side_effect=tracking_slot_req), \
+             patch.object(stub_l, 'refresh_bluegreen_environments', side_effect=tracking_refresh, create=True):
+            sub_l = engine_l.submit('install', base_l.request())
+            res_l = self._wait_terminal(engine_l, sub_l['operation_id'])
+        self.assertEqual(res_l['phase'], 'succeeded')
+        if engine_l.blue_drain_worker:
+            engine_l.blue_drain_worker.join(5)
+        refresh_idx = order_log.index('refresh_envs')
+        # 刷新前已有第二次 15000ms 续租，且刷新后紧接一次 quiesce_check 复核。
+        self.assertEqual(order_log[:refresh_idx].count('drain:15000'), 2)
+        self.assertEqual(order_log[refresh_idx + 1], 'quiesce_check')
+
+        # 4. P1-05：真实 HostDeployment.metadata() 剥离 AGY 首启标记 agy_initial_preparation_pending，真实身份字段改动仍触发拦截。
+        bench_db = host.data / 'bench/db.sqlite'
+        gw_db = host.data / 'gateway/gateway.sqlite'
+        bench_db.parent.mkdir(parents=True, exist_ok=True)
+        gw_db.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(bench_db) as c:
+            c.execute('CREATE TABLE account_environments (environment_id TEXT PRIMARY KEY, name TEXT, account_id INTEGER, fingerprint_json TEXT)')
+            c.execute('CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT, profile_path TEXT, cc2api_account_id INTEGER)')
+            c.execute('CREATE TABLE account_credential_ownerships (account_id INTEGER PRIMARY KEY, record_json TEXT)')
+            c.execute('CREATE TABLE local_credential_authorizations (account_id INTEGER PRIMARY KEY, record_json TEXT)')
+            c.execute(
+                "INSERT INTO account_environments VALUES('env-agy-1', 'agy:27', NULL, ?)",
+                (json.dumps({'platform': 'antigravity', 'gateway_account_id': 27, 'agy_initial_preparation_pending': True}),),
+            )
+            c.commit()
+        with sqlite3.connect(gw_db) as c:
+            c.execute('CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT, device_id TEXT, account_uuid TEXT, organization_uuid TEXT, canonical_env TEXT)')
+            c.execute('CREATE TABLE oauth_account_ownerships (account_id INTEGER PRIMARY KEY, record_json TEXT)')
+            c.commit()
+        meta_before = host.metadata()
+        # 模拟 agy-environment-preparation 完成首次自动唤醒，移除 agy_initial_preparation_pending。
+        with sqlite3.connect(bench_db) as c:
+            c.execute(
+                "UPDATE account_environments SET fingerprint_json=? WHERE environment_id='env-agy-1'",
+                (json.dumps({'gateway_account_id': 27, 'platform': 'antigravity'}),),
+            )
+            c.commit()
+        meta_after_wake = host.metadata()
+        self.assertEqual(meta_before['identity_sha256'], meta_after_wake['identity_sha256'])
+        # 改动受保护身份字段（如 gateway_account_id）仍必须改变摘要。
+        with sqlite3.connect(bench_db) as c:
+            c.execute(
+                "UPDATE account_environments SET fingerprint_json=? WHERE environment_id='env-agy-1'",
+                (json.dumps({'gateway_account_id': 99, 'platform': 'antigravity'}),),
+            )
+            c.commit()
+        meta_tampered = host.metadata()
+        self.assertNotEqual(meta_before['identity_sha256'], meta_tampered['identity_sha256'])
+
+        # 5. P1-06：在线迁移容器清理失败绝不吞错释放 active_operation，必须落入 reconcile 等待对账。
+        base_c, engine_c, stub_c = self._new_updater_base(local_account_id=0, fallback_after_backup=True)
+        with patch.object(stub_c, 'cleanup_online_migration_artifacts', side_effect=RuntimeError('docker daemon unavailable'), create=True):
+            sub_c = engine_c.submit('install', base_c.request())
+            res_c = self._wait_terminal(engine_c, sub_c['operation_id'])
+        self.assertEqual(res_c['phase'], 'reconcile')
+        self.assertEqual(engine_c.state.get('active_operation'), sub_c['operation_id'])
+
+        # 6. P1-04 残留回归：Step 2.6 与 hold 内排空两段各自未超预算，但累计超过原编排 15s 租期时必须在提交前安全回退。
+        base_cum, engine_cum, stub_cum = self._new_updater_base(local_account_id=0)
+        orig_verify_cum = stub_cum.verify_slot_health
+        orig_ingress_cum = stub_cum.ingress_request
+
+        def verify_near_limit(slot, operation, selected, plan=None):
+            time.sleep(0.11)
+            return orig_verify_cum(slot, operation, selected, plan)
+
+        def hold_near_limit(path, body=None, timeout=10.0):
+            if path == '/_ingress/hold':
+                time.sleep(0.08)
+            return orig_ingress_cum(path, body=body, timeout=timeout)
+
+        with patch.object(stub_cum, 'verify_slot_health', side_effect=verify_near_limit), \
+             patch.object(stub_cum, 'ingress_request', side_effect=hold_near_limit), \
+             patch.object(system_updater_mod, 'BLUE_ORCH_QUIESCE_HOLD_MS', 150), \
+             patch.object(system_updater_mod, 'BLUE_ORCH_PRE_HOLD_VERIFY_BUDGET_SECONDS', 0.14), \
+             patch.object(system_updater_mod, 'BLUE_CUTOVER_PRE_COMMIT_BUDGET_SECONDS', 0.12):
+            sub_cum = engine_cum.submit('install', base_cum.request())
+            res_cum = self._wait_terminal(engine_cum, sub_cum['operation_id'])
+        self.assertEqual(res_cum['phase'], 'failed')
+        self.assertFalse(stub_cum.env_committed)
+        self.assertIn('静止租期在进入暂存收紧前已到期', res_cum.get('error') or '')
+        self.assertIn(('ingress_request', '/_ingress/abort-hold', {}), stub_cum.events)
+        self.assertIn(('slot_request', 'blue', 'gateway', '/admin/runtime/system-update/slot-resume', {}), stub_cum.events)
+        self.assertIn(('slot_request', 'blue', 'orchestrator', '/internal/slot-resume', {}), stub_cum.events)
 
 
 if __name__ == '__main__':

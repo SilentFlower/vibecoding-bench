@@ -249,19 +249,13 @@ def _snapshot_database(data: Path, folder: Path, name: str, relative: str, froze
     return entry, identity
 
 
-def create_snapshot(data: Path, folder: Path, deployment: str, operation: dict, *, frozen_sources: dict | None = None) -> dict:
-    """在写入者停止后保存两个数据库及 WAL 已提交事务。
+def check_snapshot_space(data: Path, folder: Path) -> None:
+    """按离线双库快照与恢复合同预检数据卷及快照卷的可用磁盘空间。
 
     :param data: 固定部署数据根。
-    :param folder: 本次操作的私有快照目录。
-    :param deployment: 固定部署标识。
-    :param operation: 持久操作；调用方持有维护门禁和存储锁。
-    :param frozen_sources: 已确认没有外部写入者时，接收本次通过字节复制核验的真实库身份。
-    :return: 完整快照清单；空间或任一校验失败明确抛错。
+    :param folder: 本次操作的快照目标目录（其父目录须存在）。
+    :return: None；空间不足时抛出 ValueError。
     """
-    binding = _binding(deployment, operation)
-    if (folder / 'manifest.json').exists():
-        return verify_snapshot(folder, deployment, operation)
     size = 0
     for relative in DATABASES.values():
         source = data / relative
@@ -277,6 +271,22 @@ def create_snapshot(data: Path, folder: Path, deployment: str, operation: dict, 
     snapshot_required = size + wal_size + 64 * 1024 ** 2
     if shutil.disk_usage(folder.parent).free < snapshot_required:
         raise ValueError(f'数据库快照所在文件系统空间不足，至少需要 {snapshot_required} 字节')
+
+
+def create_snapshot(data: Path, folder: Path, deployment: str, operation: dict, *, frozen_sources: dict | None = None) -> dict:
+    """在写入者停止后保存两个数据库及 WAL 已提交事务。
+
+    :param data: 固定部署数据根。
+    :param folder: 本次操作的私有快照目录。
+    :param deployment: 固定部署标识。
+    :param operation: 持久操作；调用方持有维护门禁和存储锁。
+    :param frozen_sources: 已确认没有外部写入者时，接收本次通过字节复制核验的真实库身份。
+    :return: 完整快照清单；空间或任一校验失败明确抛错。
+    """
+    binding = _binding(deployment, operation)
+    if (folder / 'manifest.json').exists():
+        return verify_snapshot(folder, deployment, operation)
+    check_snapshot_space(data, folder)
     folder.mkdir(mode=0o700, exist_ok=True)
     descriptor = directory_fd(folder)
     try:

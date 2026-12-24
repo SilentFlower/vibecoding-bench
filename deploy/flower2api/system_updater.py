@@ -35,7 +35,7 @@ from storage_maintenance import acquire_storage_lock
 from system_update_contract import (DEPLOYMENT_RE, DOWNLOAD_ROOT, INDEX_LIMIT, MANIFEST_LIMIT,
     RELEASE_RE, REPOSITORY, ROLES, SHA_RE, TERMINAL, compatible_data, compatible_scratchpad, fetch_bytes, fetch_repository_file, safe_read, strict_json,
     utc_now, validate_index, validate_operation, validate_release, verify_signed, validate_migration_plan, validate_migration_evidence)
-from system_update_host import ControlHealthTimeout, HostDeployment
+from system_update_host import ControlHealthTimeout, HostDeployment, MigrationCleanupError
 from system_update_image_records import (CONFIG_SHA, IMAGE_RETAINED_RETRY_SECONDS, IMAGE_RETENTION_PATH,
     IMAGE_WRITE_RETRY_SECONDS, NODE_KEY, PAGE_SIZE, canonical_uuid, image_record, image_retention_lock,
     image_write_grace, protection_keys)
@@ -989,10 +989,67 @@ class SystemUpdater:
             self.blue_drain_worker = threading.Thread(target=run, daemon=True, name='v3-update-blue-drain')
             self.blue_drain_worker.start()
 
-    def _try_execute_bluegreen(self, operation: dict, selected: dict, inherited_kernel: dict | None) -> bool:
-        """在满足零迁移蓝绿全部前置条件时执行路径 1（无停服蓝绿切流）。
+    def _allow_offline_fallback(self, operation: dict, reason: str, *, require_space_check: bool) -> bool:
+        """统一收口蓝绿转离线出口：蓝绿部署降级前先预检离线快照空间，空间不足直接中止保持在线。
 
-        不满足条件或在线热备后检测到迁移台账漂移时返回 False，交由调用方无缝转入路径 2（既有离线路径）。
+        :param operation: 当前更新操作记录。
+        :param reason: 本次降级离线的中文原因。
+        :param require_space_check: 已处于蓝绿拓扑时为 True，防止先停服砍流才发现空间不足失败。
+        :return: True 表示允许进入离线路径；False 表示已直接 `failed` 安全中止并保持原槽在线。
+        """
+        if require_space_check:
+            space_fn = getattr(self.backend, 'offline_snapshot_space_ok', None)
+            if callable(space_fn):
+                space_ok, space_reason = space_fn(operation)
+                if not space_ok:
+                    abort_msg = f'需要转入离线迁移（{reason}），但离线快照空间预检未通过（{space_reason}），已安全中止并保持原槽在线'
+                    _LOG.warning('蓝绿降级离线前空间预检失败，安全中止保持在线 op=%s reason=%s',
+                        operation['operation_id'], abort_msg)
+                    self._finish(operation, 'failed', error=abort_msg[:300])
+                    return False
+        operation['bluegreen_fallback_reason'] = str(reason)[:300]
+        _LOG.info('安装操作按预期转入离线迁移路径 op=%s reason=%s', operation['operation_id'], operation['bluegreen_fallback_reason'])
+        self._record(operation)
+        return True
+
+    def _reconcile_committed_bluegreen_state(self, operation: dict, reopened: str) -> dict:
+        """在 `_retention_change()` 锁内幂等补齐已提交蓝绿操作的 `current`/`history`/`account_rollout_operation`。
+
+        修复 `operation.json` 与 `state.json` 双写间隔单次或连续中断导致安装状态失同步的问题。
+        :param operation: 已持久 `release_started=True` 的蓝绿操作记录。
+        :param reopened: 对外恢复接单时间戳。
+        :return: 合并了最新已提交 `selected` 的操作副本。
+        """
+        snapshot_op = copy.deepcopy(operation)
+        committed_selected = copy.deepcopy(snapshot_op['selected'])
+        if not committed_selected.get('installed_at'):
+            committed_selected['installed_at'] = reopened
+        if snapshot_op.get('after'):
+            committed_selected['data_versions'] = snapshot_op['after']
+        if (self.state['current'].get('release') != committed_selected['release']
+                or self.state['current'].get('selection') != committed_selected['selection']):
+            original_rel = snapshot_op['original']['release']['release']
+            target_rel = committed_selected['release']['release']
+            self.state['history'] = [
+                snapshot_op['original'],
+                *[
+                    item for item in self.state['history']
+                    if item['release']['release'] not in (target_rel, original_rel)
+                ],
+            ][:64]
+            self.state['current'] = committed_selected
+        if self.state.get('account_rollout_operation') != operation['operation_id']:
+            if 'previous_rollout' not in snapshot_op:
+                snapshot_op['previous_rollout'] = self.state.get('account_rollout_operation')
+            self.state['account_rollout_operation'] = operation['operation_id']
+        snapshot_op['selected'] = committed_selected
+        return snapshot_op
+
+    def _try_execute_bluegreen(self, operation: dict, selected: dict, inherited_kernel: dict | None) -> bool:
+        """按三态准入结果执行路径 1（无停服蓝绿热切，含智能在线轻量 DDL）、合法离线降级或安全中止保持在线。
+
+        仅结构性非蓝绿或经判定不适合在线的 DDL 迁移才返回 False 转入路径 2（离线迁移路径）；
+        蓝绿部署遇运行期阻断、探针异常或非法决策时一律安全中止并保持原槽 100% 在线（返回 True）。
         :param operation: 当前更新操作记录。
         :param selected: 目标安装选择。
         :param inherited_kernel: 遗留待激活 V2 内核（如有）。
@@ -1009,13 +1066,38 @@ class SystemUpdater:
             else None
         )
         verdict = can_fn(operation, selected, plan)
-        if not isinstance(verdict, tuple) or len(verdict) != 2:
+        if not isinstance(verdict, dict) or verdict.get('decision') not in ('bluegreen', 'offline', 'abort'):
+            _LOG.warning('蓝绿准入返回无效决策，已安全中止并保持原服务在线 verdict=%r', verdict)
+            self._finish(operation, 'failed', error='蓝绿准入判定返回无效结果，已安全中止并保持原服务在线')
+            return True
+        decision = verdict['decision']
+        if decision == 'offline':
+            reason = str(verdict.get('reason') or '转入离线迁移路径')[:300]
+            if not self._allow_offline_fallback(
+                operation, reason, require_space_check=verdict.get('source_slot') in ('blue', 'green')
+            ):
+                return True
             return False
-        eligible, source_slot = verdict
-        if eligible is not True or source_slot not in ('blue', 'green'):
-            return False
+        if decision == 'abort':
+            reason = str(verdict.get('reason') or '蓝绿切流前校验未通过，原槽保持在线')[:300]
+            _LOG.warning('蓝绿切流已安全中止并保持原槽在线 op=%s reason=%s', operation['operation_id'], reason)
+            self._finish(operation, 'failed', error=reason)
+            return True
+        source_slot = verdict.get('source_slot')
+        if source_slot not in ('blue', 'green'):
+            _LOG.warning('蓝绿准入缺少有效活跃槽位，已安全中止保持在线 slot=%r', source_slot)
+            self._finish(operation, 'failed', error='蓝绿准入缺少有效活跃槽位，已安全中止并保持原槽在线')
+            return True
         target_slot = opposite_slot(source_slot)
-        operation['bluegreen'] = {'source_slot': source_slot, 'target_slot': target_slot, 'phase': 'online_backup'}
+        migration_mode = str(verdict.get('migration_mode') or 'zero')
+        pending_migrations = verdict.get('pending_migrations') or {'bench': [], 'gateway': []}
+        operation['bluegreen'] = {
+            'source_slot': source_slot,
+            'target_slot': target_slot,
+            'phase': 'online_backup',
+            'migration_mode': migration_mode,
+            'decision_reason': str(verdict.get('reason') or '')[:300],
+        }
         nodes = operation['before'].get('nodes', [])
         if nodes:
             operation['cluster_nodes'] = {'phase': 'background', 'nodes': [
@@ -1023,20 +1105,74 @@ class SystemUpdater:
         self._record(operation)
 
         # 1. 在线 WAL 备份（蓝组全程 100% 在线），落盘独立 online-backup 目录不碰 database-snapshot。
+        # 1.5 若存在待执行轻量兼容 DDL，在 online-backup 临时副本预演（写锁耗时 + 只增结构校验）通过后再对真库在线执行。
         try:
             self._phase(operation, 'snapshotting')
             backup = self.backend.online_backup_databases(operation)
             operation['online_backup'] = {'state': 'verified', 'completed_at': backup['completed_at']}
             self._record(operation)
             backup_dir = self.root / 'operations' / operation['operation_id'] / 'online-backup'
-            if not self.backend.zero_ddl_migrations_ok(operation, selected, plan, database_dir=backup_dir):
-                raise FallbackToOfflinePath('在线热备期间数据库迁移台账变化，转入离线迁移路径')
-        except FallbackToOfflinePath:
+            inspect_fn = getattr(self.backend, 'inspect_online_migrations', None)
+            if callable(inspect_fn):
+                backup_check = inspect_fn(operation, selected, plan, database_dir=backup_dir)
+            else:
+                zero_ok = self.backend.zero_ddl_migrations_ok(operation, selected, plan, database_dir=backup_dir)
+                backup_check = (
+                    {'mode': 'zero', 'reason': '零迁移复核通过', 'pending': {'bench': [], 'gateway': []}}
+                    if zero_ok
+                    else {'mode': 'offline', 'reason': '在线热备期间数据库迁移台账变化，转入离线迁移路径', 'pending': {'bench': [], 'gateway': []}}
+                )
+            if backup_check['mode'] == 'abort':
+                raise ValueError(backup_check.get('reason') or '在线热备迁移台账探针异常，原槽保持在线')
+            if backup_check['mode'] == 'offline':
+                raise FallbackToOfflinePath(backup_check.get('reason') or '在线热备期间数据库迁移台账变化，转入离线迁移路径')
+            if backup_check['mode'] == 'online_candidate':
+                operation['bluegreen']['phase'] = 'online_migrating'
+                self._phase(operation, 'migrating')
+                execute_fn = getattr(self.backend, 'execute_online_migrations', None)
+                if not callable(execute_fn):
+                    raise FallbackToOfflinePath('当前后端不支持在线 DDL 执行，转入离线迁移路径')
+                execute_fn(
+                    operation,
+                    selected,
+                    plan,
+                    backup_check.get('pending') or pending_migrations,
+                    lambda: self._record(operation),
+                )
+        except FallbackToOfflinePath as fallback_error:
+            # 降级离线前先确认迁移容器收口并释放本次临时预演与在线热备目录；
+            # 若容器收口未确认，保留操作归属进入 reconcile，严禁放任孤儿迁移容器或降级停服。
+            cleanup_fn = getattr(self.backend, 'cleanup_online_migration_artifacts', None)
+            if callable(cleanup_fn):
+                try:
+                    cleanup_fn(operation, include_backup=True)
+                except Exception as cleanup_error:
+                    _LOG.warning('降级离线前迁移容器收口失败，转入 reconcile op=%s error_type=%s',
+                        operation['operation_id'], type(cleanup_error).__name__)
+                    self._phase(operation, 'reconcile', error='在线迁移容器收口未确认，保留操作归属待对账')
+                    return True
             operation.pop('bluegreen', None)
-            self._record(operation)
+            operation.pop('online_backup', None)
+            operation.pop('online_migrations', None)
+            if not self._allow_offline_fallback(operation, str(fallback_error), require_space_check=True):
+                return True
             return False
+        except MigrationCleanupError as error:
+            _LOG.warning('在线迁移容器未能确认收口，保留操作归属进入 reconcile op=%s reason=%s',
+                operation['operation_id'], error)
+            self._phase(operation, 'reconcile', error=str(error)[:300])
+            return True
         except Exception as error:
-            reason = str(error) if isinstance(error, (ValueError, TimeoutError)) else '在线热备失败，蓝组保持在线运行'
+            cleanup_fn = getattr(self.backend, 'cleanup_online_migration_artifacts', None)
+            if callable(cleanup_fn):
+                try:
+                    cleanup_fn(operation, include_backup=False)
+                except Exception as cleanup_error:
+                    _LOG.warning('在线迁移失败后容器收口异常，保留操作归属进入 reconcile op=%s error_type=%s',
+                        operation['operation_id'], type(cleanup_error).__name__)
+                    self._phase(operation, 'reconcile', error='在线迁移容器收口未确认，保留操作归属待对账')
+                    return True
+            reason = str(error) if isinstance(error, (ValueError, TimeoutError)) else '在线热备或在线迁移失败，原槽保持在线运行'
             self._finish(operation, 'failed', error=reason[:300])
             return True
 
@@ -1113,15 +1249,25 @@ class SystemUpdater:
             except RuntimeError as error:
                 raise TimeoutError(f'原槽位编排在切流前未能收口（{error}），蓝组保持在线运行，请稍后重试') from error
 
-            # 2.6 在原网关持续正常接流（零入口暂存）期间完成目标槽 serving 激活、健康验收与滚动计划落盘：
-            # 此时原编排已确认静止，先刷新原编排 15s 短租期以覆盖十余次 docker inspect 与只读 SQLite 校验，
-            # 把真正的 /_ingress/hold 窗口压缩到亚秒级；任一步失败均零流量扰动直接回退。
+            # 2.6 在原网关持续正常接流（零入口暂存）期间完成环境快照刷新、目标槽 serving 激活、健康验收与滚动计划落盘：
+            # 先立刻续租原编排 15s 短租期并纳入 13.0s 预算，再采集新鲜环境快照并复核编排仍静止，
+            # 杜绝 10s 静止等待 + 环境重读跨过 15s 租期空窗导致原编排恢复调度。
             self._phase(operation, 'verifying')
             orch_verify_started = time.monotonic()
             self.backend.slot_request(
                 source_slot, 'orchestrator', '/internal/slot-drain',
                 {'drain_hold_ms': BLUE_ORCH_QUIESCE_HOLD_MS, 'persistent': False},
             )
+            refresh_envs = getattr(self.backend, 'refresh_bluegreen_environments', None)
+            if callable(refresh_envs):
+                fresh_environments = refresh_envs(operation)
+                if isinstance(fresh_environments, list):
+                    operation['before']['environments'] = fresh_environments
+                    self._record(operation)
+                try:
+                    self._wait_source_orchestrator_quiesced(source_slot, timeout=1.0)
+                except RuntimeError as error:
+                    raise TimeoutError(f'刷新环境后复核原编排静止失败（{error}），原槽保持在线运行，请稍后重试') from error
             self.backend.slot_request(target_slot, 'gateway', '/internal/standby/activate-serving', {})
             self.backend.slot_request(target_slot, 'orchestrator', '/internal/standby/activate-serving', {})
             self.backend.verify_slot_health(target_slot, operation, selected, plan)
@@ -1139,11 +1285,22 @@ class SystemUpdater:
                 source_slot, 'gateway', '/admin/runtime/system-update/slot-drain',
                 {'drain_hold_ms': DEFAULT_BLUE_DRAIN_HOLD_MS, 'persistent': False},
             )
-            # 同步将原编排短租期收口至 4000ms（严格短于 5000ms hold），维持崩溃自愈先恢复蓝组再放行暂存的不变量。
-            self.backend.slot_request(
+            # 同步将原编排短租期收口至 4000ms（严格短于 5000ms hold），维持崩溃自愈先恢复蓝组再放行暂存的不变量；
+            # 同时复核自 orch_verify_started 起的累计耗时未超 15s 原租期且回执确认零控制活动，杜绝空窗重新接活。
+            orch_drain_reply = self.backend.slot_request(
                 source_slot, 'orchestrator', '/internal/slot-drain',
                 {'drain_hold_ms': DEFAULT_BLUE_DRAIN_HOLD_MS, 'persistent': False},
             )
+            if time.monotonic() - orch_verify_started >= (BLUE_ORCH_QUIESCE_HOLD_MS / 1000.0):
+                raise TimeoutError('原编排静止租期在进入暂存收紧前已到期，已自动回退蓝组，请稍后重试')
+            if isinstance(orch_drain_reply, dict):
+                raw_acts = orch_drain_reply.get('activities') if 'activities' in orch_drain_reply else ()
+                non_stream_acts = (
+                    [a for a in raw_acts if not (isinstance(a, str) and a.startswith('job:node-stream:'))]
+                    if isinstance(raw_acts, (list, tuple)) else ['<invalid>']
+                )
+                if int(orch_drain_reply.get('control_active') or 0) > 0 or non_stream_acts:
+                    raise TimeoutError('原编排在暂存收紧前出现新控制活动，已自动回退蓝组，请稍后重试')
             if time.monotonic() - hold_started >= BLUE_CUTOVER_PRE_COMMIT_BUDGET_SECONDS:
                 raise TimeoutError('切流前校验耗时超过蓝组短租期安全预算，已自动回退蓝组，请稍后重试')
             if kernel and 'applied' not in kernel and not operation['account_rollout']:
@@ -1980,14 +2137,15 @@ class SystemUpdater:
                 source_slot = bg.get('source_slot')
                 target_slot = bg.get('target_slot')
                 if operation.get('release_started') is True:
-                    # 蓝绿已跨过不可逆提交点：沿持久槽位记录做幂等前向收口（绝不回滚或调离线门禁）。
+                    # 蓝绿已跨过不可逆提交点：沿持久槽位记录做幂等前向收口（绝不回滚或调离线门禁），
+                    # 同时幂等补齐 state.current / history / account_rollout_operation，修复双写间隔崩溃失同步。
                     reconcile_fn = getattr(self.backend, 'reconcile_bluegreen_commit', None)
                     if not callable(reconcile_fn):
                         raise RuntimeError('当前后端不支持蓝绿前向对账')
                     source_slot, target_slot = reconcile_fn(operation, operation['selected'])
                     reopened = operation.get('admission_reopened_at') or utc_now()
                     with self._retention_change():
-                        snapshot_op = copy.deepcopy(operation)
+                        snapshot_op = self._reconcile_committed_bluegreen_state(operation, reopened)
                         snapshot_op['bluegreen']['phase'] = 'draining_old'
                         snapshot_op.update(
                             phase='succeeded',
@@ -2004,7 +2162,11 @@ class SystemUpdater:
                     self._start_blue_drain(source_slot, target_slot)
                     self._start_post_install_cleanup()
                     return
-                # 蓝绿切前中断：销毁待机绿槽、恢复蓝槽接单、撤回暂存并收敛防火墙，不触碰离线门禁或快照恢复。
+                # 蓝绿切前中断：先严格确认可能遗留的在线迁移/预演容器收口并删预演目录（失败留 reconcile 不静默放行），
+                # 再销毁待机槽、恢复原槽接单与收敛防火墙，严禁覆写真库或调用离线快照恢复。
+                cleanup_fn = getattr(self.backend, 'cleanup_online_migration_artifacts', None)
+                if callable(cleanup_fn):
+                    cleanup_fn(operation, include_backup=False)
                 if target_slot in ('blue', 'green'):
                     try:
                         self.backend.destroy_slot(target_slot, graceful_seconds=5)
@@ -2097,6 +2259,15 @@ class SystemUpdater:
             else:
                 operation = self._operation(identifier)
                 if operation['phase'] in DONE:
+                    if (operation['phase'] == 'succeeded'
+                            and operation.get('bluegreen')
+                            and operation.get('release_started') is True):
+                        # P1-07：若前向恢复在写入 operation.json(succeeded) 与 state.json 之间再次中断，
+                        # 必须在释放 active_operation 前幂等补齐 current/history/account_rollout_operation。
+                        reopened = operation.get('admission_reopened_at') or utc_now()
+                        self._reconcile_committed_bluegreen_state(operation, reopened)
+                        if not self.state.get('pending_cleanup_operation'):
+                            self.state['pending_cleanup_operation'] = identifier
                     self.state['active_operation'] = None
                     self._persist()
                     start_cleanup = bool(self.state.get('pending_cleanup_operation'))

@@ -142,6 +142,7 @@ LABEL vibebench.product="v3" vibebench.role="control" vibebench.release=$V3_RELE
     vibebench.local-account-rollout="1" \
     vibebench.remote-node-rolling="1" \
     vibebench.control-bluegreen="1" \
+    vibebench.online-ddl="1" \
     vibebench.tui-install-handoff="1" \
     vibebench.tui-kernel-rollout="1" \
     vibebench.agy-node-sync="1" \

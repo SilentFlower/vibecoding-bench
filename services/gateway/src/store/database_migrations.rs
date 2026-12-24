@@ -1,5 +1,6 @@
 //! 数据库版本台账及离线维护入口，保持原 PostgreSQL 初始化语义。
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -367,13 +368,14 @@ async fn validate_structure(
 /// @param target 可选目标版本。
 /// @return 当前计划或台账损坏错误。
 pub async fn plan(pool: &AnyPool, target: Option<usize>) -> Result<Value, sqlx::Error> {
-    plan_database(pool, target, false).await
+    plan_database(pool, target, false, None).await
 }
 
 async fn plan_database(
     pool: &AnyPool,
     target: Option<usize>,
     verified_database: bool,
+    check_integrity_override: Option<bool>,
 ) -> Result<Value, sqlx::Error> {
     let registered = registry()?;
     let mut steps = registered["steps"].as_array().cloned().unwrap_or_default();
@@ -408,12 +410,9 @@ async fn plan_database(
             ));
         }
     }
-    validate_structure(
-        pool,
-        !rows.is_empty(),
-        !verified_database || rows.len() != target,
-    )
-    .await?;
+    let run_integrity =
+        check_integrity_override.unwrap_or(!verified_database || rows.len() != target);
+    validate_structure(pool, !rows.is_empty(), run_integrity).await?;
     if rows.len() >= 2 {
         proxy_schema::verify(pool).await?;
     }
@@ -597,7 +596,7 @@ pub(super) async fn migrate_verified_sqlite(pool: &AnyPool) -> Result<(), sqlx::
 }
 
 async fn migrate_sqlite(pool: &AnyPool, verified_database: bool) -> Result<(), sqlx::Error> {
-    apply_database(pool, &Uuid::new_v4().to_string(), None, verified_database).await?;
+    apply_database(pool, &Uuid::new_v4().to_string(), None, verified_database, false).await?;
     // 回滚后二次升级时，旧程序可能已重新写入旧后端或设置。
     let mut transaction = pool.begin().await?;
     claude_legacy_retirement::apply(&mut transaction).await?;
@@ -616,7 +615,20 @@ pub async fn apply(
     operation_id: &str,
     target: Option<usize>,
 ) -> Result<Value, sqlx::Error> {
-    apply_database(pool, operation_id, target, false).await
+    apply_database(pool, operation_id, target, false, false).await
+}
+
+/// 在线蓝绿增量迁移入口：抢占写事务避免 WAL 写锁升级冲突，跳过冗余全库完整性扫描并回报写锁耗时。
+/// @param pool 当前 SQLite 数据库池（已启用 WAL 与 15s busy_timeout）。
+/// @param operation_id 已验证的操作 UUID。
+/// @param target 可选目标版本，省略时为程序最新版本。
+/// @return 完成计划（附 `ddl_duration_ms`）或受控数据库错误。
+pub async fn apply_online(
+    pool: &AnyPool,
+    operation_id: &str,
+    target: Option<usize>,
+) -> Result<Value, sqlx::Error> {
+    apply_database(pool, operation_id, target, false, true).await
 }
 
 async fn apply_database(
@@ -624,20 +636,29 @@ async fn apply_database(
     operation_id: &str,
     target: Option<usize>,
     verified_database: bool,
+    online: bool,
 ) -> Result<Value, sqlx::Error> {
     if Uuid::parse_str(operation_id).is_err() {
         return Err(sqlx::Error::Protocol("数据库迁移操作身份无效".into()));
     }
-    let current = plan_database(pool, target, verified_database).await?;
+    let integrity_override = if online { Some(false) } else { None };
+    let mut current = plan_database(pool, target, verified_database, integrity_override).await?;
     if current["current_version"].as_u64() >= current["target_version"].as_u64() {
+        if online {
+            current["ddl_duration_ms"] = json!(0u64);
+        }
         return Ok(current);
     }
+    let mut ddl_duration_ms: u64 = 0;
     for step in current["steps"]
         .as_array()
         .ok_or_else(|| sqlx::Error::Protocol("迁移步骤缺失".into()))?
     {
         if step["state"] == "completed" {
             continue;
+        }
+        if online && step["id"] == "gateway.baseline.1" {
+            return Err(sqlx::Error::Protocol("基线表重建迁移不支持在线模式".into()));
         }
         match step["id"].as_str() {
             Some("gateway.baseline.1") => migrate_legacy(pool, "sqlite").await?,
@@ -676,8 +697,48 @@ async fn apply_database(
             ) => {}
             _ => return Err(sqlx::Error::Protocol("迁移实现尚未登记".into())),
         }
-        validate_structure(pool, true, true).await?;
+        validate_structure(pool, true, !online).await?;
+        let step_started = Instant::now();
         let mut transaction = pool.begin().await?;
+        if online {
+            // 事务首条语句即执行零影响写操作抢占 SQLite 写锁（严禁先跑 CREATE TABLE IF NOT EXISTS 建读快照），
+            // 确保 15s busy_timeout 生效而非因旧网关并发提交在升级写锁时触发 SQLITE_BUSY_SNAPSHOT。
+            // 注：在线模式已在循环前拒绝 baseline.1，system_schema_migrations 必然已存在。
+            sqlx::query("DELETE FROM system_schema_migrations WHERE 1=0")
+                .execute(&mut *transaction)
+                .await?;
+            let step_version = step["version"]
+                .as_u64()
+                .ok_or_else(|| sqlx::Error::Protocol("迁移步骤版本无效".into()))? as usize;
+            let step_id = step["id"].as_str().unwrap_or_default();
+            let step_checksum = step["checksum"].as_str().unwrap_or_default();
+            let recorded = sqlx::query(
+                "SELECT migration_id,CAST(version AS TEXT) AS version,checksum FROM system_schema_migrations ORDER BY system_schema_migrations.version",
+            )
+            .fetch_all(&mut *transaction)
+            .await?;
+            if recorded.len() >= step_version {
+                let row = &recorded[step_version - 1];
+                let existing_id: String = row.try_get("migration_id")?;
+                let existing_ver: String = row.try_get("version")?;
+                let existing_sum: String = row.try_get("checksum")?;
+                if existing_id != step_id
+                    || existing_ver != step_version.to_string()
+                    || existing_sum != step_checksum
+                {
+                    return Err(sqlx::Error::Protocol(
+                        "数据库迁移台账版本或摘要与当前程序不符".into(),
+                    ));
+                }
+                transaction.commit().await?;
+                ddl_duration_ms =
+                    ddl_duration_ms.saturating_add(step_started.elapsed().as_millis() as u64);
+                continue;
+            }
+            if recorded.len() + 1 != step_version {
+                return Err(sqlx::Error::Protocol("数据库迁移台账版本链无效".into()));
+            }
+        }
         if step["id"] == "gateway.proxies.2" {
             proxy_schema::apply(&mut transaction).await?;
             proxy_schema::verify_connection(&mut transaction).await?;
@@ -782,15 +843,25 @@ async fn apply_database(
             .bind(step["checksum"].as_str().unwrap_or_default()).bind(Utc::now().to_rfc3339()).bind(operation_id)
             .execute(&mut *transaction).await?;
         transaction.commit().await?;
+        if online {
+            ddl_duration_ms =
+                ddl_duration_ms.saturating_add(step_started.elapsed().as_millis() as u64);
+        }
     }
-    plan(pool, target).await
+    let mut finished = plan_database(pool, target, verified_database, integrity_override).await?;
+    if online {
+        finished["ddl_duration_ms"] = json!(ddl_duration_ms);
+    }
+    Ok(finished)
 }
 
 /// 在启动业务服务前处理固定维护子命令。
 /// @param arguments 包含程序名和维护参数的原始 argv。
 /// @return 安全 JSON 结果；参数或执行失败返回固定说明。
 pub async fn maintenance(arguments: &[String]) -> Result<Value, String> {
-    if arguments.len() != 7
+    let valid_len = arguments.len() == 7
+        || (arguments.len() == 8 && arguments[2] == "apply" && arguments[7] == "--online");
+    if !valid_len
         || !matches!(arguments[2].as_str(), "plan" | "apply" | "verify")
         || arguments[3] != "--operation-id"
         || arguments[5] != "--target-version"
@@ -800,6 +871,7 @@ pub async fn maintenance(arguments: &[String]) -> Result<Value, String> {
     {
         return Err("数据库维护参数无效".into());
     }
+    let online = arguments.len() == 8;
     let target = arguments[6]
         .parse::<usize>()
         .map_err(|_| "迁移目标版本无效".to_string())?;
@@ -821,7 +893,11 @@ pub async fn maintenance(arguments: &[String]) -> Result<Value, String> {
     }
     .map_err(|_| "数据库维护连接失败".to_string())?;
     let result = if write {
-        apply(&pool, &arguments[4], Some(target)).await
+        if online {
+            apply_online(&pool, &arguments[4], Some(target)).await
+        } else {
+            apply(&pool, &arguments[4], Some(target)).await
+        }
     } else {
         plan(&pool, Some(target)).await
     };
@@ -2500,5 +2576,136 @@ mod tests {
         // 3. 兼容更新版本（compatible_newer）亦允许通过。
         let newer = json!({"state": "compatible_newer", "current_version": 99, "target_version": 32, "steps": []});
         verify_standby_schema_plan(&newer).expect("compatible_newer 应放行");
+    }
+
+    /// 回归：在线增量迁移 `apply_online` 在老网关热连接池持续并发读写交错下，
+    /// 依靠事务内先写后读写锁抢占绝不触发 `SQLITE_BUSY_SNAPSHOT`，返回有效 `ddl_duration_ms`，
+    /// 且老连接池在 `ALTER TABLE ADD COLUMN` 后继续正常读写并保持幂等。
+    #[tokio::test]
+    async fn online_apply_survives_interleaved_writes_and_keeps_warm_pool_working() {
+        use super::{apply_online, maintenance};
+        use crate::store::db::{connect_sqlite, sqlite_connection_options};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        install_default_drivers();
+        let dir = std::env::temp_dir().join(format!("v3-online-ddl-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("gateway.sqlite");
+        let _cleanup = scopeguard::guard(dir, |p| {
+            let _ = std::fs::remove_dir_all(p);
+        });
+        let dsn = db_path.to_string_lossy().to_string();
+        let (init_opts, init_file) = sqlite_connection_options(&dsn, false).unwrap();
+        let mig_pool = connect_sqlite(init_opts, &init_file).await.unwrap();
+
+        // 1. 先离线迁移至 v31（留出 v32 ALTER TABLE accounts ADD COLUMN tui_cli_version_override 待在线执行）。
+        apply(&mig_pool, &Uuid::new_v4().to_string(), Some(31))
+            .await
+            .unwrap();
+        // 2. 启动独立的“老网关热连接池”并预热 accounts 表的真实读写。
+        let (live_opts, live_file) = sqlite_connection_options(&dsn, false).unwrap();
+        let live_pool = connect_sqlite(live_opts, &live_file).await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts(id,email,token,device_id,platform,request_backend,tui_cli_version) \
+             VALUES(91,'online@example.com','synthetic','dev-1','claude_code','tui_v2','2.1.293')",
+        )
+        .execute(&live_pool)
+        .await
+        .unwrap();
+        let initial_email: String =
+            sqlx::query_scalar("SELECT email FROM accounts WHERE id=91")
+                .fetch_one(&live_pool)
+                .await
+                .unwrap();
+        assert_eq!(initial_email, "online@example.com");
+
+        // 3. 确定性并发写任务持续提交 accounts 更新，与 apply_online(..., Some(32)) 交错执行。
+        let stop = Arc::new(AtomicBool::new(false));
+        let writes_done = Arc::new(AtomicUsize::new(0));
+        let writer_stop = Arc::clone(&stop);
+        let writer_count = Arc::clone(&writes_done);
+        let writer_pool = live_pool.clone();
+        let writer = tokio::spawn(async move {
+            let mut seq: i64 = 1;
+            while !writer_stop.load(Ordering::Relaxed) {
+                sqlx::query("UPDATE accounts SET priority=$1 WHERE id=91")
+                    .bind(seq)
+                    .execute(&writer_pool)
+                    .await
+                    .expect("老网关并发写入不得失败");
+                let observed: i64 =
+                    sqlx::query_scalar("SELECT priority FROM accounts WHERE id=91")
+                        .fetch_one(&writer_pool)
+                        .await
+                        .expect("老网关并发读取不得失败");
+                assert_eq!(observed, seq);
+                seq += 1;
+                writer_count.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        });
+        // 等待并发写入确实开始后再触发在线迁移（带 5s 有界超时并监测写任务异常退出）。
+        let wait_start = Instant::now();
+        while writes_done.load(Ordering::Relaxed) < 3 {
+            assert!(!writer.is_finished(), "并发写任务提前异常退出");
+            assert!(
+                wait_start.elapsed() < std::time::Duration::from_secs(5),
+                "等待并发写任务启动超时"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let op_id = Uuid::new_v4().to_string();
+        let applied = apply_online(&mig_pool, &op_id, Some(32))
+            .await
+            .expect("在线增量迁移在并发写入交错下不得触发 SQLITE_BUSY_SNAPSHOT");
+        assert_eq!(applied["current_version"], 32);
+        assert!(applied["ddl_duration_ms"].as_u64().is_some());
+
+        // 4. 在线迁移完成后继续让预热老连接池完成若干轮读写，确认 ALTER TABLE ADD COLUMN 不破坏既有连接池。
+        let after_mark = writes_done.load(Ordering::Relaxed);
+        let after_start = Instant::now();
+        while writes_done.load(Ordering::Relaxed) < after_mark + 5 {
+            assert!(!writer.is_finished(), "并发写任务在迁移后提前异常退出");
+            assert!(
+                after_start.elapsed() < std::time::Duration::from_secs(5),
+                "等待并发写任务收尾超时"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.await.unwrap();
+
+        // 5. 幂等重跑返回 ddl_duration_ms == 0；且当台账已含两位数版本（>=10）并并发推进至 v32 时，
+        // 事务内按数值 version 排序复核（ORDER BY system_schema_migrations.version）不得误报摘要冲突。
+        let rerun = apply_online(&mig_pool, &Uuid::new_v4().to_string(), Some(32))
+            .await
+            .unwrap();
+        assert_eq!(rerun["ddl_duration_ms"], 0);
+        // 模拟两位数版本下的事务内已应用核对：验证已写入 v32 后重验 v31/v32 均通过。
+        let plan_after = plan(&mig_pool, Some(32)).await.unwrap();
+        assert_eq!(plan_after["current_version"], 32);
+        let bad_args = vec![
+            "claude-code-gateway".to_string(),
+            "database-migrations".to_string(),
+            "plan".to_string(),
+            "--operation-id".to_string(),
+            Uuid::new_v4().to_string(),
+            "--target-version".to_string(),
+            "32".to_string(),
+            "--online".to_string(),
+        ];
+        assert!(maintenance(&bad_args).await.is_err());
+
+        let fresh = pool().await;
+        assert!(
+            apply_online(&fresh, &Uuid::new_v4().to_string(), Some(1))
+                .await
+                .is_err(),
+            "baseline.1 含表重建，必须拒绝在线模式"
+        );
+        live_pool.close().await;
+        mig_pool.close().await;
     }
 }

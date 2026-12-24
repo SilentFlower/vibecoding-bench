@@ -5,6 +5,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import logging
 import os
 import re
 import shlex
@@ -56,19 +57,26 @@ from system_update_bluegreen import (
     DEFAULT_BLUE_DRAIN_HOLD_MS,
     DEFAULT_INGRESS_HOLD_MS,
     FallbackToOfflinePath,
+    ONLINE_DDL_CONTAINER_TIMEOUT_SECONDS,
+    ONLINE_DDL_MAX_DURATION_MS,
+    check_additive_schema_only,
     container_bridge_ip,
+    describe_orchestrator_blockers,
     drain_retired_slot as _drain_retired_slot,
     has_only_transient_env_lock_blockers,
     ingress_container as _find_ingress_container,
     ingress_request as _send_ingress_request,
+    inspect_bluegreen_migrations,
     online_backup_databases as _online_backup_databases,
     opposite_slot,
     orchestrator_has_long_tasks,
+    read_sqlite_schema_snapshot,
     reconcile_bluegreen_commit as _reconcile_bluegreen_commit,
     refresh_local_account_firewall,
     slot_controls as _find_slot_controls,
     slot_request as _send_slot_request,
     supports_bluegreen_images,
+    supports_online_ddl_image,
     verify_slot_health as _verify_slot_health,
     wait_slot_standby_ready,
     wait_source_orchestrator_quiesced as _wait_source_orchestrator_quiesced,
@@ -79,9 +87,12 @@ from system_update_image_records import (ContainerInventoryUnavailable, PREFETCH
     container_image_keys, container_inventory, container_labels, image_aliases, peer_node_image_keys, pinned_reference,
     protection_keys, shares_managed_daemon)
 from system_update_rollout import read_rollout, rollout_path
-from system_update_database import assert_quiescent, create_snapshot, restore_snapshot, rotate_snapshots, assert_gateway_platform_support
+from system_update_database import (assert_quiescent, check_snapshot_space, create_snapshot, restore_snapshot,
+    rotate_snapshots, assert_gateway_platform_support)
 from tui_kernel_catalog import DIRECTORY as TUI_KERNEL_DIRECTORY, SENDER_MOUNT as TUI_KERNEL_MOUNT
 from tui_kernel_update import KERNEL_ROLLOUT_LABEL, KERNEL_TIMEOUT, image_kernel_identity, kernel_command, kernel_receipt, rollout_request, validate_kernel_identity
+
+_LOG = logging.getLogger(__name__)
 
 SOFTWARE_FIELDS = ('version', 'version_base', 'build_time', 'node_version')
 ENVIRONMENT_IDENTITY = ('environment_id', 'name', 'account_id', 'fingerprint_json')
@@ -89,10 +100,32 @@ ENVIRONMENT_BINDINGS = ('generation', 'container_id', 'network_container_id', 's
 NODE_MAINTENANCE_JOURNAL_LIMIT = 8 * 1024 * 1024
 
 
+class MigrationCleanupError(RuntimeError):
+    """迁移容器未能确认停止或移除，必须保留操作归属进入对账，严禁静默释放维护权。"""
+
+
 def _database_schema_sha256(connection: sqlite3.Connection) -> str:
     """计算数据库结构摘要，供原版验收和同计划升级复用。"""
     schema = connection.execute("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type,name").fetchall()
     return hashlib.sha256(json.dumps(schema, separators=(',', ':')).encode()).hexdigest()
+
+
+def _normalize_environment_fingerprint(raw: str | None) -> str | None:
+    """剥离 AGY 首次自动预热完成后即删除的瞬态标记 `agy_initial_preparation_pending`，保留全部受保护身份字段。
+
+    :param raw: `account_environments.fingerprint_json` 原值。
+    :return: 规范化后的指纹字符串；非 JSON 字典原样返回。
+    """
+    if not isinstance(raw, str) or not raw:
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(parsed, dict):
+        return raw
+    normalized = {key: value for key, value in parsed.items() if key != 'agy_initial_preparation_pending'}
+    return json.dumps(normalized, sort_keys=True, separators=(',', ':'))
 
 
 def _preserved_inactive_cc(before: dict, current: dict) -> bool:
@@ -283,7 +316,12 @@ class HostDeployment:
         :return: 受保护身份摘要与软件字段前值。
         """
         with closing(sqlite3.connect('file:' + quote(str(self.data / 'bench/db.sqlite'), safe='/') + '?mode=ro', uri=True)) as connection, connection:
-            rows = connection.execute('SELECT environment_id,name,account_id,fingerprint_json FROM account_environments ORDER BY environment_id').fetchall()
+            rows = [
+                (env_id, env_name, acc_id, _normalize_environment_fingerprint(fp))
+                for env_id, env_name, acc_id, fp in connection.execute(
+                    'SELECT environment_id,name,account_id,fingerprint_json FROM account_environments ORDER BY environment_id'
+                ).fetchall()
+            ]
             bench_accounts = connection.execute('SELECT id,name,profile_path,cc2api_account_id FROM accounts ORDER BY id').fetchall()
             ownership = {'bench': connection.execute('SELECT account_id,record_json FROM account_credential_ownerships ORDER BY account_id').fetchall(),
                 'local': connection.execute('SELECT account_id,record_json FROM local_credential_authorizations ORDER BY account_id').fetchall()}
@@ -1603,56 +1641,121 @@ class HostDeployment:
             docker, self.policy['deployment'], self.data, control_containers, timeout=timeout,
         )
 
-    def can_bluegreen_cutover(self, operation: dict, selected: dict, plan: dict | None) -> tuple[bool, str | None]:
-        """切前只读判定是否满足控制面零停机蓝绿切流全部前置条件。
+    def can_bluegreen_cutover(self, operation: dict, selected: dict, plan: dict | None) -> dict:
+        """切前只读三态判定本次更新路径：蓝绿热切、合法离线降级或安全中止保持在线。
 
-        不满足任一条件（镜像缺能力标签、需执行 DDL 迁移、ingress 未上线、或蓝组编排存在活跃长任务）时
-        返回 `(False, None)`，调用方无缝走既有离线迁移路径。
+        仅结构性非蓝绿（非安装、非滚动账号、未接入蓝绿单槽、镜像缺蓝绿能力标签）或不满足在线条件的 DDL 迁移
+        才返回 `offline`；已确认属于蓝绿部署且非离线 DDL 时，遇运行期长任务、旧槽排空竞争、持续环境阻断或
+        任何探针异常均严格返回 `abort`，绝不静默降级停服砍流。
         :param operation: 当前更新操作。
         :param selected: 目标选择记录。
         :param plan: schema 2 迁移计划或 None。
-        :return: `(是否可行, 当前活跃槽位)`。
+        :return: 三态决策字典（含 `decision`、`source_slot`、`reason` 及蓝绿模式下的 `migration_mode`/`pending_migrations`）。
         """
-        if operation.get('action') != 'install' or operation.get('rolling_accounts') is not True:
-            return False, None
-        source_slot = self.active_slot()
+        if operation.get('action') != 'install':
+            return {'decision': 'offline', 'source_slot': None, 'reason': '非安装操作须走离线路径'}
+        if operation.get('rolling_accounts') is not True:
+            return {'decision': 'offline', 'source_slot': None, 'reason': '当前版本组合不支持账号滚动，须走离线路径'}
+        try:
+            source_slot = self.active_slot()
+            has_ingress = self.ingress_container() is not None
+        except Exception as error:
+            _LOG.warning('蓝绿拓扑探测异常，安全中止保持在线 error_type=%s', type(error).__name__)
+            return {
+                'decision': 'abort',
+                'source_slot': None,
+                'reason': f'蓝绿拓扑探测异常（{type(error).__name__}），已安全中止并保持原服务在线',
+            }
         if source_slot not in ('blue', 'green'):
-            return False, None
-        upstream = read_ingress_upstream(self.gate)
-        if isinstance(upstream, dict) and upstream.get('draining_slot'):
-            return False, None
+            if not has_ingress:
+                return {'decision': 'offline', 'source_slot': None, 'reason': '当前部署尚未接入蓝绿拓扑，沿用离线切换路径'}
+            _LOG.warning('检测到 v3-ingress 在线但缺少有效活跃槽位，安全中止保持在线')
+            return {'decision': 'abort', 'source_slot': None, 'reason': '蓝绿入口在线但活跃槽位归属缺失，已安全中止并保持原服务在线'}
         try:
             images = self.verify_images(selected['selection'])
             before_image = self._image_inspect(operation['original']['selection']['control']['reference'])
-            if not before_image:
-                return False, None
-            before_labels = (before_image.get('Config') or {}).get('Labels') or {}
-            after_labels = (images['control'].get('Config') or {}).get('Labels') or {}
-            if not supports_bluegreen_images(before_labels, after_labels):
-                return False, None
-            if not zero_ddl_migrations_required(self.data, operation, selected, plan):
-                return False, None
-            if self.ingress_container() is None:
-                return False, None
+        except Exception as error:
+            _LOG.warning('蓝绿镜像元数据校验异常，安全中止保持在线 slot=%s error_type=%s', source_slot, type(error).__name__)
+            return {
+                'decision': 'abort',
+                'source_slot': source_slot,
+                'reason': f'控制镜像能力校验异常（{type(error).__name__}），已安全中止并保持原槽在线',
+            }
+        if not before_image:
+            _LOG.warning('当前运行控制镜像元数据缺失，安全中止保持在线 slot=%s', source_slot)
+            return {'decision': 'abort', 'source_slot': source_slot, 'reason': '当前运行控制镜像元数据不可读，已安全中止并保持原槽在线'}
+        before_labels = (before_image.get('Config') or {}).get('Labels') or {}
+        after_labels = (images['control'].get('Config') or {}).get('Labels') or {}
+        if not supports_bluegreen_images(before_labels, after_labels):
+            reason = '当前或目标控制镜像未声明蓝绿能力（vibebench.control-bluegreen=1），转入离线切换路径'
+            _LOG.info('蓝绿准入转离线 slot=%s reason=%s', source_slot, reason)
+            return {'decision': 'offline', 'source_slot': source_slot, 'reason': reason}
+
+        # 已确认为蓝绿双端镜像：优先核对数据库迁移静态合同，只有明确不适合在线的 DDL 才走离线迁移。
+        migration_check = inspect_bluegreen_migrations(
+            self.data,
+            operation,
+            selected,
+            plan,
+            online_ddl_supported=supports_online_ddl_image(after_labels),
+        )
+        if migration_check['mode'] == 'abort':
+            _LOG.warning('蓝绿准入因台账探针异常安全中止 slot=%s reason=%s', source_slot, migration_check['reason'])
+            return {'decision': 'abort', 'source_slot': source_slot, 'reason': migration_check['reason']}
+        if migration_check['mode'] == 'offline':
+            _LOG.info('蓝绿准入因数据库迁移转离线 slot=%s reason=%s', source_slot, migration_check['reason'])
+            return {'decision': 'offline', 'source_slot': source_slot, 'reason': migration_check['reason']}
+
+        # 以下均为蓝绿运行态与探针校验：任何失败一律 abort 保持原槽 100% 在线，绝不静默降级停服。
+        try:
+            upstream = read_ingress_upstream(self.gate)
+            if isinstance(upstream, dict) and upstream.get('draining_slot'):
+                reason = f"上一轮蓝绿切流旧槽（{upstream['draining_slot']}）仍在排空，原槽保持在线，请稍后重试"
+                _LOG.warning('蓝绿准入安全中止 slot=%s reason=%s', source_slot, reason)
+                return {'decision': 'abort', 'source_slot': source_slot, 'reason': reason}
+            if not has_ingress:
+                reason = '内置 v3-ingress 容器未运行，蓝绿切流已安全中止，原槽保持在线'
+                _LOG.warning('蓝绿准入安全中止 slot=%s reason=%s', source_slot, reason)
+                return {'decision': 'abort', 'source_slot': source_slot, 'reason': reason}
             status = self.ingress_request('/_ingress/status', timeout=5.0)
             if not isinstance(status, dict) or not status.get('active_upstream'):
-                return False, None
-            # 若首次 capture 经有界重读后仍留下环境阻断（roles/origin 缺项），绝不放行蓝绿，避免 stage_local_rollout 误判 needs_check。
-            for env in (operation.get('before') or {}).get('environments') or ():
-                if isinstance(env, dict) and env.get('blockers'):
-                    return False, None
-            # 蓝组编排不得有正在执行的 CLI/project/migration/login 长任务；网关在途 API/SSE/WS 允许继续流动。
-            # 若仅命中更新页只读轮询导致的瞬时环境锁竞争，执行 1.5s 有界短重读复判，避免误退回离线停机。
+                reason = 'v3-ingress 状态缺少活跃上游，蓝绿切流已安全中止，原槽保持在线'
+                _LOG.warning('蓝绿准入安全中止 slot=%s reason=%s', source_slot, reason)
+                return {'decision': 'abort', 'source_slot': source_slot, 'reason': reason}
+            # 若首次 capture 经有界重读后仍留下环境阻断（roles/origin 缺项），安全中止保持在线，避免误判 needs_check。
+            env_blockers = [
+                f"{env.get('name') or env.get('environment_id') or 'unknown'}: {'；'.join(str(b) for b in env['blockers'])}"
+                for env in (operation.get('before') or {}).get('environments') or ()
+                if isinstance(env, dict) and env.get('blockers')
+            ]
+            if env_blockers:
+                reason = f"本机账号环境存在阻断（{'；'.join(env_blockers[:3])}），蓝绿切流已安全中止，原槽保持在线"
+                _LOG.warning('蓝绿准入安全中止 slot=%s reason=%s', source_slot, reason)
+                return {'decision': 'abort', 'source_slot': source_slot, 'reason': reason}
+            # 蓝组编排不得有活跃长任务或写管理请求；5 类自动短周期后台活动允许进入蓝绿并由 Step 2.5 slot-drain 实证等零。
+            # 若仅命中瞬时环境锁竞争，执行 1.5s 有界短重读复判，避免瞬时锁误中止。
             snapshot = self._runtime_snapshot(central_only=True, timeout=5.0, control_only=True)
             retry_deadline = time.monotonic() + 1.5
             while has_only_transient_env_lock_blockers(snapshot) and time.monotonic() < retry_deadline:
                 time.sleep(0.15)
                 snapshot = self._runtime_snapshot(central_only=True, timeout=5.0, control_only=True)
-            if orchestrator_has_long_tasks(snapshot):
-                return False, None
-        except Exception:
-            return False, None
-        return True, source_slot
+            blockers = describe_orchestrator_blockers(snapshot)
+            if blockers:
+                reason = f"原槽编排存在活跃任务或阻塞（{'；'.join(blockers[:4])}），蓝绿切流已安全中止，原槽保持在线，请待完成后重试"
+                _LOG.warning('蓝绿准入安全中止 slot=%s blockers=%s', source_slot, blockers)
+                return {'decision': 'abort', 'source_slot': source_slot, 'reason': reason}
+        except Exception as error:
+            reason = f'蓝绿切前运行态探针异常（{type(error).__name__}），已安全中止并保持原槽在线，请稍后重试'
+            _LOG.warning('蓝绿准入探针异常安全中止 slot=%s error_type=%s', source_slot, type(error).__name__)
+            return {'decision': 'abort', 'source_slot': source_slot, 'reason': reason}
+        _LOG.info('蓝绿准入通过 slot=%s migration_mode=%s', source_slot, migration_check['mode'])
+        return {
+            'decision': 'bluegreen',
+            'source_slot': source_slot,
+            'reason': migration_check['reason'],
+            'migration_mode': migration_check['mode'],
+            'pending_migrations': migration_check['pending'],
+        }
 
     def online_backup_databases(self, operation: dict) -> dict:
         """在蓝组全程在线状态下执行非冻结双库 WAL 热备并写入独立 `online-backup` 目录。
@@ -1662,16 +1765,95 @@ class HostDeployment:
         """
         return _online_backup_databases(self, operation)
 
-    def zero_ddl_migrations_ok(self, operation: dict, selected: dict, plan: dict | None, *, database_dir: Path | None = None) -> bool:
-        """复核当前实时库或在线热备目录与迁移计划是否仍为零 DDL 差异。
+    def inspect_online_migrations(
+        self,
+        operation: dict,
+        selected: dict,
+        plan: dict | None,
+        *,
+        database_dir: Path | None = None,
+    ) -> dict:
+        """复核当前实时库或在线热备目录与迁移计划，返回 `zero` / `online_candidate` / `offline` 判定。
 
         :param operation: 持久更新操作。
         :param selected: 目标选择记录。
         :param plan: 迁移计划。
         :param database_dir: 可选在线热备目录。
-        :return: 零 DDL 差异时为 True。
+        :return: 迁移判定字典（含 `mode`、`reason`、`pending`）。
+        """
+        after_labels = (self.verify_images(selected['selection'])['control'].get('Config') or {}).get('Labels') or {}
+        return inspect_bluegreen_migrations(
+            self.data,
+            operation,
+            selected,
+            plan,
+            database_dir=database_dir,
+            online_ddl_supported=supports_online_ddl_image(after_labels),
+        )
+
+    def zero_ddl_migrations_ok(self, operation: dict, selected: dict, plan: dict | None, *, database_dir: Path | None = None) -> bool:
+        """复核当前实时库或在线热备目录与迁移计划是否零待执行迁移步骤。
+
+        :param operation: 持久更新操作。
+        :param selected: 目标选择记录。
+        :param plan: 迁移计划。
+        :param database_dir: 可选在线热备目录。
+        :return: 零待执行步骤时为 True。
         """
         return zero_ddl_migrations_required(self.data, operation, selected, plan, database_dir=database_dir)
+
+    def refresh_bluegreen_environments(self, operation: dict) -> list[dict]:
+        """在 Step 2.5 原编排实证静止后重读新鲜本机环境快照，避免切前自动活动改变账号状态导致滚动漏登。
+
+        :param operation: 当前蓝绿更新操作记录。
+        :return: 经校验无阻断的新鲜环境快照列表。
+        """
+        evidence = self._runtime_snapshot(central_only=True, timeout=5.0, control_only=True)
+        retry_deadline = time.monotonic() + 1.5
+        while has_only_transient_env_lock_blockers(evidence) and time.monotonic() < retry_deadline:
+            time.sleep(0.15)
+            evidence = self._runtime_snapshot(central_only=True, timeout=5.0, control_only=True)
+        if evidence.get('agy_update_blockers'):
+            raise ValueError('。'.join(evidence['agy_update_blockers']))
+        env_blockers = [
+            f"{env.get('name') or env.get('environment_id') or 'unknown'}: {'；'.join(str(b) for b in env['blockers'])}"
+            for env in evidence.get('environments') or ()
+            if isinstance(env, dict) and env.get('blockers')
+        ]
+        if env_blockers:
+            raise ValueError(f"切前静止后核验环境存在阻断（{'；'.join(env_blockers[:3])}），原槽保持在线")
+        return evidence['environments']
+
+    def cleanup_online_migration_artifacts(self, operation: dict, *, include_backup: bool = False) -> None:
+        """按先确认容器收口、再清理预演目录的严格顺序回收在线 DDL 产物；容器收口失败直接抛错阻止静默放行。
+
+        :param operation: 当前更新操作记录。
+        :param include_backup: 为 True 时一并清理本次 `online-backup` 目录（用于降级离线前释放磁盘）。
+        :return: None；迁移容器无法确认停止/移除时向上抛错。
+        """
+        op_dir = self.root / 'operations' / operation['operation_id']
+        dryrun_root = op_dir / 'online-migration-dryrun'
+        # 严禁吞掉容器清理异常：唯有确认所有迁移容器退出并移除后，方可删除预演目录或释放操作归属。
+        self.stop_database_jobs(operation)
+        if dryrun_root.exists():
+            shutil.rmtree(dryrun_root)
+        if include_backup:
+            backup_dir = op_dir / 'online-backup'
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+
+    def offline_snapshot_space_ok(self, operation: dict) -> tuple[bool, str | None]:
+        """复用离线双库快照公式预检剩余空间，避免降级离线后先停服砍流才发现空间不足。
+
+        :param operation: 当前更新操作记录。
+        :return: `(空间是否足够, 不足或探针异常时的中文原因或 None)`。
+        """
+        folder = self.root / 'operations' / operation['operation_id'] / 'database-snapshot'
+        try:
+            check_snapshot_space(self.data, folder)
+        except (ValueError, OSError, sqlite3.Error) as error:
+            return False, str(error)
+        return True, None
 
     def prepare_standby_slot(self, operation: dict, selected: dict, source_slot: str, target_slot: str) -> str:
         """校验目标镜像兼容性、生成独立 `candidate.env` 并以待机模式拉起候选槽双容器。
@@ -2598,6 +2780,194 @@ class HostDeployment:
         if gate['phase'] != 'blocked' or gate['epoch'] != operation['epoch'] or gate['operation_id'] != operation['operation_id']:
             raise ValueError('数据库迁移维护归属失效')
 
+    def _run_database_migration_container(
+        self,
+        operation: dict,
+        image: str,
+        name: str,
+        entry: dict,
+        mount_dir: Path,
+        save,
+        *,
+        online: bool = False,
+        dryrun: bool = False,
+        timeout: int = 300,
+    ) -> dict:
+        """在最小权限离线隔离容器内执行单库迁移并核验 JSON 回执。
+
+        :param operation: 持久更新操作。
+        :param image: 已验签候选控制镜像 ID。
+        :param name: 数据库名（`bench` 或 `gateway`）。
+        :param entry: 迁移计划中该库的目标定义。
+        :param mount_dir: 挂载至容器 `/data` 的宿主目录（真库或本操作私有预演目录）。
+        :param save: 操作持久回调。
+        :param online: 是否附加 `--online` 蓝绿在线模式标志。
+        :param dryrun: 是否为 `online-backup` 临时副本预演。
+        :param timeout: 单库迁移超时秒数。
+        :return: 经完整步骤链核验后的回执 JSON。
+        """
+        if name == 'bench':
+            command = ['python3', '-m', 'database_migrations', 'apply']
+            environment = []
+        else:
+            command = ['/app/claude-code-gateway', 'database-migrations', 'apply']
+            environment = ['--env', 'DATABASE_DRIVER=sqlite', '--env', 'DATABASE_DSN=/data/gateway.sqlite']
+        prefix = 'bench-database-dryrun-' if dryrun else 'bench-database-'
+        container_name = prefix + operation['operation_id'] + '-' + name
+        if not dryrun:
+            operation.setdefault('database_containers', {})[name] = container_name
+            save()
+        extra_args = ['--online'] if online else []
+        identifier = docker(
+            'create', '--name', container_name, '--network', 'none', '--read-only', '--cap-drop', 'ALL',
+            '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m',
+            '--security-opt', 'no-new-privileges', '--pids-limit', '64', '--memory', '512m',
+            '--label', 'vibebench.product=v3', '--label', 'vibebench.deployment=' + self.policy['deployment'],
+            '--label', 'vibebench.role=database-migration', '--label', 'vibebench.operation=' + operation['operation_id'],
+            '--mount', f'type=bind,source={mount_dir},target=/data',
+            '--entrypoint', command[0], *environment, image, *command[1:],
+            '--operation-id', operation['operation_id'], '--target-version', str(entry['version']), *extra_args,
+        ).strip()
+        try:
+            try:
+                output = docker('start', '--attach', identifier, timeout=timeout)
+            except subprocess.TimeoutExpired as error:
+                raise TimeoutError(f'{name} 数据库迁移执行超时（>{timeout}s）') from error
+            except RuntimeError as error:
+                raise ValueError(f'{name} 数据库迁移进程执行失败') from error
+            actual = json.loads(docker('inspect', identifier))[0]
+            if actual['State']['Running'] or actual['State']['ExitCode'] != 0:
+                raise ValueError(f'{name} 数据库迁移进程退出异常')
+        finally:
+            try:
+                self.stop_database_jobs(operation)
+            except Exception as cleanup_error:
+                raise MigrationCleanupError(
+                    f'{name} 数据库迁移容器未能确认收口（{type(cleanup_error).__name__}），保留操作归属待对账'
+                ) from cleanup_error
+        result = strict_json(output.encode())
+        if (result.get('database') != name or type(result.get('current_version')) is not int or result['current_version'] < entry['version']
+                or result.get('target_version') != entry['version']
+                or [(step.get('id'), step.get('checksum'), step.get('state')) for step in result.get('steps', [])]
+                != [(step['id'], step['checksum'], 'completed') for step in entry['steps']]):
+            raise ValueError('数据库迁移实际回执与目标不符')
+        if online and (type(result.get('ddl_duration_ms')) is not int or result['ddl_duration_ms'] < 0):
+            raise ValueError(f'{name} 在线迁移回执缺少有效写锁耗时（ddl_duration_ms）')
+        return result
+
+    def execute_online_migrations(
+        self,
+        operation: dict,
+        selected: dict,
+        plan: dict,
+        pending: dict[str, list[dict]],
+        save,
+    ) -> dict:
+        """基于 `online-backup` 临时副本预演（耗时与只增校验）智能判定并在蓝绿路径中执行在线轻量 DDL。
+
+        - 预演检出重型耗时（`ddl_duration_ms > 1500ms`）、超时、非只增结构变更或预演空间不足时，
+          抛出 `FallbackToOfflinePath` 交由外层清理热备并无损转入离线迁移路径；
+        - 预演中迁移脚本自身在有效副本上报数据/结构错误时，直接抛 `ValueError` 安全中止并保持在线；
+        - 仅在全部待迁移库预演通过后才对真库执行 `--online` 增量迁移；真库执行失败由 SQLite 单步事务回滚，
+          绝不降级离线也绝不覆写真库。
+        :param operation: 持久更新操作。
+        :param selected: 目标选择记录。
+        :param plan: 已验签的迁移计划。
+        :param pending: 各库待执行步骤字典。
+        :param save: 操作持久回调。
+        :return: 各库预演与真库在线迁移摘要。
+        """
+        targets = [name for name in ('bench', 'gateway') if pending.get(name)]
+        if not targets:
+            return {}
+        image = self.verify_images(selected['selection'])['control']['Id']
+        op_dir = self.root / 'operations' / operation['operation_id']
+        backup_dir = op_dir / 'online-backup'
+        dryrun_root = op_dir / 'online-migration-dryrun'
+        total_bytes = 0
+        for name in targets:
+            src = backup_dir / (name + '.sqlite')
+            if not src.is_file():
+                raise FallbackToOfflinePath(f'在线热备文件 {name}.sqlite 缺失，转入离线迁移路径')
+            total_bytes += src.stat().st_size
+        required_dryrun = int(total_bytes * 1.2) + 64 * 1024 ** 2
+        if shutil.disk_usage(op_dir).free < required_dryrun:
+            raise FallbackToOfflinePath('在线 DDL 预演所需临时磁盘空间不足，尝试转入离线迁移路径')
+
+        summary: dict[str, dict] = {}
+        # 1. 副本预演阶段（零触碰线上真库）：先确认容器收口再删除临时预演目录。
+        if dryrun_root.exists():
+            self.cleanup_online_migration_artifacts(operation, include_backup=False)
+        dryrun_root.mkdir(mode=0o700, exist_ok=True)
+        try:
+            for name in targets:
+                entry = plan['databases'][name]
+                src = backup_dir / (name + '.sqlite')
+                target_dir = dryrun_root / name
+                target_dir.mkdir(mode=0o700, exist_ok=True)
+                filename = 'db.sqlite' if name == 'bench' else 'gateway.sqlite'
+                dst = target_dir / filename
+                shutil.copy2(src, dst)
+                os.chmod(dst, 0o600)
+                before_snap = read_sqlite_schema_snapshot(dst)
+                try:
+                    result = self._run_database_migration_container(
+                        operation, image, name, entry, target_dir, save,
+                        online=True, dryrun=True, timeout=ONLINE_DDL_CONTAINER_TIMEOUT_SECONDS,
+                    )
+                except TimeoutError as error:
+                    raise FallbackToOfflinePath(
+                        f'{name} 在线 DDL 副本预演超时（>{ONLINE_DDL_CONTAINER_TIMEOUT_SECONDS}s），转入离线迁移路径'
+                    ) from error
+                ddl_ms = int(result['ddl_duration_ms'])
+                if ddl_ms > ONLINE_DDL_MAX_DURATION_MS:
+                    raise FallbackToOfflinePath(
+                        f'{name} 副本预演写锁耗时 {ddl_ms}ms 超过在线阈值 {ONLINE_DDL_MAX_DURATION_MS}ms，转入离线迁移路径'
+                    )
+                after_snap = read_sqlite_schema_snapshot(dst)
+                violation = check_additive_schema_only(before_snap, after_snap)
+                if violation is not None:
+                    raise FallbackToOfflinePath(f'{name} 副本预演检出非只增结构变更（{violation}），转入离线迁移路径')
+                summary[name] = {
+                    'state': 'dryrun_passed',
+                    'target_version': entry['version'],
+                    'dryrun_ddl_duration_ms': ddl_ms,
+                }
+        finally:
+            try:
+                self.cleanup_online_migration_artifacts(operation, include_backup=False)
+            except MigrationCleanupError:
+                raise
+            except Exception as cleanup_error:
+                raise MigrationCleanupError(
+                    f'在线 DDL 预演容器未能确认收口（{type(cleanup_error).__name__}），保留操作归属待对账'
+                ) from cleanup_error
+
+        # 2. 真库在线执行阶段（全部库通过副本预演后执行；失败绝不降级离线或覆写真库）。
+        operation['online_migrations'] = summary
+        save()
+        for name in targets:
+            entry = plan['databases'][name]
+            live_check = self.inspect_online_migrations(operation, selected, plan, database_dir=None)
+            if live_check['mode'] in ('offline', 'abort'):
+                raise ValueError(f'{name} 在线迁移前实时台账状态异常（{live_check["reason"]}），原槽保持在线')
+            if not (live_check.get('pending') or {}).get(name):
+                summary[name].update(state='completed', live_ddl_duration_ms=0)
+                save()
+                continue
+            summary[name]['state'] = 'running'
+            save()
+            live_result = self._run_database_migration_container(
+                operation, image, name, entry, self.data / name, save,
+                online=True, dryrun=False, timeout=ONLINE_DDL_CONTAINER_TIMEOUT_SECONDS,
+            )
+            summary[name].update(
+                state='completed',
+                live_ddl_duration_ms=int(live_result['ddl_duration_ms']),
+            )
+            save()
+        return summary
+
     def migrate_databases(self, operation: dict, plan: dict, save) -> None:
         """在精确候选镜像内离线执行固定维护入口。
 
@@ -2625,38 +2995,10 @@ class HostDeployment:
             status = operation.setdefault('database_migrations', {})
             status[name] = {'state': 'running', 'target_version': entry['version']}
             save()
-            if name == 'bench':
-                command = ['python3', '-m', 'database_migrations', 'apply']
-                environment = []
-                directory = self.data / 'bench'
-            else:
-                command = ['/app/claude-code-gateway', 'database-migrations', 'apply']
-                environment = ['--env', 'DATABASE_DRIVER=sqlite', '--env', 'DATABASE_DSN=/data/gateway.sqlite']
-                directory = self.data / 'gateway'
-            # 参数和入口均由宿主固定；发行只提供已校验版本，不能改变命令或挂载。
-            container_name = 'bench-database-' + operation['operation_id'] + '-' + name
-            operation.setdefault('database_containers', {})[name] = container_name
-            save()
-            identifier = docker('create', '--name', container_name, '--network', 'none', '--read-only', '--cap-drop', 'ALL',
-                '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m',
-                '--security-opt', 'no-new-privileges', '--pids-limit', '64', '--memory', '512m',
-                '--label', 'vibebench.product=v3', '--label', 'vibebench.deployment=' + self.policy['deployment'],
-                '--label', 'vibebench.role=database-migration', '--label', 'vibebench.operation=' + operation['operation_id'], '--mount', f'type=bind,source={directory},target=/data',
-                '--entrypoint', command[0], *environment, image, *command[1:],
-                '--operation-id', operation['operation_id'], '--target-version', str(entry['version'])).strip()
-            try:
-                output = docker('start', '--attach', identifier, timeout=300)
-                actual = json.loads(docker('inspect', identifier))[0]
-                if actual['State']['Running'] or actual['State']['ExitCode'] != 0:
-                    raise ValueError('离线数据库迁移进程执行失败')
-            finally:
-                self.stop_database_jobs(operation)
-            result = strict_json(output.encode())
-            if (result.get('database') != name or type(result.get('current_version')) is not int or result['current_version'] < entry['version']
-                    or result.get('target_version') != entry['version']
-                    or [(step.get('id'), step.get('checksum'), step.get('state')) for step in result.get('steps', [])]
-                    != [(step['id'], step['checksum'], 'completed') for step in entry['steps']]):
-                raise ValueError('数据库迁移实际回执与目标不符')
+            self._run_database_migration_container(
+                operation, image, name, entry, self.data / name, save,
+                online=False, dryrun=False, timeout=300,
+            )
             status[name] = {'state': 'completed', 'target_version': entry['version']}
             save()
 
@@ -2730,12 +3072,20 @@ class HostDeployment:
         if not identifiers:
             return
         image = self.verify_images(operation['selected']['selection'])['control']['Id']
+        dryrun_root = self.root / 'operations' / operation['operation_id'] / 'online-migration-dryrun'
         for item in json.loads(docker('inspect', *identifiers)):
             labels = item['Config'].get('Labels') or {}
             name = item['Name'].lstrip('/')
-            database = next((key for key in ('bench', 'gateway') if name == 'bench-database-' + operation['operation_id'] + '-' + key), None)
-            if (database is None or labels.get('vibebench.role') != 'database-migration' or item['Image'] != image
-                    or not any(mount.get('Source') == str(self.data / database) and mount.get('Destination') == '/data' for mount in item.get('Mounts', []))):
+            live_db = next((key for key in ('bench', 'gateway') if name == 'bench-database-' + operation['operation_id'] + '-' + key), None)
+            dryrun_db = next((key for key in ('bench', 'gateway') if name == 'bench-database-dryrun-' + operation['operation_id'] + '-' + key), None)
+            if live_db is not None:
+                expected_mount = str(self.data / live_db)
+            elif dryrun_db is not None:
+                expected_mount = str(dryrun_root / dryrun_db)
+            else:
+                expected_mount = None
+            if (expected_mount is None or labels.get('vibebench.role') != 'database-migration' or item['Image'] != image
+                    or not any(mount.get('Source') == expected_mount and mount.get('Destination') == '/data' for mount in item.get('Mounts', []))):
                 raise ValueError('数据库维护进程归属或挂载不符')
             if item['State']['Running']:
                 docker('stop', '-t', '5', item['Id'])

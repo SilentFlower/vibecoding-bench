@@ -23,12 +23,15 @@ sys.path.insert(0, str(source_path(Path(__file__).resolve().parents[2], 'orchest
 from manage import _container_image_matches
 from runtime_files import atomic_json
 from runtime_names import account_container_prefix, deployment_network_names
-from system_update_contract import safe_read, strict_json, validate_migration_plan
+from system_update_contract import compatible_data, safe_read, strict_json, validate_migration_plan
 from system_update_database import DATABASES, create_snapshot
 from system_update_gate import CONTROL_HEALTH_TIMEOUT_SECONDS, INGRESS_UPSTREAM_FILE, read_ingress_upstream
 
 
 CONTROL_BLUEGREEN_LABEL = 'vibebench.control-bluegreen'
+ONLINE_DDL_LABEL = 'vibebench.online-ddl'
+ONLINE_DDL_MAX_DURATION_MS = 1500
+ONLINE_DDL_CONTAINER_TIMEOUT_SECONDS = 30
 BLUE_DRAIN_GRACE_SECONDS = 300.0
 DEFAULT_INGRESS_HOLD_MS = 5000
 DEFAULT_BLUE_DRAIN_HOLD_MS = 4000
@@ -40,11 +43,23 @@ _LONG_TASK_PREFIXES = (
     'cluster-node-install:', 'job:cluster-node-install:',
     'cluster-node-remove:', 'job:cluster-node-remove:',
 )
-# 仅 @background_activity 装饰的短周期后台巡检（如 QuotaGuard.tick / OAuthRefreshScheduler._tick）
-# 可随 slot-drain 自然收口并由切前 wait_source_orchestrator_quiesced 实证等零；
-# 写管理请求（http:management）、NodeJobThread（job:node-background）与定时批任务（scheduler:*）均继续严格拦截。
+# 无人工操作也会周期自动触发的短周期活动（在切前 Step 2.5 slot-drain 后自然退出，
+# 并由 wait_source_orchestrator_quiesced 实证等零；若超时未收口则零扰动中止）：
+# - background:*（QuotaGuard.tick / OAuthRefreshScheduler._tick）
+# - agy-environment-preparation（网关 native_prewarm 高频绑定刷新）
+# - agy-auth:cleanup（每 30s 授权/容量回收循环）
+# - cluster-node-image-cleanup（远端节点周期镜像 GC）
+# - account-work-recovery（后台账号恢复定时器）
+# 写管理请求（http:management）、NodeJobThread（job:node-background）、
+# 本机滚动（job:local-system-rollout）与定时批任务（scheduler:*）均继续严格拦截。
 _TRANSIENT_BACKGROUND_PREFIXES = ('background:',)
-# 更新页只读轮询（environment_sources）短暂持有环境锁时，_rollout_environment 非阻塞取锁失败返回的瞬时阻断文案。
+_TRANSIENT_AUTO_ACTIVITIES = frozenset({
+    'agy-environment-preparation',
+    'agy-auth:cleanup',
+    'cluster-node-image-cleanup',
+    'account-work-recovery',
+})
+# 更新页只读轮询（environment_sources）或自动短活动短暂持有环境锁时，_rollout_environment 非阻塞取锁失败返回的瞬时阻断文案。
 TRANSIENT_ENV_LOCK_BLOCKER = '环境正在维护，镜像归属待核对'
 
 
@@ -78,6 +93,108 @@ def supports_bluegreen_images(before_labels: dict, after_labels: dict) -> bool:
     )
 
 
+def supports_online_ddl_image(after_labels: dict) -> bool:
+    """核对目标控制镜像是否声明支持在线轻量 DDL（`--online` 模式及写锁耗时上报）。
+
+    :param after_labels: 候选控制镜像标签。
+    :return: 携带 `vibebench.online-ddl="1"` 时为 True。
+    """
+    return isinstance(after_labels, dict) and after_labels.get(ONLINE_DDL_LABEL) == '1'
+
+
+def inspect_bluegreen_migrations(
+    data_root: Path,
+    operation: dict,
+    selected: dict,
+    plan: dict | None,
+    *,
+    database_dir: Path | None = None,
+    online_ddl_supported: bool = False,
+) -> dict:
+    """统一核对实时库（或在线热备库）迁移台账与受签计划，区分零迁移、在线 DDL 候选与离线迁移。
+
+    schema v2 下直接以受签 `plan` 为准校验前缀：若台账已完整匹配 `plan`（如上次在线 DDL 已成功但切前失败后的重试），
+    即便原安装记录与目标合同不同仍判定为 `zero`，避免误退回离线停服。
+    :param data_root: 本部署数据根目录。
+    :param operation: 当前更新操作记录。
+    :param selected: 目标安装选择。
+    :param plan: 已验签的迁移计划（schema 2 必填）。
+    :param database_dir: 可选在线热备目录；传入时改为校验该目录内独立 SQLite 文件。
+    :param online_ddl_supported: 目标控制镜像是否声明支持 `--online` 模式。
+    :return: `{'mode': 'zero' | 'online_candidate' | 'offline', 'reason': str, 'pending': {'bench': [...], 'gateway': [...]}}`。
+    """
+    empty = {'bench': [], 'gateway': []}
+    if operation.get('action') != 'install':
+        return {'mode': 'offline', 'reason': '非安装操作须走离线路径', 'pending': empty}
+    original_release = operation['original']['release']
+    target_release = selected['release']
+    if target_release.get('schema_version') != 2:
+        for name in ('bench', 'gateway'):
+            if (original_release['data_compatibility'][name]['contract']
+                    != target_release['data_compatibility'][name]['contract']):
+                return {'mode': 'offline', 'reason': f'schema v1 {name} 数据合同变化须走离线迁移', 'pending': empty}
+        return {'mode': 'zero', 'reason': 'schema v1 零数据迁移', 'pending': empty}
+    if not isinstance(plan, dict):
+        return {'mode': 'offline', 'reason': '缺少已验签数据库迁移计划', 'pending': empty}
+    pending: dict[str, list[dict]] = {'bench': [], 'gateway': []}
+    for name, relative in DATABASES.items():
+        entry = (plan.get('databases') or {}).get(name)
+        if not isinstance(entry, dict):
+            return {'mode': 'offline', 'reason': f'迁移计划缺少 {name} 定义', 'pending': empty}
+        expected_steps = list(entry.get('steps') or ())
+        expected = [(step['id'], step['version'], step['checksum']) for step in expected_steps]
+        path = (database_dir / (name + '.sqlite')) if database_dir is not None else (data_root / relative)
+        if not path.is_file():
+            return {'mode': 'abort', 'reason': f'数据库文件 {name} 不可读，已安全中止保持原槽在线', 'pending': empty}
+        uri = 'file:' + quote(str(path), safe='/') + ('?mode=ro&immutable=1' if database_dir is not None else '?mode=ro')
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as connection:
+                exists = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_schema_migrations'"
+                ).fetchone()
+                if exists is None:
+                    return {'mode': 'offline', 'reason': f'{name} 尚未初始化迁移台账表，须走离线迁移', 'pending': empty}
+                rows = connection.execute(
+                    'SELECT migration_id,version,checksum FROM system_schema_migrations ORDER BY version'
+                ).fetchall()
+        except sqlite3.Error as error:
+            # 区分临时锁冲突/I/O 异常与缺表：运行期探针异常一律 abort 保持在线，绝不误触发离线停服砍流。
+            return {'mode': 'abort', 'reason': f'{name} 迁移台账只读探针异常（{type(error).__name__}），已安全中止保持原槽在线', 'pending': empty}
+        if len(rows) > len(expected):
+            return {'mode': 'offline', 'reason': f'{name} 当前迁移版本高于目标计划，须走离线核验', 'pending': empty}
+        if rows != expected[:len(rows)]:
+            return {'mode': 'offline', 'reason': f'{name} 迁移台账前缀与目标计划不符，须走离线迁移', 'pending': empty}
+        pending[name] = expected_steps[len(rows):]
+    if not any(pending.values()):
+        return {'mode': 'zero', 'reason': '数据库迁移台账已与目标版本一致', 'pending': empty}
+    if not online_ddl_supported:
+        return {'mode': 'offline', 'reason': '目标控制镜像未声明在线 DDL 能力，转入离线迁移路径', 'pending': pending}
+    if not compatible_data(original_release['data_compatibility'], target_release['data_compatibility']):
+        return {'mode': 'offline', 'reason': '目标版本未声明兼容当前数据合同，转入离线迁移路径', 'pending': pending}
+    for name, steps in pending.items():
+        for step in steps:
+            step_id = str(step.get('id') or '')
+            if step.get('kind') != 'schema':
+                return {
+                    'mode': 'offline',
+                    'reason': f"{name} 待执行步骤 {step_id} 为数据迁移（kind={step.get('kind')}），转入离线迁移路径",
+                    'pending': pending,
+                }
+            if step.get('rollback_mode') != 'compatible':
+                return {
+                    'mode': 'offline',
+                    'reason': f"{name} 待执行步骤 {step_id} 非兼容回退模式，转入离线迁移路径",
+                    'pending': pending,
+                }
+            if step_id.endswith('.baseline.1'):
+                return {
+                    'mode': 'offline',
+                    'reason': f"{name} 基线表重建步骤 {step_id} 须走离线迁移路径",
+                    'pending': pending,
+                }
+    return {'mode': 'online_candidate', 'reason': '待执行迁移满足在线轻量 DDL 静态合同，进入副本预演', 'pending': pending}
+
+
 def zero_ddl_migrations_required(
     data_root: Path,
     operation: dict,
@@ -86,60 +203,115 @@ def zero_ddl_migrations_required(
     *,
     database_dir: Path | None = None,
 ) -> bool:
-    """只读核对签名迁移计划与当前实时库（或在线备份库）台账，证实零 DDL 迁移。
+    """只读核对签名迁移计划与当前实时库（或在线备份库）台账，证实零待执行 DDL 迁移。
 
     :param data_root: 本部署数据根目录。
     :param operation: 当前更新操作记录。
     :param selected: 目标安装选择。
     :param plan: 已验签的迁移计划（schema 2 必填）。
     :param database_dir: 可选在线热备目录；传入时改为校验该目录内独立 SQLite 文件。
-    :return: 确认零 DDL 迁移需求时为 True；任一不匹配返回 False。
+    :return: 确认零待执行迁移步骤时为 True；存在待执行迁移或台账不匹配时返回 False。
     """
-    if operation.get('action') != 'install':
-        return False
-    original_release = operation['original']['release']
-    target_release = selected['release']
-    for name in ('bench', 'gateway'):
-        if (original_release['data_compatibility'][name]['contract']
-                != target_release['data_compatibility'][name]['contract']):
-            return False
-    if target_release.get('schema_version') == 2:
-        if not isinstance(plan, dict):
-            return False
-        for name, relative in DATABASES.items():
-            entry = (plan.get('databases') or {}).get(name)
-            if not isinstance(entry, dict):
-                return False
-            expected = [(step['id'], step['version'], step['checksum']) for step in entry.get('steps', ())]
-            path = (database_dir / (name + '.sqlite')) if database_dir is not None else (data_root / relative)
-            if not path.is_file():
-                return False
-            uri = 'file:' + quote(str(path), safe='/') + ('?mode=ro&immutable=1' if database_dir is not None else '?mode=ro')
-            try:
-                with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as connection:
-                    rows = connection.execute(
-                        'SELECT migration_id,version,checksum FROM system_schema_migrations ORDER BY version'
-                    ).fetchall()
-            except sqlite3.Error:
-                return False
-            if rows != expected:
-                return False
-    return True
+    return inspect_bluegreen_migrations(
+        data_root, operation, selected, plan, database_dir=database_dir, online_ddl_supported=False
+    )['mode'] == 'zero'
 
 
-def orchestrator_has_long_tasks(snapshot: dict) -> bool:
-    """判断蓝组编排是否存在会阻塞蓝绿交接的活跃长任务（CLI/project/migration/login）。
+def _sqlite_affinity(declaration: str) -> str:
+    """将 SQLite 列声明归一为标准亲和类型，供只增结构比对使用。
 
-    注意：`system_updates.py:runtime_snapshot` 将门禁字段直接展开在顶层（`control_active` / `activities`），
-    同时兼容嵌套 `gate` 结构；网关上的在途 API/SSE/WS 请求不计入编排长任务，切流期间 100% 保持流动。
-    纯短周期后台巡检（`@background_activity`，如 `background:QuotaGuard.tick`）在切流发 `slot-drain` 后
-    会自然退出并由 `wait_source_orchestrator_quiesced` 实证等零，不应误阻断蓝绿切流；
-    若 `activities` 明细不足以覆盖 `control_active` 或含任意非 `background:` 控制活动，仍严格 fail-closed 拦截。
+    :param declaration: `PRAGMA table_info` 返回的原始类型声明。
+    :return: 归一化后的亲和类型名。
+    """
+    value = str(declaration or '').upper()
+    if 'INT' in value:
+        return 'INTEGER'
+    if any(token in value for token in ('CHAR', 'CLOB', 'TEXT')):
+        return 'TEXT'
+    if not value or 'BLOB' in value:
+        return 'BLOB'
+    if any(token in value for token in ('REAL', 'FLOA', 'DOUB')):
+        return 'REAL'
+    return 'NUMERIC'
+
+
+def read_sqlite_schema_snapshot(path: Path) -> dict:
+    """只读采集 SQLite 文件的表、列定义及索引/触发器结构快照，供副本预演校验只增不破坏。
+
+    严禁附加 `immutable=1`，避免目标迁移容器启用 WAL 后忽略 `-wal` 中刚提交的 DDL 变更。
+    :param path: SQLite 数据库文件路径（副本文件）。
+    :return: `{'tables': {table: {col: (affinity, notnull, pk)}}, 'objects': {(type, name, tbl): sql}}`。
+    """
+    uri = 'file:' + quote(str(path), safe='/') + '?mode=ro'
+    with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as connection:
+        table_names = [
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' AND name <> 'system_schema_migrations'"
+            ).fetchall()
+        ]
+        tables: dict[str, dict[str, tuple[str, int, int]]] = {}
+        for table in table_names:
+            cols = {}
+            for row in connection.execute('SELECT name,type,"notnull",pk FROM pragma_table_info(?)', (table,)).fetchall():
+                cols[str(row[0])] = (_sqlite_affinity(row[1]), int(row[2]), int(row[3]))
+            tables[table] = cols
+        objects: dict[tuple[str, str, str], str] = {}
+        for obj_type, obj_name, tbl_name, sql in connection.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_master "
+            "WHERE type IN ('index','trigger') AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL"
+        ).fetchall():
+            objects[(str(obj_type), str(obj_name), str(tbl_name))] = ' '.join(str(sql).split())
+    return {'tables': tables, 'objects': objects}
+
+
+def check_additive_schema_only(before: dict, after: dict) -> str | None:
+    """核验副本预演前后结构变更严格为只增不破坏（禁止删表、删/改已有列定义及删/改既有索引或触发器）。
+
+    注意：本校验守住结构层只增不破坏；若 `kind='schema'` 步骤夹带少量行级写入，由预演耗时门槛与写锁超时共同兜底。
+    :param before: 预演前结构快照。
+    :param after: 预演后结构快照。
+    :return: 严格只增时返回 None；发现非只增变更时返回具体原因文本。
+    """
+    before_tables = before.get('tables') or {}
+    after_tables = after.get('tables') or {}
+    for table, before_cols in before_tables.items():
+        if table not in after_tables:
+            return f'检测到删除既有表 {table}'
+        after_cols = after_tables[table]
+        for col, sig in before_cols.items():
+            if col not in after_cols:
+                return f'检测到删除既有列 {table}.{col}'
+            if after_cols[col] != sig:
+                return f'检测到变更既有列定义 {table}.{col}'
+    before_objects = before.get('objects') or {}
+    after_objects = after.get('objects') or {}
+    for key, before_sql in before_objects.items():
+        if key not in after_objects:
+            return f'检测到删除既有数据库对象 {key[0]}:{key[1]}'
+        if after_objects[key] != before_sql:
+            return f'检测到改写既有数据库对象 {key[0]}:{key[1]}'
+    return None
+
+
+def _is_transient_auto_activity(item: str) -> bool:
+    """判定活动是否为无人工操作也会周期自动运行、可随切前 `slot-drain` 自然收口的短活动。
+
+    :param item: `UPDATE_GATE` 活动名称。
+    :return: 命中自动短周期白名单时为 True。
+    """
+    return item.startswith(_TRANSIENT_BACKGROUND_PREFIXES) or item in _TRANSIENT_AUTO_ACTIVITIES
+
+
+def describe_orchestrator_blockers(snapshot: dict) -> list[str]:
+    """提取编排快照中真正阻塞蓝绿切流的活动与环境阻断明细，供日志与中止报错使用。
+
     :param snapshot: 编排 `runtime_snapshot` 响应。
-    :return: 存在活跃长任务或无法排除未知控制活动时为 True。
+    :return: 脱敏后的阻塞项说明列表；无阻塞项返回空列表。
     """
     if not isinstance(snapshot, dict):
-        return True
+        return ['编排运行快照无效']
     gate = snapshot.get('gate') if isinstance(snapshot.get('gate'), dict) else snapshot
     control_active = snapshot.get('control_active')
     if control_active is None:
@@ -150,27 +322,46 @@ def orchestrator_has_long_tasks(snapshot: dict) -> bool:
     if activities is None:
         activities = []
     if not isinstance(activities, (list, tuple)):
-        return True
+        return ['编排活动列表格式无效']
+    reasons: list[str] = []
     non_stream: list[str] = []
     for item in activities:
         if not isinstance(item, str):
-            return True
+            reasons.append('存在未知类型的编排活动')
+            continue
         if item.startswith(_LONG_TASK_PREFIXES):
-            return True
+            reasons.append(f'活跃长任务({item})')
+            non_stream.append(item)
+            continue
         if not item.startswith('job:node-stream:'):
             non_stream.append(item)
     active_count = int(control_active or 0)
     if active_count > 0:
-        # 必须逐条核对全部 control_active 均有可信明细且全为短周期后台巡检，
-        # 避免漏报未知活动（如 activities 为空）或放过写管理请求与节点后台作业。
         if len(non_stream) < active_count:
-            return True
-        if not all(item.startswith(_TRANSIENT_BACKGROUND_PREFIXES) for item in non_stream):
-            return True
+            reasons.append(f'存在未明示的控制活动(control_active={active_count}, 明细={len(non_stream)})')
+        for item in non_stream:
+            if not _is_transient_auto_activity(item) and not item.startswith(_LONG_TASK_PREFIXES):
+                reasons.append(f'活跃控制活动({item})')
     for env in snapshot.get('environments') or ():
-        if env.get('blockers'):
-            return True
-    return False
+        if isinstance(env, dict) and env.get('blockers'):
+            env_name = env.get('name') or env.get('environment_id') or 'unknown'
+            reasons.append(f"环境 {env_name}: {'；'.join(str(b) for b in env['blockers'])}")
+    return list(dict.fromkeys(reasons))
+
+
+def orchestrator_has_long_tasks(snapshot: dict) -> bool:
+    """判断蓝组编排是否存在会阻塞蓝绿交接的活跃长任务或非自动后台控制活动。
+
+    注意：`system_updates.py:runtime_snapshot` 将门禁字段直接展开在顶层（`control_active` / `activities`），
+    同时兼容嵌套 `gate` 结构；网关上的在途 API/SSE/WS 请求不计入编排长任务，切流期间 100% 保持流动。
+    无人工操作也会周期运行的 5 类自动短周期活动（`background:*`、`agy-environment-preparation`、
+    `agy-auth:cleanup`、`cluster-node-image-cleanup`、`account-work-recovery`）在切流前发 `slot-drain` 后
+    会自然退出并由 `wait_source_orchestrator_quiesced` 实证等零，不应误阻断蓝绿切流；
+    若 `activities` 明细不足以覆盖 `control_active` 或含任意其他控制活动，仍严格 fail-closed 拦截。
+    :param snapshot: 编排 `runtime_snapshot` 响应。
+    :return: 存在活跃长任务或无法排除未知控制活动时为 True。
+    """
+    return bool(describe_orchestrator_blockers(snapshot))
 
 
 def has_only_transient_env_lock_blockers(snapshot: dict) -> bool:

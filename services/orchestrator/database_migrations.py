@@ -6,6 +6,7 @@ import ast
 import hashlib
 import json
 import sqlite3
+import time
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
@@ -177,13 +178,14 @@ def schema_checksum(path: Path | None = None) -> str:
 
 
 def migration_plan(connection: sqlite3.Connection, target: int | None = None, *, registry: dict | None = None,
-                   verified_database: bool = False) -> dict:
+                   verified_database: bool = False, check_integrity: bool | None = None) -> dict:
     """只读校验登记和台账，兼容后来已验证的增量结构。
 
     :param connection: 当前 SQLite 连接。
     :param target: 目标版本，省略时使用当前程序最大版本。
     :param registry: 内部已校验登记，默认来自固定源码。
     :param verified_database: 启动前是否核对了本次冻结库的完整性证明。
+    :param check_integrity: 可选显式覆盖完整性扫描开关（在线模式在副本已验完后跳过全库扫描）。
     :return: 当前计划；已知摘要被改写或版本不连续时拒绝。
     """
     registry = registry or load_registry(Path(__file__).with_name('database-migration-registry.json'), 'bench')
@@ -204,7 +206,8 @@ def migration_plan(connection: sqlite3.Connection, target: int | None = None, *,
         verify_agy_environment_schema(connection)
     if any(row[0] == 'bench.agy-nodes.6' for row in rows):
         verify_agy_node_schema(connection)
-    validate_structure(connection, completed=current > 0, check_integrity=not verified_database or current != target)
+    run_integrity = (not verified_database or current != target) if check_integrity is None else bool(check_integrity)
+    validate_structure(connection, completed=current > 0, check_integrity=run_integrity)
     if any(step['id'] == 'bench.cluster.2' and step['version'] <= current for step in steps):
         _validate_cluster_structure(connection)
     if any(step['id'] == 'bench.node-executions.3' and step['version'] <= current for step in steps):
@@ -217,7 +220,8 @@ def migration_plan(connection: sqlite3.Connection, target: int | None = None, *,
 
 
 def apply_migrations(connection: sqlite3.Connection, operation_id: str | None = None, target: int | None = None,
-                     *, registry: dict | None = None, runners: dict | None = None, verified_database: bool = False) -> dict:
+                     *, registry: dict | None = None, runners: dict | None = None, verified_database: bool = False,
+                     online: bool = False) -> dict:
     """执行按版本登记的幂等迁移，后来兼容结构保持当前数据。
 
     :param connection: 本库连接，调用方负责关闭。
@@ -226,6 +230,8 @@ def apply_migrations(connection: sqlite3.Connection, operation_id: str | None = 
     :param registry: 内部可注入的已校验登记。
     :param runners: 内部迁移实现与摘要计算函数，CLI 不接受该字段。
     :param verified_database: 本次升级已核验同一实际库。仅完整台账与目标一致时复用扫描。
+    :param online: 为 True 时进入在线蓝绿增量模式：跳过写锁内全库 integrity_check，
+        在 BEGIN IMMEDIATE 写事务内复核台账幂等并统计真实写锁耗时 ddl_duration_ms。
     :return: 完成后的计划。
     """
     operation_id = operation_id or str(uuid.uuid4())
@@ -243,19 +249,24 @@ def apply_migrations(connection: sqlite3.Connection, operation_id: str | None = 
             lambda: schema_checksum(Path(__file__).with_name('agy_environment_schema.py'))),
         'bench.agy-nodes.6': (initialize_agy_node_schema,
             lambda: schema_checksum(Path(__file__).with_name('agy_node_schema.py')))}
-    plan = migration_plan(connection, target, registry=registry, verified_database=verified_database)
+    plan = migration_plan(connection, target, registry=registry, verified_database=verified_database,
+        check_integrity=False if online else None)
     for step in registry['steps'][:plan['target_version']]:
         runner = runners.get(step['id'])
         if not runner or runner[1]() != step['checksum']:
             raise ValueError('数据库迁移定义未登记或摘要被改写')
     if plan['current_version'] >= plan['target_version']:
-        return plan
+        return {**plan, 'ddl_duration_ms': 0} if online else plan
+    ddl_duration_ms = 0
     for step in plan['steps']:
         if step['state'] == 'completed':
             continue
         runner = runners.get(step['id'])
         if not runner or runner[1]() != step['checksum']:
             raise ValueError('数据库迁移定义未登记或摘要被改写')
+        if online and step['id'] == 'bench.baseline.1':
+            raise ValueError('基线表重建迁移不支持在线模式')
+        step_started = time.monotonic()
         if step['id'] == 'bench.baseline.1':
             # 旧计划迁移自带事务和表重建；完整成功后登记，保留原幂等恢复行为。
             runner[0](connection)
@@ -266,36 +277,69 @@ def apply_migrations(connection: sqlite3.Connection, operation_id: str | None = 
             connection.execute("""CREATE TABLE IF NOT EXISTS system_schema_migrations (
                 migration_id TEXT PRIMARY KEY, version INTEGER NOT NULL UNIQUE,
                 checksum TEXT NOT NULL, applied_at TEXT NOT NULL, operation_id TEXT NOT NULL)""")
-            if step['id'] != 'bench.baseline.1':
-                runner[0](connection)
-            validate_structure(connection, completed=True)
-            if step['id'] == 'bench.cluster.2':
-                _validate_cluster_structure(connection)
-            if step['id'] == 'bench.node-executions.3':
-                _validate_node_execution_structure(connection)
-            if step['id'] == 'bench.node-login-drafts.4':
-                _validate_node_login_draft_structure(connection)
-            connection.execute('INSERT INTO system_schema_migrations VALUES(?,?,?,?,?)',
-                (step['id'], step['version'], step['checksum'], datetime.now(timezone.utc).isoformat(), operation_id))
-    return migration_plan(connection, target, registry=registry)
+            already_applied = False
+            if online:
+                # 在同一写事务内复核台账前缀与当前步登记，保证并发重试幂等且防止乱序跳过。
+                recorded = [
+                    tuple(row) for row in connection.execute(
+                        'SELECT migration_id,version,checksum FROM system_schema_migrations ORDER BY version'
+                    ).fetchall()
+                ]
+                expected_entry = (step['id'], step['version'], step['checksum'])
+                if len(recorded) >= step['version']:
+                    if recorded[step['version'] - 1] != expected_entry:
+                        raise ValueError('数据库迁移台账版本或摘要与当前程序不符')
+                    already_applied = True
+                elif len(recorded) != step['version'] - 1:
+                    raise ValueError('数据库迁移台账版本链无效')
+            if not already_applied:
+                if step['id'] != 'bench.baseline.1':
+                    runner[0](connection)
+                validate_structure(connection, completed=True, check_integrity=not online)
+                if step['id'] == 'bench.cluster.2':
+                    _validate_cluster_structure(connection)
+                if step['id'] == 'bench.node-executions.3':
+                    _validate_node_execution_structure(connection)
+                if step['id'] == 'bench.node-login-drafts.4':
+                    _validate_node_login_draft_structure(connection)
+                if step['id'] == 'bench.agy-environments.5':
+                    verify_agy_environment_schema(connection)
+                if step['id'] == 'bench.agy-nodes.6':
+                    verify_agy_node_schema(connection)
+                connection.execute('INSERT INTO system_schema_migrations VALUES(?,?,?,?,?)',
+                    (step['id'], step['version'], step['checksum'], datetime.now(timezone.utc).isoformat(), operation_id))
+        if online:
+            ddl_duration_ms += int(round((time.monotonic() - step_started) * 1000))
+    finished = migration_plan(connection, target, registry=registry, check_integrity=False if online else None)
+    if online:
+        finished['ddl_duration_ms'] = ddl_duration_ms
+    return finished
 
 
 def main() -> None:
-    """执行固定的离线数据库维护入口。@return None。"""
+    """执行固定的离线或在线增量数据库维护入口。@return None。"""
     parser = argparse.ArgumentParser(description='本地数据库迁移维护')
     parser.add_argument('action', choices=('plan', 'apply', 'verify'))
     parser.add_argument('--operation-id', required=True)
     parser.add_argument('--target-version', type=int)
     parser.add_argument('--database', type=Path, default=Path('/data/db.sqlite'))
+    parser.add_argument('--online', action='store_true')
     args = parser.parse_args()
     if str(uuid.UUID(args.operation_id)) != args.operation_id:
         raise ValueError('数据库迁移操作身份无效')
+    if args.online and args.action != 'apply':
+        raise ValueError('仅 apply 动作支持在线迁移模式')
     if args.database.is_symlink() or args.database.parent != args.database.parent.resolve():
         raise ValueError('数据库迁移路径必须为真实文件')
     mode = 'rwc' if args.action == 'apply' else 'ro'
-    with closing(sqlite3.connect(args.database.absolute().as_uri() + '?mode=' + mode, uri=True)) as connection:
+    timeout = 15.0 if args.online else 5.0
+    with closing(sqlite3.connect(args.database.absolute().as_uri() + '?mode=' + mode, uri=True, timeout=timeout)) as connection:
         connection.row_factory = sqlite3.Row
-        result = apply_migrations(connection, args.operation_id, args.target_version) if args.action == 'apply' else migration_plan(connection, args.target_version)
+        if args.online:
+            connection.execute('PRAGMA busy_timeout=15000')
+            connection.execute('PRAGMA foreign_keys=ON')
+        result = (apply_migrations(connection, args.operation_id, args.target_version, online=args.online)
+            if args.action == 'apply' else migration_plan(connection, args.target_version))
         if args.action == 'verify' and result['current_version'] < result['target_version']:
             raise ValueError('数据库迁移尚未完成')
         print(json.dumps(result, ensure_ascii=False))
