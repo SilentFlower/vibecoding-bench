@@ -40,7 +40,7 @@ from system_update_image_records import (CONFIG_SHA, IMAGE_RETAINED_RETRY_SECOND
     IMAGE_WRITE_RETRY_SECONDS, NODE_KEY, PAGE_SIZE, canonical_uuid, image_record, image_retention_lock,
     image_write_grace, protection_keys)
 from system_update_bluegreen import (DEFAULT_BLUE_DRAIN_HOLD_MS, DEFAULT_INGRESS_HOLD_MS,
-    FallbackToOfflinePath, opposite_slot)
+    FallbackToOfflinePath, opposite_slot, wait_source_orchestrator_quiesced)
 from system_update_gate import CONTROL_HEALTH_TIMEOUT_SECONDS, read_ingress_upstream
 from system_update_rollout import REMOTE_NODE_COMPLETED_PATH
 
@@ -56,6 +56,11 @@ EVENT_LIMIT = 200
 MAX_SSE_SUBSCRIBERS = 8
 SSE_KEEPALIVE_SECONDS = 15.0
 PREFETCH_JOIN_TIMEOUT_SECONDS = 25
+BLUE_ORCH_QUIESCE_HOLD_MS = 15000
+BLUE_ORCH_QUIESCE_TIMEOUT_SECONDS = 10.0
+# hold 阶段短租期为 4.0s（严格短于 5.0s 入口 hold）；预提交校验须在 3.2s 内完成，
+# 为原子提交、/_ingress/switch 与升级持久排空预留至少 0.8s 安全余量，杜绝旧编排租期失效后仍跨提交点。
+BLUE_CUTOVER_PRE_COMMIT_BUDGET_SECONDS = 3.2
 _LOG = logging.getLogger(__name__)
 
 _PHASE_EVENTS = {
@@ -715,6 +720,8 @@ class SystemUpdater:
             if (self.state.get('active_operation') or self.activating_tui_kernel
                     or body['expected_revision'] != self.state['revision']):
                 raise UpdateConflict('平台现场版本已经变化，请刷新后确认')
+            if action in ('install', 'rollback') and self._blue_drain_in_progress():
+                raise UpdateConflict('上一轮蓝绿切流的旧槽仍在排空退场，请等待旧槽退场完成后再试')
             if action != 'rollback':
                 catalog = validate_index(self.state.get('catalog', {}))
                 if not any(entry['release'] == body['target_release'] and entry['manifest']['sha256'] == body['target_manifest_sha256']
@@ -889,6 +896,50 @@ class SystemUpdater:
             operation['completion_revision'] = self.state['revision']
             self._phase(operation, phase, **fields)
 
+    def _blue_drain_in_progress(self) -> bool:
+        """检查上一轮蓝绿切流的旧槽是否仍在排空退场，防止连续安装复用或误毁正在排空的旧槽。
+
+        :return: 存在活跃排空线程或持久化 `draining_slot` 容器仍在运行（或归属无法确认）时为 True。
+        """
+        with self.lock:
+            if self.blue_drain_worker is not None and self.blue_drain_worker.is_alive():
+                return True
+        gate_dir = getattr(self.backend, 'gate', None) or (self.root / 'gate')
+        try:
+            upstream = read_ingress_upstream(gate_dir)
+        except Exception:
+            return True
+        draining_slot = upstream.get('draining_slot') if isinstance(upstream, dict) else None
+        if draining_slot not in ('blue', 'green'):
+            return False
+        active_slot = upstream.get('active_slot')
+        slot_controls_fn = getattr(self.backend, 'slot_controls', None)
+        running = True
+        if callable(slot_controls_fn):
+            try:
+                controls = slot_controls_fn(draining_slot, require_both=False)
+                running = any((item.get('State') or {}).get('Running') for item in (controls or {}).values())
+            except Exception:
+                running = True
+        if active_slot in ('blue', 'green') and active_slot != draining_slot:
+            # 若原排空线程因临时故障退出或更新器重启，自动补启后台排空收口，避免后续安装持续卡在 409。
+            self._start_blue_drain(draining_slot, active_slot)
+            return True
+        return running
+
+    def _wait_source_orchestrator_quiesced(self, source_slot: str, *, timeout: float) -> None:
+        """等待并实证确认原槽位编排后台调度与非流长任务均已静止。
+
+        :param source_slot: 待确认静止的原槽位名。
+        :param timeout: 最长等待秒数。
+        :return: None；未能在时限内确认静止时抛出 RuntimeError。
+        """
+        quiesce_fn = getattr(self.backend, 'wait_source_orchestrator_quiesced', None)
+        if callable(quiesce_fn):
+            quiesce_fn(source_slot, timeout=timeout)
+        else:
+            wait_source_orchestrator_quiesced(self.backend, source_slot, timeout=timeout)
+
     def _start_blue_drain(self, source_slot: str, target_slot: str) -> None:
         """启动后台蓝组排空观测线程：追踪旧槽活跃账号并在连接归零或宽限到期后优雅退场。
 
@@ -994,7 +1045,10 @@ class SystemUpdater:
         standby_started = False
         firewall_expanded = False
         holding = False
-        blue_drained = False
+        blue_gw_drained = False
+        blue_orch_drained = False
+        kernel_applied_here = False
+        kernel = None
         stage_thread = None
         stage_result: dict = {}
         try:
@@ -1043,33 +1097,54 @@ class SystemUpdater:
                 self._finish(operation, 'cancelled')
                 return True
 
+            # 2.5 入口暂存与不可逆提交前先令原编排停接新巡检/新写并实证静止（用户 API 零停顿）：
+            # 若在途后台巡检（如 20s 远端额度 SSH）或预热窗口内新进入的长任务/node_image_fetch 未能在窗口内收口，
+            # 切前干净回退并恢复蓝组编排，绝不在不可逆切流后超时落入 reconcile。
+            blue_orch_drained = True
+            self.backend.slot_request(
+                source_slot, 'orchestrator', '/internal/slot-drain',
+                {'drain_hold_ms': BLUE_ORCH_QUIESCE_HOLD_MS, 'persistent': False},
+            )
+            try:
+                self._wait_source_orchestrator_quiesced(source_slot, timeout=BLUE_ORCH_QUIESCE_TIMEOUT_SECONDS)
+            except RuntimeError as error:
+                raise TimeoutError(f'原槽位编排在切流前未能收口（{error}），蓝组保持在线运行，请稍后重试') from error
+
             # 3. 有界暂存热切（典型 200~800ms，上限 5s）：切前失败零副作用回退蓝组。
             operation['bluegreen']['phase'] = 'holding'
             self._phase(operation, 'verifying')
-            self.backend.ingress_request('/_ingress/hold', {'hold_timeout_ms': DEFAULT_INGRESS_HOLD_MS})
+            hold_started = time.monotonic()
             holding = True
+            self.backend.ingress_request('/_ingress/hold', {'hold_timeout_ms': DEFAULT_INGRESS_HOLD_MS})
+            blue_gw_drained = True
             self.backend.slot_request(
                 source_slot, 'gateway', '/admin/runtime/system-update/slot-drain',
                 {'drain_hold_ms': DEFAULT_BLUE_DRAIN_HOLD_MS, 'persistent': False},
             )
+            # 同步将原编排短租期收口至 4000ms（严格短于 5000ms hold），维持崩溃自愈先恢复蓝组再放行暂存的不变量。
             self.backend.slot_request(
                 source_slot, 'orchestrator', '/internal/slot-drain',
                 {'drain_hold_ms': DEFAULT_BLUE_DRAIN_HOLD_MS, 'persistent': False},
             )
-            blue_drained = True
             self.backend.slot_request(target_slot, 'gateway', '/internal/standby/activate-serving', {})
             self.backend.slot_request(target_slot, 'orchestrator', '/internal/standby/activate-serving', {})
             self.backend.verify_slot_health(target_slot, operation, selected, plan)
             operation['account_rollout'] = self.backend.stage_local_rollout(operation, selected)
+            if time.monotonic() - hold_started >= BLUE_CUTOVER_PRE_COMMIT_BUDGET_SECONDS:
+                raise TimeoutError('切流前校验耗时超过蓝组短租期安全预算，已自动回退蓝组，请稍后重试')
             if kernel and 'applied' not in kernel and not operation['account_rollout']:
                 if self.backend.tui_kernel_rollout_blockers(kernel):
                     raise ValueError('仍有原 sender 运行，待停止或换版后重试系统更新')
+                kernel_applied_here = True
                 kernel['applied'] = self.backend.update_tui_kernel(kernel, 'apply')['selection']
             self._record(operation)
 
-            # 不可逆提交点：在同一原子持久化锁内同步落盘 current 与 release_started=True，绝不再回滚。
+            # 不可逆提交点：在 _retention_change() 锁内先做最终预算复核（覆盖取锁与持久化抖动），
+            # 确认未超蓝组 4000ms 短租期安全预算后再原子落盘 current 与 release_started=True。
             self._phase(operation, 'committing')
             with self._retention_change():
+                if time.monotonic() - hold_started >= BLUE_CUTOVER_PRE_COMMIT_BUDGET_SECONDS:
+                    raise TimeoutError('切流前校验耗时超过蓝组短租期安全预算，已自动回退蓝组，请稍后重试')
                 selected['installed_at'] = utc_now()
                 if operation.get('after'):
                     selected['data_versions'] = operation['after']
@@ -1095,24 +1170,8 @@ class SystemUpdater:
                 {'drain_hold_ms': DEFAULT_BLUE_DRAIN_HOLD_MS, 'persistent': True},
             )
 
-            # 4. 取得蓝组编排静止实证后再交接后台循环所有权给绿组（未确认静止则抛错进入前向对账）。
-            quiesce_fn = getattr(self.backend, 'wait_source_orchestrator_quiesced', None)
-            if callable(quiesce_fn):
-                quiesce_fn(source_slot, timeout=5.0)
-            else:
-                quiesce_deadline = time.monotonic() + 5.0
-                quiesced = False
-                while time.monotonic() < quiesce_deadline:
-                    try:
-                        blue_orch = self.backend.slot_request(source_slot, 'orchestrator', '/internal/standby/ready', timeout=2.0)
-                        if int(blue_orch.get('control_active') or 0) == 0:
-                            quiesced = True
-                            break
-                    except Exception:
-                        pass
-                    time.sleep(0.1)
-                if not quiesced:
-                    raise RuntimeError('原槽位编排后台调度尚未确认静止，进入前向对账')
+            # 4. 切流持久排空后二次实证原编排静止（通常首次探测即通过），再交接后台循环所有权给绿组。
+            self._wait_source_orchestrator_quiesced(source_slot, timeout=BLUE_ORCH_QUIESCE_TIMEOUT_SECONDS)
             self.backend.slot_request(target_slot, 'gateway', '/internal/standby/activate-background', {})
             self.backend.slot_request(target_slot, 'orchestrator', '/internal/standby/activate-background', {})
             reopened = utc_now()
@@ -1149,21 +1208,31 @@ class SystemUpdater:
                 except Exception:
                     operation['phase'] = 'reconcile'
                 return True
-            # 切前失败零副作用回退：销毁绿组 -> 恢复蓝组接单 -> 取消暂存 -> 收敛防火墙。
-            if standby_started:
+            # 切前失败零副作用回退：先按已尝试角色幂等恢复蓝组接单 -> 再解除入口暂存（杜绝 503 窗口）-> 恢复切前激活内核 -> 销毁绿组 -> 收敛防火墙。
+            if blue_gw_drained:
                 try:
-                    self.backend.destroy_slot(target_slot, graceful_seconds=5)
+                    self.backend.slot_request(source_slot, 'gateway', '/admin/runtime/system-update/slot-resume', {})
                 except Exception:
                     pass
-            if blue_drained:
-                for role, path in (('gateway', '/admin/runtime/system-update/slot-resume'), ('orchestrator', '/internal/slot-resume')):
-                    try:
-                        self.backend.slot_request(source_slot, role, path, {})
-                    except Exception:
-                        pass
+            if blue_orch_drained:
+                try:
+                    self.backend.slot_request(source_slot, 'orchestrator', '/internal/slot-resume', {})
+                except Exception:
+                    pass
             if holding:
                 try:
                     self.backend.ingress_request('/_ingress/abort-hold', {})
+                except Exception:
+                    pass
+            if kernel_applied_here and kernel:
+                try:
+                    self.backend.update_tui_kernel(kernel, 'restore')
+                    kernel.pop('applied', None)
+                except Exception:
+                    pass
+            if standby_started:
+                try:
+                    self.backend.destroy_slot(target_slot, graceful_seconds=5)
                 except Exception:
                     pass
             if firewall_expanded:

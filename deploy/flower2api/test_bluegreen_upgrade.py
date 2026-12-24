@@ -20,7 +20,9 @@ from runtime_files import atomic_json, atomic_text
 from source_layout import source_path
 from system_update_bluegreen import (
     FallbackToOfflinePath,
+    TRANSIENT_ENV_LOCK_BLOCKER,
     drain_retired_slot,
+    has_only_transient_env_lock_blockers,
     online_backup_databases,
     orchestrator_has_long_tasks,
     reconcile_bluegreen_commit,
@@ -33,7 +35,8 @@ from system_update_database import restore_snapshot, verify_snapshot
 from system_update_gate import INGRESS_UPSTREAM_FILE, read_ingress_upstream
 from system_update_host import HostDeployment
 from system_update_image_records import _managed_control
-from system_updater import SystemUpdater
+import system_updater as system_updater_mod
+from system_updater import SystemUpdater, UpdateConflict
 from upgrade_system_updater import adopt_bluegreen, recover_upgrade, upgrade
 import test_system_updater as updater_tests
 import test_system_upgrade as upgrade_tests
@@ -64,7 +67,7 @@ class BlueGreenDeploymentStub(updater_tests.FakeDeployment):
 
     def __init__(self, root: Path, data: Path, *, fail_at: str | None = None,
                  fallback_after_backup: bool = False, blue_active_accounts: list[int] | None = None,
-                 local_account_id: int = 27) -> None:
+                 local_account_id: int = 27, blue_orch_ready_sequence: list[dict] | None = None) -> None:
         super().__init__()
         self.root = root
         self.data = data
@@ -73,6 +76,8 @@ class BlueGreenDeploymentStub(updater_tests.FakeDeployment):
         self.fallback_after_backup = fallback_after_backup
         self.local_account_id = local_account_id
         self.blue_active_accounts = list(blue_active_accounts or [])
+        self.blue_orch_ready_sequence = list(blue_orch_ready_sequence or [])
+        self.blue_orch_ready_calls = 0
         self.blue_drain_polls = 0
         self.events: list[tuple] = []
         self.rollout_calls: list[str] = []
@@ -144,10 +149,18 @@ class BlueGreenDeploymentStub(updater_tests.FakeDeployment):
 
     def slot_request(self, slot, service, path, body=None, timeout=15.0):
         self.events.append(('slot_request', slot, service, path, body))
+        if (path == '/internal/slot-drain' and service == 'orchestrator'
+                and isinstance(body, dict) and body.get('drain_hold_ms') == 4000
+                and body.get('persistent') is False and self.fail_at == 'orch_slot_drain_in_hold'):
+            raise RuntimeError('合成暂存窗内编排排空失败')
         if path == '/internal/standby/activate-serving' and self.fail_at == 'activate_serving':
             raise ValueError('合成绿组 serving 激活失败')
         if path == '/internal/standby/ready':
-            return {'ready': True, 'stage': 'active', 'control_active': 0, 'draining': True}
+            if slot == 'blue' and service == 'orchestrator' and self.blue_orch_ready_sequence:
+                idx = min(self.blue_orch_ready_calls, len(self.blue_orch_ready_sequence) - 1)
+                self.blue_orch_ready_calls += 1
+                return dict(self.blue_orch_ready_sequence[idx])
+            return {'ready': True, 'stage': 'active', 'control_active': 0, 'draining': True, 'activities': []}
         if path == '/admin/runtime/system-update/status':
             self.blue_drain_polls += 1
             if self.blue_active_accounts and not self.blue_released.is_set():
@@ -499,6 +512,42 @@ class BlueGreenUpgradeTests(unittest.TestCase):
         self.assertFalse(orchestrator_has_long_tasks({'control_active': 0, 'activities': [], 'environments': []}))
         self.assertTrue(orchestrator_has_long_tasks({'control_active': 1, 'activities': [], 'environments': []}))
         self.assertTrue(orchestrator_has_long_tasks({'control_active': 0, 'activities': ['job:cli:abc'], 'environments': []}))
+        # 仅含短周期后台巡检（background:*）与远端转发流（job:node-stream:*）时允许蓝绿切流；
+        # 未知漏报活动、写管理请求、NodeJobThread 后台作业、定时批任务与真实长任务均严格拦截。
+        self.assertFalse(orchestrator_has_long_tasks({
+            'control_active': 1,
+            'activities': ['job:node-stream:c491a4ba', 'background:QuotaGuard.tick'],
+            'environments': [],
+        }))
+        self.assertFalse(orchestrator_has_long_tasks({
+            'control_active': 2,
+            'activities': ['background:QuotaGuard.tick', 'background:OAuthRefreshScheduler._tick'],
+            'environments': [],
+        }))
+        self.assertTrue(orchestrator_has_long_tasks({
+            'control_active': 2,
+            'activities': ['background:QuotaGuard.tick'],
+            'environments': [],
+        }))
+        for blocking_activity in (
+            'http:management',
+            'job:node-background',
+            'scheduler:_execute',
+            'job:cluster-node-install:4',
+        ):
+            self.assertTrue(
+                orchestrator_has_long_tasks({
+                    'control_active': 1,
+                    'activities': [blocking_activity],
+                    'environments': [],
+                }),
+                f'{blocking_activity} 必须阻塞蓝绿切流',
+            )
+        self.assertTrue(orchestrator_has_long_tasks({
+            'control_active': 1,
+            'activities': ['job:cluster-node-install:4', 'continuation', 'background:QuotaGuard.tick'],
+            'environments': [],
+        }))
 
         class _BusyBlueBackend:
             def slot_controls(self, slot, require_both=False):
@@ -509,6 +558,32 @@ class BlueGreenUpgradeTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, '尚未确认静止'):
             wait_source_orchestrator_quiesced(_BusyBlueBackend(), 'blue', timeout=0.25, poll_interval=0.05)
+
+        class _NodeFetchBlueBackend:
+            def slot_controls(self, slot, require_both=False):
+                return {'orchestrator': {'Id': 'orch-blue', 'State': {'Running': True}}}
+
+            def slot_request(self, slot, role, path, body=None, timeout=2.0):
+                # P1-02：node_image_fetch 期间 control_active 临时归零，但 activities 仍留有真实节点安装活动。
+                return {
+                    'ready': True, 'stage': 'active', 'control_active': 0, 'draining': True,
+                    'activities': ['job:cluster-node-install:4', 'continuation'],
+                }
+
+        with self.assertRaisesRegex(RuntimeError, 'job:cluster-node-install:4'):
+            wait_source_orchestrator_quiesced(_NodeFetchBlueBackend(), 'blue', timeout=0.25, poll_interval=0.05)
+
+        class _NodeStreamOnlyBlueBackend:
+            def slot_controls(self, slot, require_both=False):
+                return {'orchestrator': {'Id': 'orch-blue', 'State': {'Running': True}}}
+
+            def slot_request(self, slot, role, path, body=None, timeout=2.0):
+                return {
+                    'ready': True, 'stage': 'active', 'control_active': 0, 'draining': True,
+                    'activities': ['job:node-stream:c491a4ba'],
+                }
+
+        wait_source_orchestrator_quiesced(_NodeStreamOnlyBlueBackend(), 'blue', timeout=0.25, poll_interval=0.05)
 
     def test_p1_01_adopt_bluegreen_and_topology_aware_offline_startup(self) -> None:
         """P1-01 回归：`adopt_bluegreen` 完成首次单槽到 `ingress + blue` 接管，且已接管部署走离线切换/恢复时不启动冲突的旧 `gateway`。"""
@@ -614,6 +689,310 @@ class BlueGreenUpgradeTests(unittest.TestCase):
             compose_invocations,
             [('--profile', 'bluegreen', 'up', '-d', '--no-deps', 'ingress', 'gateway-green', 'orchestrator-green')],
         )
+
+    def test_pre_commit_orch_quiesce_delayed_clear_timeout_and_node_fetch(self) -> None:
+        """P1-01/P1-02 回归：在途后台巡检延迟归零顺利无感切流；超期或预热期进入 node_image_fetch 均在提交前干净回退，绝不落入 reconcile。"""
+        # 场景 1：QuotaGuard.tick 在切前静止等待内延迟收口 → 切流成功，且在 /_ingress/hold 前已静止，后台激活严格在静止后执行。
+        base, engine, stub = self._new_updater_base(
+            local_account_id=0,
+            blue_orch_ready_sequence=[
+                {'ready': True, 'stage': 'active', 'control_active': 1, 'draining': True,
+                 'activities': ['background:QuotaGuard.tick']},
+                {'ready': True, 'stage': 'active', 'control_active': 1, 'draining': True,
+                 'activities': ['background:QuotaGuard.tick', 'job:node-stream:aa11']},
+                {'ready': True, 'stage': 'active', 'control_active': 0, 'draining': True,
+                 'activities': ['job:node-stream:aa11']},
+            ],
+        )
+        submitted = engine.submit('install', base.request())
+        result = self._wait_terminal(engine, submitted['operation_id'])
+        self.assertEqual(result['phase'], 'succeeded')
+        self.assertGreaterEqual(stub.blue_orch_ready_calls, 3)
+        hold_idx = stub.events.index(('ingress_request', '/_ingress/hold', {'hold_timeout_ms': 5000}))
+        pre_drain_idx = stub.events.index(
+            ('slot_request', 'blue', 'orchestrator', '/internal/slot-drain',
+             {'drain_hold_ms': system_updater_mod.BLUE_ORCH_QUIESCE_HOLD_MS, 'persistent': False})
+        )
+        bg_idx = stub.events.index(('slot_request', 'green', 'orchestrator', '/internal/standby/activate-background', {}))
+        self.assertLess(pre_drain_idx, hold_idx, '原编排预排空必须在 /_ingress/hold 之前完成，不拖慢入口流量')
+        self.assertLess(hold_idx, bg_idx)
+        if engine.blue_drain_worker:
+            engine.blue_drain_worker.join(5)
+
+        # 场景 2：QuotaGuard.tick 超过切前静止窗口（例如远端 20s SSH 超时）→ 在不可逆提交与 hold 之前干净回退，不落 reconcile。
+        base2, engine2, stub2 = self._new_updater_base(
+            local_account_id=0,
+            blue_orch_ready_sequence=[
+                {'ready': True, 'stage': 'active', 'control_active': 1, 'draining': True,
+                 'activities': ['background:QuotaGuard.tick']},
+            ],
+        )
+        with patch.object(system_updater_mod, 'BLUE_ORCH_QUIESCE_TIMEOUT_SECONDS', 0.25):
+            submitted2 = engine2.submit('install', base2.request())
+            result2 = self._wait_terminal(engine2, submitted2['operation_id'])
+        self.assertEqual(result2['phase'], 'failed')
+        self.assertFalse(stub2.env_committed)
+        self.assertFalse(any(e[0] == 'ingress_request' and e[1] == '/_ingress/hold' for e in stub2.events))
+        self.assertIn(('slot_request', 'blue', 'orchestrator', '/internal/slot-resume', {}), stub2.events)
+        self.assertIn(('destroy_slot', 'green', 5), stub2.events)
+        self.assertEqual(stub2.firewall_updates[-1], ['gw-blue', 'orch-blue'])
+
+        # 场景 3：预热期间新进节点安装进入 node_image_fetch（control_active=0 但 activities 含 job:cluster-node-install:4）→ 切前拦截回退。
+        base3, engine3, stub3 = self._new_updater_base(
+            local_account_id=0,
+            blue_orch_ready_sequence=[
+                {'ready': True, 'stage': 'active', 'control_active': 0, 'draining': True,
+                 'activities': ['job:cluster-node-install:4', 'continuation']},
+            ],
+        )
+        with patch.object(system_updater_mod, 'BLUE_ORCH_QUIESCE_TIMEOUT_SECONDS', 0.25):
+            submitted3 = engine3.submit('install', base3.request())
+            result3 = self._wait_terminal(engine3, submitted3['operation_id'])
+        self.assertEqual(result3['phase'], 'failed')
+        self.assertFalse(stub3.env_committed)
+        self.assertIn('job:cluster-node-install:4', result3.get('error') or '')
+        self.assertIn(('slot_request', 'blue', 'orchestrator', '/internal/slot-resume', {}), stub3.events)
+
+    def test_p1_04_partial_slot_drain_failure_resumes_gateway_before_abort_hold(self) -> None:
+        """P1-04 回归：暂存窗内网关排空成功但编排排空失败时，必须先恢复蓝组网关接单再解除入口暂存，杜绝 503 窗口。"""
+        base, engine, stub = self._new_updater_base(local_account_id=0, fail_at='orch_slot_drain_in_hold')
+        submitted = engine.submit('install', base.request())
+        result = self._wait_terminal(engine, submitted['operation_id'])
+        self.assertEqual(result['phase'], 'failed')
+        self.assertFalse(stub.env_committed)
+        gw_resume_idx = stub.events.index(('slot_request', 'blue', 'gateway', '/admin/runtime/system-update/slot-resume', {}))
+        orch_resume_idx = stub.events.index(('slot_request', 'blue', 'orchestrator', '/internal/slot-resume', {}))
+        abort_hold_idx = stub.events.index(('ingress_request', '/_ingress/abort-hold', {}))
+        self.assertLess(gw_resume_idx, abort_hold_idx, '必须先恢复蓝组网关接单再 abort-hold，避免暂存请求打到排空态网关返回 503')
+        self.assertLess(orch_resume_idx, abort_hold_idx)
+
+    def test_p1_03_block_consecutive_install_during_drain_and_guard_slot_ownership(self) -> None:
+        """P1-03 回归：旧槽排空期间拒绝连续安装复用旧槽，且排空退场销毁前复核槽位归属绝不误毁已重新启用的槽位。"""
+        base, engine, stub = self._new_updater_base(blue_active_accounts=[27], local_account_id=0)
+        submitted = engine.submit('install', base.request())
+        result = self._wait_terminal(engine, submitted['operation_id'])
+        self.assertEqual(result['phase'], 'succeeded')
+        self.assertIsNotNone(engine.blue_drain_worker)
+        self.assertTrue(engine.blue_drain_worker.is_alive())
+
+        # 旧槽仍在排空时再次提交安装必须被拒绝，防止覆盖正在排空的蓝槽或被旧排空线程误毁。
+        second_req = {**base.request(), 'operation_id': str(uuid.uuid4()), 'expected_revision': engine.state['revision']}
+        with self.assertRaisesRegex(UpdateConflict, '仍在排空退场'):
+            engine.submit('install', second_req)
+
+        # 释放原连接并等排空线程自然收口后，核验 drain_retired_slot 的归属守卫：若槽位已被重新激活为 active，绝不调用 destroy_slot。
+        stub.blue_released.set()
+        engine.blue_drain_worker.join(5)
+        stub.events.clear()
+        write_ingress_upstream(
+            stub.gate,
+            active_slot='blue',
+            draining_slot='green',
+            draining_gateway_url='http://10.88.1.2:5674',
+            activation_epoch=3,
+        )
+        outcome = drain_retired_slot(stub, 'blue', 'green', grace_seconds=0.2, poll_interval=0.05)
+        self.assertFalse(outcome['retired'])
+        self.assertEqual(outcome['reason'], 'ownership_changed')
+        self.assertFalse(any(e[0] == 'destroy_slot' and e[1] == 'blue' for e in stub.events))
+
+    def test_p1_05_can_bluegreen_cutover_retries_transient_env_lock_contention(self) -> None:
+        """P1-05 回归：更新页只读轮询引发的瞬时环境锁竞争经有界短重读后正常通过蓝绿预检，持续阻断或真实长任务继续拦截。"""
+        transient = {
+            'control_active': 0,
+            'activities': [],
+            'environments': [{'environment_id': 'e1', 'blockers': [TRANSIENT_ENV_LOCK_BLOCKER]}],
+        }
+        mixed_long_task = {
+            'control_active': 1,
+            'activities': ['job:cluster-node-install:4'],
+            'environments': [{'environment_id': 'e1', 'blockers': [TRANSIENT_ENV_LOCK_BLOCKER]}],
+        }
+        other_blocker = {
+            'control_active': 0,
+            'activities': [],
+            'environments': [{'environment_id': 'e1', 'blockers': ['账号角色或镜像归属待核对']}],
+        }
+        self.assertTrue(has_only_transient_env_lock_blockers(transient))
+        self.assertFalse(has_only_transient_env_lock_blockers(mixed_long_task))
+        self.assertFalse(has_only_transient_env_lock_blockers(other_blocker))
+
+        base = updater_tests.SystemUpdaterTests()
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        host = HostDeployment(base.policy)
+        op = {'action': 'install', 'rolling_accounts': True, 'original': {'selection': {'control': {'reference': 'img-old'}}}}
+        sel = {'selection': {'control': {'reference': 'img-new'}}}
+        snapshots = iter([
+            transient,
+            {'control_active': 1, 'activities': ['background:QuotaGuard.tick'], 'environments': [{'environment_id': 'e1', 'blockers': []}]},
+        ])
+        with patch.object(host, 'active_slot', return_value='blue'), \
+             patch.object(host, 'verify_images', return_value={'control': {'Config': {'Labels': {'vibebench.control-bluegreen': '1'}}}}), \
+             patch.object(host, '_image_inspect', return_value={'Config': {'Labels': {'vibebench.control-bluegreen': '1'}}}), \
+             patch('system_update_host.zero_ddl_migrations_required', return_value=True), \
+             patch.object(host, 'ingress_container', return_value={'Id': 'ing-1'}), \
+             patch.object(host, 'ingress_request', return_value={'active_upstream': 'http://gateway-blue:5674'}), \
+             patch.object(host, '_runtime_snapshot', side_effect=lambda **kwargs: next(snapshots)), \
+             patch('system_update_host.time.sleep', return_value=None):
+            eligible, slot = host.can_bluegreen_cutover(op, sel, None)
+        self.assertTrue(eligible)
+        self.assertEqual(slot, 'blue')
+
+        # 存在未清理的 draining_slot 时，can_bluegreen_cutover 也必须同步拦截。
+        write_ingress_upstream(host.gate, active_slot='blue', draining_slot='green', draining_gateway_url='http://10.88.1.2:5674', activation_epoch=2)
+        with patch.object(host, 'active_slot', return_value='blue'):
+            eligible2, slot2 = host.can_bluegreen_cutover(op, sel, None)
+        self.assertFalse(eligible2)
+        self.assertIsNone(slot2)
+
+        # P1-07：capture(control_only=True) 首次撞锁时同样执行有界重读，确保写入 operation['before'] 的环境角色完整；
+        # 若 before 仍留有阻断项，can_bluegreen_cutover 必须拒绝放行蓝绿，避免 stage_local_rollout 误判 needs_check。
+        complete_env = {
+            'environment_id': 'e1', 'generation': 1, 'state': 'ready', 'name': 'acct-1',
+            'account_id': 1, 'gateway_account_id': 27,
+            'roles': {'sender': {'id': 's1', 'image_id': 'img-acct', 'state': 'running'}},
+            'origin': {'release': 'ci-123-1'},
+            'blockers': [],
+        }
+        capture_snapshots = iter([
+            {'phase': 'idle', 'control_active': 0, 'activities': [],
+             'environments': [{'environment_id': 'e1', 'roles': {}, 'origin': None, 'blockers': [TRANSIENT_ENV_LOCK_BLOCKER]}]},
+            {'phase': 'idle', 'control_active': 0, 'activities': [], 'environments': [complete_env]},
+        ])
+        host.env.parent.mkdir(parents=True, exist_ok=True)
+        atomic_text(host.env, 'V3_RELEASE=ci-123-1\n')
+        current_sel = {
+            'selection': {'control': {'reference': 'img-old', 'config_digest': 'sha256:' + 'a' * 64, 'release': 'ci-123-1'}},
+        }
+        with patch.object(host, 'values', return_value={}), \
+             patch.object(host, 'verify_images', return_value={'control': {'Id': 'sha256:' + 'a' * 64}}), \
+             patch.object(host, 'controls', return_value={
+                 'gateway': {'Id': 'gw-1', 'Image': 'sha256:' + 'a' * 64, 'NetworkSettings': {'Networks': {}}},
+                 'orchestrator': {'Id': 'orch-1', 'Image': 'sha256:' + 'a' * 64, 'NetworkSettings': {'Networks': {}}},
+             }), \
+             patch('system_update_host._container_image_matches', return_value=True), \
+             patch.object(host, 'metadata', return_value={}), \
+             patch.object(host, '_runtime_snapshot', side_effect=lambda *a, **kw: next(capture_snapshots)), \
+             patch('system_update_host.time.sleep', return_value=None):
+            captured = host.capture(current_sel, central_only=True, control_only=True)
+        self.assertEqual(captured['environments'], [complete_env])
+
+        # 若 before 仍保留缺项阻断，即便后续预检快照正常，can_bluegreen_cutover 也必须拦截蓝绿。
+        write_ingress_upstream(host.gate, active_slot='blue', draining_slot=None, draining_gateway_url=None, activation_epoch=2)
+        op_incomplete_before = {**op, 'before': {'environments': [{'environment_id': 'e1', 'blockers': [TRANSIENT_ENV_LOCK_BLOCKER]}]}}
+        with patch.object(host, 'active_slot', return_value='blue'), \
+             patch.object(host, 'verify_images', return_value={'control': {'Config': {'Labels': {'vibebench.control-bluegreen': '1'}}}}), \
+             patch.object(host, '_image_inspect', return_value={'Config': {'Labels': {'vibebench.control-bluegreen': '1'}}}), \
+             patch('system_update_host.zero_ddl_migrations_required', return_value=True), \
+             patch.object(host, 'ingress_container', return_value={'Id': 'ing-1'}), \
+             patch.object(host, 'ingress_request', return_value={'active_upstream': 'http://gateway-blue:5674'}), \
+             patch.object(host, '_runtime_snapshot', return_value={'control_active': 0, 'activities': [], 'environments': [complete_env]}):
+            eligible3, slot3 = host.can_bluegreen_cutover(op_incomplete_before, sel, None)
+        self.assertFalse(eligible3)
+        self.assertIsNone(slot3)
+
+    def test_p1_06_drain_survives_transient_docker_error_and_auto_revives_dead_worker(self) -> None:
+        """P1-06 回归：排空期间遇到一次性 Docker 查询异常不断链；排空线程意外退出后下次提交自动补启排空收口，避免永久 409。"""
+        base, engine, stub = self._new_updater_base(local_account_id=0)
+        write_ingress_upstream(
+            stub.gate,
+            active_slot='green',
+            draining_slot='blue',
+            draining_gateway_url='http://10.88.0.2:5674',
+            activation_epoch=2,
+        )
+        # 1. drain_retired_slot 首次调用 slot_controls 抛临时 Docker 异常，第二次恢复后正常优雅退场并清理 draining_slot。
+        orig_slot_controls = stub.slot_controls
+        calls = {'n': 0}
+
+        def flaky_slot_controls(slot=None, *, require_both=True):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise RuntimeError('docker inspect 临时超时')
+            return orig_slot_controls(slot, require_both=require_both)
+
+        with patch.object(stub, 'slot_controls', side_effect=flaky_slot_controls):
+            outcome = drain_retired_slot(stub, 'blue', 'green', grace_seconds=1.0, poll_interval=0.05)
+        self.assertTrue(outcome['retired'])
+        self.assertTrue(outcome['drained_cleanly'])
+        self.assertIsNone(read_ingress_upstream(stub.gate)['draining_slot'])
+
+        # 2. 模拟排空线程已死但 gate 仍持久化 draining_slot='blue'：submit 拒绝本次安装的同时自动补启后台排空，收口后下次安装可正常受理。
+        write_ingress_upstream(
+            stub.gate,
+            active_slot='green',
+            draining_slot='blue',
+            draining_gateway_url='http://10.88.0.2:5674',
+            activation_epoch=2,
+        )
+        self.assertIsNone(engine.blue_drain_worker)
+        with self.assertRaisesRegex(UpdateConflict, '仍在排空退场'):
+            engine.submit('install', base.request())
+        self.assertIsNotNone(engine.blue_drain_worker, '必须自动补启后台排空线程而非永久 409 卡死')
+        engine.blue_drain_worker.join(5)
+        self.assertIsNone(read_ingress_upstream(stub.gate)['draining_slot'])
+        # 旧槽已自动退场收口，重新提交安装即可正常执行并成功。
+        req2 = {**base.request(), 'operation_id': str(uuid.uuid4()), 'expected_revision': engine.state['revision']}
+        submitted = engine.submit('install', req2)
+        result = self._wait_terminal(engine, submitted['operation_id'])
+        self.assertEqual(result['phase'], 'succeeded')
+        if engine.blue_drain_worker:
+            engine.blue_drain_worker.join(5)
+
+    def test_p1_01_hold_pre_commit_budget_exceeded_aborts_before_commit(self) -> None:
+        """P1-01 回归：hold 内激活/验收耗时超过短租期安全预算时，严禁跨过不可逆提交点，必须恢复蓝组并取消暂存。"""
+        base, engine, stub = self._new_updater_base(local_account_id=0)
+        orig_verify = stub.verify_slot_health
+
+        def slow_verify(slot, operation, selected, plan=None):
+            time.sleep(0.25)
+            return orig_verify(slot, operation, selected, plan)
+
+        with patch.object(stub, 'verify_slot_health', side_effect=slow_verify), \
+             patch.object(system_updater_mod, 'BLUE_CUTOVER_PRE_COMMIT_BUDGET_SECONDS', 0.12):
+            submitted = engine.submit('install', base.request())
+            result = self._wait_terminal(engine, submitted['operation_id'])
+        self.assertEqual(result['phase'], 'failed')
+        self.assertFalse(stub.env_committed)
+        self.assertIn('短租期安全预算', result.get('error') or '')
+        gw_resume_idx = stub.events.index(('slot_request', 'blue', 'gateway', '/admin/runtime/system-update/slot-resume', {}))
+        orch_resume_idx = stub.events.index(('slot_request', 'blue', 'orchestrator', '/internal/slot-resume', {}))
+        abort_hold_idx = stub.events.index(('ingress_request', '/_ingress/abort-hold', {}))
+        self.assertLess(gw_resume_idx, abort_hold_idx)
+        self.assertLess(orch_resume_idx, abort_hold_idx)
+        self.assertIn(('destroy_slot', 'green', 5), stub.events)
+
+        # P1-01 + P1-08：若切前 update_tui_kernel('apply') 成功但进入 _retention_change() 锁时因取锁抖动跨过短租期安全预算，
+        # 锁内复核必须拦截提交并在回退阶段调用 update_tui_kernel('restore') 还原中央内核选择，不留脏激活态。
+        base2, engine2, stub2 = self._new_updater_base(local_account_id=0)
+        kernel_plan = {'image': 'img-acct-new', 'request': {'operation_id': 'op-k1', 'target_image': 'img-acct-new'}}
+        kernel_actions: list[str] = []
+
+        def fake_update_kernel(plan, action):
+            kernel_actions.append(action)
+            return {'selection': {'action': action}}
+
+        orig_retention = engine2._retention_change
+
+        def delayed_commit_retention():
+            # 模拟进入不可逆提交点取 _retention_change() 锁时的磁盘/跨进程锁竞争耗时。
+            if 'apply' in kernel_actions and 'restore' not in kernel_actions:
+                time.sleep(0.2)
+            return orig_retention()
+
+        with patch.object(stub2, 'plan_tui_kernel', return_value=dict(kernel_plan), create=True), \
+             patch.object(stub2, 'tui_kernel_rollout_blockers', return_value=[], create=True), \
+             patch.object(stub2, 'update_tui_kernel', side_effect=fake_update_kernel, create=True), \
+             patch.object(engine2, '_retention_change', side_effect=delayed_commit_retention), \
+             patch.object(system_updater_mod, 'BLUE_CUTOVER_PRE_COMMIT_BUDGET_SECONDS', 0.12):
+            submitted2 = engine2.submit('install', base2.request())
+            result2 = self._wait_terminal(engine2, submitted2['operation_id'])
+        self.assertEqual(result2['phase'], 'failed')
+        self.assertFalse(stub2.env_committed)
+        self.assertIn('短租期安全预算', result2.get('error') or '')
+        self.assertEqual(kernel_actions, ['stage', 'apply', 'restore'])
+        self.assertNotIn('applied', result2.get('tui_kernel') or {})
 
 
 if __name__ == '__main__':

@@ -58,6 +58,7 @@ from system_update_bluegreen import (
     FallbackToOfflinePath,
     container_bridge_ip,
     drain_retired_slot as _drain_retired_slot,
+    has_only_transient_env_lock_blockers,
     ingress_container as _find_ingress_container,
     ingress_request as _send_ingress_request,
     online_backup_databases as _online_backup_databases,
@@ -926,6 +927,13 @@ class HostDeployment:
                     {**current['selection']['control'], 'digest': current['selection']['control']['config_digest']}):
                 raise ValueError('实际控制服务与当前安装记录不符')
         evidence = self._runtime_snapshot(central_only, control_only=True) if control_only else self._runtime_snapshot(central_only)
+        if control_only and evidence.get('phase') != 'blocked':
+            # P1-07：首次 control_only 采集若与更新页只读轮询撞锁，做 1.5s 有界重读以确保写入 operation['before']
+            # 的环境角色与镜像归属完整，避免蓝绿放行后 stage_local_rollout 误判 needs_check。
+            lock_deadline = time.monotonic() + 1.5
+            while has_only_transient_env_lock_blockers(evidence) and time.monotonic() < lock_deadline:
+                time.sleep(0.15)
+                evidence = self._runtime_snapshot(central_only, control_only=True)
         if evidence.get('agy_update_blockers'):
             raise ValueError('。'.join(evidence['agy_update_blockers']))
         if evidence.get('phase') != 'blocked' and not control_only:
@@ -1610,6 +1618,9 @@ class HostDeployment:
         source_slot = self.active_slot()
         if source_slot not in ('blue', 'green'):
             return False, None
+        upstream = read_ingress_upstream(self.gate)
+        if isinstance(upstream, dict) and upstream.get('draining_slot'):
+            return False, None
         try:
             images = self.verify_images(selected['selection'])
             before_image = self._image_inspect(operation['original']['selection']['control']['reference'])
@@ -1626,8 +1637,17 @@ class HostDeployment:
             status = self.ingress_request('/_ingress/status', timeout=5.0)
             if not isinstance(status, dict) or not status.get('active_upstream'):
                 return False, None
+            # 若首次 capture 经有界重读后仍留下环境阻断（roles/origin 缺项），绝不放行蓝绿，避免 stage_local_rollout 误判 needs_check。
+            for env in (operation.get('before') or {}).get('environments') or ():
+                if isinstance(env, dict) and env.get('blockers'):
+                    return False, None
             # 蓝组编排不得有正在执行的 CLI/project/migration/login 长任务；网关在途 API/SSE/WS 允许继续流动。
+            # 若仅命中更新页只读轮询导致的瞬时环境锁竞争，执行 1.5s 有界短重读复判，避免误退回离线停机。
             snapshot = self._runtime_snapshot(central_only=True, timeout=5.0, control_only=True)
+            retry_deadline = time.monotonic() + 1.5
+            while has_only_transient_env_lock_blockers(snapshot) and time.monotonic() < retry_deadline:
+                time.sleep(0.15)
+                snapshot = self._runtime_snapshot(central_only=True, timeout=5.0, control_only=True)
             if orchestrator_has_long_tasks(snapshot):
                 return False, None
         except Exception:

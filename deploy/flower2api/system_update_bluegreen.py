@@ -40,6 +40,12 @@ _LONG_TASK_PREFIXES = (
     'cluster-node-install:', 'job:cluster-node-install:',
     'cluster-node-remove:', 'job:cluster-node-remove:',
 )
+# 仅 @background_activity 装饰的短周期后台巡检（如 QuotaGuard.tick / OAuthRefreshScheduler._tick）
+# 可随 slot-drain 自然收口并由切前 wait_source_orchestrator_quiesced 实证等零；
+# 写管理请求（http:management）、NodeJobThread（job:node-background）与定时批任务（scheduler:*）均继续严格拦截。
+_TRANSIENT_BACKGROUND_PREFIXES = ('background:',)
+# 更新页只读轮询（environment_sources）短暂持有环境锁时，_rollout_environment 非阻塞取锁失败返回的瞬时阻断文案。
+TRANSIENT_ENV_LOCK_BLOCKER = '环境正在维护，镜像归属待核对'
 
 
 class FallbackToOfflinePath(RuntimeError):
@@ -126,8 +132,11 @@ def orchestrator_has_long_tasks(snapshot: dict) -> bool:
 
     注意：`system_updates.py:runtime_snapshot` 将门禁字段直接展开在顶层（`control_active` / `activities`），
     同时兼容嵌套 `gate` 结构；网关上的在途 API/SSE/WS 请求不计入编排长任务，切流期间 100% 保持流动。
+    纯短周期后台巡检（`@background_activity`，如 `background:QuotaGuard.tick`）在切流发 `slot-drain` 后
+    会自然退出并由 `wait_source_orchestrator_quiesced` 实证等零，不应误阻断蓝绿切流；
+    若 `activities` 明细不足以覆盖 `control_active` 或含任意非 `background:` 控制活动，仍严格 fail-closed 拦截。
     :param snapshot: 编排 `runtime_snapshot` 响应。
-    :return: 存在活跃长任务时为 True。
+    :return: 存在活跃长任务或无法排除未知控制活动时为 True。
     """
     if not isinstance(snapshot, dict):
         return True
@@ -135,18 +144,54 @@ def orchestrator_has_long_tasks(snapshot: dict) -> bool:
     control_active = snapshot.get('control_active')
     if control_active is None:
         control_active = gate.get('control_active')
-    if int(control_active or 0) > 0:
-        return True
     activities = snapshot.get('activities')
     if activities is None:
-        activities = gate.get('activities') or []
+        activities = gate.get('activities')
+    if activities is None:
+        activities = []
+    if not isinstance(activities, (list, tuple)):
+        return True
+    non_stream: list[str] = []
     for item in activities:
-        if isinstance(item, str) and item.startswith(_LONG_TASK_PREFIXES):
+        if not isinstance(item, str):
+            return True
+        if item.startswith(_LONG_TASK_PREFIXES):
+            return True
+        if not item.startswith('job:node-stream:'):
+            non_stream.append(item)
+    active_count = int(control_active or 0)
+    if active_count > 0:
+        # 必须逐条核对全部 control_active 均有可信明细且全为短周期后台巡检，
+        # 避免漏报未知活动（如 activities 为空）或放过写管理请求与节点后台作业。
+        if len(non_stream) < active_count:
+            return True
+        if not all(item.startswith(_TRANSIENT_BACKGROUND_PREFIXES) for item in non_stream):
             return True
     for env in snapshot.get('environments') or ():
         if env.get('blockers'):
             return True
     return False
+
+
+def has_only_transient_env_lock_blockers(snapshot: dict) -> bool:
+    """判定快照是否仅因更新页只读轮询导致的瞬时环境锁竞争而暂时阻塞，不存在其他长任务或真实故障。
+
+    :param snapshot: 编排 `runtime_snapshot` 响应。
+    :return: 仅存在瞬时环境锁竞争阻断、值得有界短重读复判时为 True。
+    """
+    if not isinstance(snapshot, dict):
+        return False
+    blockers: list = []
+    for env in snapshot.get('environments') or ():
+        if not isinstance(env, dict):
+            return False
+        env_blockers = env.get('blockers') or ()
+        if not isinstance(env_blockers, (list, tuple)):
+            return False
+        blockers.extend(env_blockers)
+    if not blockers or not all(item == TRANSIENT_ENV_LOCK_BLOCKER for item in blockers):
+        return False
+    return not orchestrator_has_long_tasks({**snapshot, 'environments': []})
 
 
 def wait_source_orchestrator_quiesced(
@@ -156,13 +201,13 @@ def wait_source_orchestrator_quiesced(
     timeout: float = 5.0,
     poll_interval: float = 0.1,
 ) -> None:
-    """等待并实证确认原槽位编排新调度已完全静止，严禁在探测异常或未静止时盲目激活新槽后台循环。
+    """等待并实证确认原槽位编排新调度及非流活动（含预取中的长任务）已完全静止，严禁未静止时盲目交接。
 
     :param backend: `HostDeployment` 实例。
     :param source_slot: 已置入排空态的原槽位名。
     :param timeout: 最长等待秒数。
     :param poll_interval: 轮询间隔秒数。
-    :return: None；超时仍未确认静止时抛出 RuntimeError 触发前向对账。
+    :return: None；超时仍未确认静止时抛出 RuntimeError。
     """
     deadline = time.monotonic() + max(0.2, timeout)
     last_error: str | None = None
@@ -174,9 +219,22 @@ def wait_source_orchestrator_quiesced(
             return
         try:
             status = backend.slot_request(source_slot, 'orchestrator', '/internal/standby/ready', timeout=2.0)
-            if int(status.get('control_active') or 0) == 0 and status.get('draining') is True:
+            # 同步核验 activities：node_image_fetch 期间控制计数会临时扣除，但 activities 仍保留真实节点安装项，
+            # 仅允许远端转发流（job:node-stream:*）存活，任何其他非流活动都意味着旧编排尚未真正静止。
+            raw_activities = status.get('activities') if 'activities' in status else ()
+            if isinstance(raw_activities, (list, tuple)):
+                non_stream = [
+                    item for item in raw_activities
+                    if not (isinstance(item, str) and item.startswith('job:node-stream:'))
+                ]
+            else:
+                non_stream = ['<invalid-activities>']
+            if int(status.get('control_active') or 0) == 0 and status.get('draining') is True and not non_stream:
                 return
-            last_error = f"control_active={status.get('control_active')}, draining={status.get('draining')}"
+            last_error = (
+                f"control_active={status.get('control_active')}, draining={status.get('draining')}"
+                + (f', non_stream={non_stream[:4]}' if non_stream else '')
+            )
         except Exception as error:
             last_error = type(error).__name__
         time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
@@ -672,7 +730,17 @@ def drain_retired_slot(
         while True:
             if stop_event is not None and stop_event.is_set():
                 return {'retired': False, 'reason': 'stopped', 'source_slot': source_slot}
-            controls = backend.slot_controls(source_slot, require_both=False)
+            try:
+                controls = backend.slot_controls(source_slot, require_both=False)
+            except Exception:
+                # Docker 临时抖动视为旧槽尚未确认空闲，继续在宽限内重试，避免排空线程异常早退留下孤立旧槽。
+                if time.monotonic() >= deadline:
+                    break
+                if stop_event is not None:
+                    stop_event.wait(poll_interval)
+                else:
+                    time.sleep(poll_interval)
+                continue
             if not controls or not any((c.get('State') or {}).get('Running') for c in controls.values()):
                 drained_cleanly = True
                 break
@@ -713,6 +781,19 @@ def drain_retired_slot(
     finally:
         if on_active_accounts is not None:
             on_active_accounts(set())
+
+    # 销毁前复核持久化槽位归属：若期间旧槽已被重新启用为 active 或不再登记为 draining_slot，严禁误毁。
+    current = read_ingress_upstream(backend.gate)
+    if current is not None and (
+        current.get('active_slot') == source_slot or current.get('draining_slot') != source_slot
+    ):
+        return {
+            'retired': False,
+            'reason': 'ownership_changed',
+            'drained_cleanly': drained_cleanly,
+            'source_slot': source_slot,
+            'target_slot': target_slot,
+        }
 
     # 发送优雅 SIGTERM（30s 宽限以便 gateway 刷盘 DiagnosticsStore）后移除旧槽容器。
     backend.destroy_slot(source_slot, graceful_seconds=30)
