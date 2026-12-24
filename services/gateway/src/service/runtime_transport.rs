@@ -1680,8 +1680,10 @@ pub(super) async fn ready_tui_sender(
         if registered.is_none()
             && !transport.fixture
             && transport.binding.release_id != configured_account_release()
+            && !is_authorized_previous_remote_binding(&transport.binding)
         {
-            // 滚动更新的旧本机绑定仍可被发现。仅已登记回执可以继续使用该发行的发送器。
+            // 滚动更新的旧本机绑定仍可被发现。仅已登记回执（或经宿主 remote_nodes 精确放行的远端滚动账号）
+            // 可以继续使用旧发行发送器。
             return Err(TuiV2Unavailable::BindingUnverified);
         }
         let status = tui_status(
@@ -3620,6 +3622,61 @@ fn remote_rollout_matches(
 fn remote_node_key_from_endpoint(endpoint: &reqwest::Url) -> Option<&str> {
     let rest = endpoint.path().strip_prefix(NODE_RELAY_PREFIX)?;
     rest.split('/').nth(1)
+}
+
+/// 核对远端绑定在给定中继基址与宿主滚动记录下是否允许承接 CC V2 新轮。
+/// @param binding 已核验的发送器绑定。@param runtime_url 中央编排中继基址。
+/// @param deployment 部署标识。@param control 当前控制发行。@param release 当前目标账号发行。
+/// @param record 宿主 `account-rollout-<control>.json` 记录。
+/// @return 仅当绑定指向合法远端中继且精确命中 `remote_nodes` 授权项时返回 true；本机与未授权远端返回 false。
+#[cfg(any(unix, test))]
+fn is_authorized_previous_remote_binding_with(
+    binding: &TransportBinding,
+    runtime_url: &str,
+    deployment: &str,
+    control: &str,
+    release: &str,
+    record: &Value,
+) -> bool {
+    if deployment.is_empty() || release.is_empty() || runtime_url.is_empty() {
+        return false;
+    }
+    let (Ok(endpoint), Ok(base)) = (
+        reqwest::Url::parse(&binding.endpoint),
+        reqwest::Url::parse(runtime_url),
+    ) else {
+        return false;
+    };
+    let deployment_key = format!("{:x}", Sha256::digest(deployment.as_bytes()));
+    remote_endpoint_matches(&endpoint, &base, &binding.environment_id, &deployment_key[..12])
+        && remote_node_key_from_endpoint(&endpoint).is_some_and(|node_key| {
+            remote_rollout_matches(record, binding, node_key, deployment, control, release)
+        })
+}
+
+/// 核对远端绑定是否处于宿主 `remote_nodes` 签发的跨版本滚动放行范围。
+/// @param binding 已通过 `validate_existing_binding` 核验的发送器绑定。
+/// @return 属于已授权远端滚动旧发行时返回 true；本机或未授权远端返回 false。
+#[cfg(unix)]
+fn is_authorized_previous_remote_binding(binding: &TransportBinding) -> bool {
+    let deployment = std::env::var("V3_DEPLOYMENT_ID").unwrap_or_default();
+    let runtime_url = std::env::var("V3_RUNTIME_URL").unwrap_or_default();
+    let release = configured_account_release();
+    read_account_rollout().is_some_and(|(control, record)| {
+        is_authorized_previous_remote_binding_with(
+            binding,
+            &runtime_url,
+            &deployment,
+            &control,
+            &release,
+            &record,
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn is_authorized_previous_remote_binding(_binding: &TransportBinding) -> bool {
+    false
 }
 
 #[cfg(not(unix))]
@@ -7484,5 +7541,105 @@ mod tests {
         assert_eq!(tui_sender_key(&legacy, false), tui_sender_key(&blue, false));
         assert_eq!(tui_sender_key(&legacy, false), tui_sender_key(&green, false));
         assert_ne!(tui_binding_key(&legacy, false), tui_binding_key(&other, false));
+    }
+
+    /// 核对 P1-03：蓝绿跨账号发行期间，`ready_tui_sender` 仅放行经 `remote_nodes` 精确授权的远端旧发行新轮，
+    /// 严禁放行本机旧发行或未授权远端旧发行。@return 无。
+    #[test]
+    fn remote_cc_v2_fresh_turn_release_check_allows_authorized_remote_and_blocks_local_or_rogue() {
+        let deployment = "us";
+        let dep_key = format!("{:x}", Sha256::digest(deployment.as_bytes()));
+        let dep_prefix = &dep_key[..12];
+        let node_key = "a".repeat(32);
+        let env_id = "e".repeat(32);
+        let runtime_url = "http://orchestrator-green:8000";
+
+        let remote_binding: TransportBinding = serde_json::from_value(json!({
+            "account_id": 16,
+            "environment_id": env_id,
+            "generation": 4,
+            "endpoint": format!("{runtime_url}/cluster-transports/v2/{dep_prefix}/{node_key}/{env_id}/2"),
+            "secret": "synthetic-service-secret-at-least-32-bytes",
+            "release_id": "ci-100-1",
+        }))
+        .unwrap();
+        let local_binding: TransportBinding = serde_json::from_value(json!({
+            "account_id": 16,
+            "environment_id": env_id,
+            "generation": 4,
+            "endpoint": format!("http://flower2api-{dep_prefix}-{env_id}:8091/"),
+            "secret": "synthetic-service-secret-at-least-32-bytes",
+            "release_id": "ci-100-1",
+        }))
+        .unwrap();
+        let record = json!({
+            "schema_version": 1,
+            "deployment": deployment,
+            "control_release": "ci-200-1",
+            "account_release": "ci-200-1",
+            "environments": {
+                &env_id: {
+                    "gateway_account_id": 16,
+                    "generation": 4,
+                    "origin": {
+                        "release": "ci-100-1",
+                        "environment_id": &env_id,
+                        "protocol": 1
+                    }
+                }
+            },
+            "remote_nodes": {
+                &node_key: {
+                    "previous_control_release": "ci-100-1",
+                    "previous_account_release": "ci-100-1",
+                    "environments": {
+                        &env_id: {
+                            "gateway_account_id": 16,
+                            "kind": "claude",
+                            "generation": 4,
+                            "release_id": "ci-100-1"
+                        }
+                    }
+                }
+            }
+        });
+
+        // 1. 经 remote_nodes 精确授权的远端旧发行 CC V2 新轮必须放行。
+        assert!(is_authorized_previous_remote_binding_with(
+            &remote_binding,
+            runtime_url,
+            deployment,
+            "ci-200-1",
+            "ci-200-1",
+            &record
+        ));
+        // 2. 即使本机旧发行记录也在 environments 中，新轮仍必须严格拒绝（只限远端滚动放行）。
+        assert!(!is_authorized_previous_remote_binding_with(
+            &local_binding,
+            runtime_url,
+            deployment,
+            "ci-200-1",
+            "ci-200-1",
+            &record
+        ));
+        // 3. 槽位中继基址不匹配或代次/发行不匹配时必须拒绝。
+        assert!(!is_authorized_previous_remote_binding_with(
+            &remote_binding,
+            "http://orchestrator-blue:8000",
+            deployment,
+            "ci-200-1",
+            "ci-200-1",
+            &record
+        ));
+        let mut wrong_release = remote_binding.clone();
+        wrong_release.release_id = "ci-999-1".into();
+        assert!(!is_authorized_previous_remote_binding_with(
+            &wrong_release,
+            runtime_url,
+            deployment,
+            "ci-200-1",
+            "ci-200-1",
+            &record
+        ));
     }
 }

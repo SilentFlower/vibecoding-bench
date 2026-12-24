@@ -9,7 +9,7 @@ import os
 import secrets
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from ssl import SSLContext
 from subprocess import SubprocessError
@@ -70,6 +70,31 @@ class _NodeResponse(StreamingResponse):
             await self.cleanup()
 
 
+_BINDING_IDENTITY_FIELDS = frozenset((
+    'account_id', 'environment_id', 'generation', 'release_id', 'secret', 'endpoint',
+))
+
+
+def extract_binding_capabilities(binding: dict[str, Any] | None) -> tuple[tuple[str, Any], ...]:
+    """提取发送器绑定中除核心身份与路由字段外的受控标量能力位。
+
+    供 node-control 热换窗与远端跨版本滚动期间复用已有绑定时原样回传，
+    避免丢失 ``agy_request_backend`` 等 V2 协议能力声明。
+
+    :param binding: 经远端节点核验返回的发送器绑定字典。
+    :return: 按键排序的不可变 ``(key, value)`` 元组。
+    """
+    if not isinstance(binding, dict):
+        return ()
+    return tuple(
+        (key, value)
+        for key, value in sorted(binding.items())
+        if key not in _BINDING_IDENTITY_FIELDS
+        and isinstance(key, str)
+        and isinstance(value, (str, int, bool))
+    )
+
+
 @dataclass(frozen=True)
 class NodeTransport:
     """一条中央已核对的账号节点发送通道。
@@ -82,6 +107,11 @@ class NodeTransport:
     :param generation: 实际 sender 代次。
     :param socket_path: 受保护 SSH 隧道 socket。
     :param secret: 仅供网关与 sender 使用的私有认证。
+    :param agy: 是否为 AGY 通道。
+    :param gateway_account_id: 对应网关账号 ID。
+    :param release_id: 已核验的账号运行发行标识。
+    :param binding_capabilities: 已核验的协议能力位键值对（如 ``agy_request_backend`` 与 ``agy_*_protocol``）。
+    :param reusable: 是否允许热换窗/跨版本快路径复用缓存能力；置 False 时仍保留 ``authorize`` 供在途热续轮使用。
     """
 
     node_id: int
@@ -95,6 +125,28 @@ class NodeTransport:
     agy: bool = False
     gateway_account_id: int | None = None
     release_id: str | None = None
+    binding_capabilities: tuple[tuple[str, Any], ...] = ()
+    reusable: bool = True
+
+    def project_binding(self, endpoint: str, *, account_id: int | None = None) -> dict[str, Any]:
+        """投影供网关消费的完整发送器绑定，保留已核验能力位且不覆盖权威身份与路由字段。
+
+        :param endpoint: 中央编排中继目标 URL。
+        :param account_id: 可选覆盖的网关账号 ID。
+        :return: 完整绑定字典。
+        """
+        resolved_account_id = account_id if account_id is not None else (
+            self.gateway_account_id if self.gateway_account_id is not None else self.account_id
+        )
+        return {
+            **dict(self.binding_capabilities),
+            'account_id': resolved_account_id,
+            'environment_id': self.environment_id,
+            'generation': self.generation,
+            'release_id': self.release_id,
+            'secret': self.secret,
+            'endpoint': endpoint,
+        }
 
 
 class NodeTransports:
@@ -130,6 +182,33 @@ class NodeTransports:
             if existing and existing.generation > entry.generation:
                 raise ValueError('节点发送器回执已过期')
             self.entries[key] = entry
+
+    def mark_stale(self, node_key: str, environment_id: str, revision: int) -> None:
+        """将单个环境的绑定缓存标记为不可快路径复用，同时保留中继授权供在途热工具轮与取消请求使用。
+
+        用于双监督器免排空换核或远端变更回执丢失场景：下一次前台准备会重新经远端刷新能力位，
+        而原热工具轮持有的冻结通道调用 `/internal/agy/tools` 或 `/internal/agy/cancel` 仍可正常鉴权。
+        :param node_key: 节点稳定身份。
+        :param environment_id: 固定环境身份。
+        :param revision: 分配版本。
+        :return: None。
+        """
+        key = (node_key, environment_id, revision)
+        with self.lock:
+            existing = self.entries.get(key)
+            if existing is not None and existing.reusable:
+                self.entries[key] = replace(existing, reusable=False)
+
+    def drop(self, node_key: str, environment_id: str, revision: int) -> None:
+        """定向摘除已确认停机环境的发送器绑定缓存，保留其他环境的活跃流计数与 SSH 隧道。
+
+        :param node_key: 节点稳定身份。
+        :param environment_id: 固定环境身份。
+        :param revision: 分配版本。
+        :return: None。
+        """
+        with self.lock:
+            self.entries.pop((node_key, environment_id, revision), None)
 
     def authorize(self, node_key: str, environment_id: str, revision: int, authorization: str, *, path: str = '') -> NodeTransport:
         """按当前权威归属与私有认证核对通道。
@@ -184,7 +263,7 @@ class NodeTransports:
         with self.store.lock:
             with self.lock:
                 entry = self.entries.get((node_key, environment_id, revision))
-            if (entry is None or entry.agy or entry.gateway_account_id != gateway_id
+            if (entry is None or entry.agy or not entry.reusable or entry.gateway_account_id != gateway_id
                     or entry.generation != generation or not entry.release_id):
                 return None
             entry = self.authorize(node_key, environment_id, revision, 'Bearer ' + entry.secret, path='internal/status')
@@ -201,7 +280,7 @@ class NodeTransports:
         with self.store.lock:
             with self.lock:
                 entry = self.entries.get((node_key, environment_id, revision))
-            if (entry is None or not entry.agy or entry.account_id != gateway_id
+            if (entry is None or not entry.agy or not entry.reusable or entry.account_id != gateway_id
                     or entry.generation != generation or not entry.release_id):
                 return None
             entry = self.authorize(node_key, environment_id, revision, 'Bearer ' + entry.secret, path='internal/status')

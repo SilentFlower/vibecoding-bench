@@ -21,7 +21,7 @@ from agy_node import AgyNode
 from agy_node_contract import AgyLocation, AgyPreparation
 from cluster_deployment import node_container_name
 from cluster_execution import NodeExecution
-from cluster_transport import NodeTransport
+from cluster_transport import NodeTransport, extract_binding_capabilities
 
 
 class AgyPlacement:
@@ -115,8 +115,10 @@ class AgyPlacement:
                 and remote_rollout.get('generation') == row['generation']
                 else None
             )
-            # node-control 热换窗（switching_control）或跨版本预热放行期间，优先复用已核验运行绑定，避免不必要触发 agy-prepare。
-            if (not background and service is not None and hasattr(service.transports, 'existing_agy')
+            # node-control 热换窗（switching_control）或跨版本预热放行期间，仅对处于 ready 态的环境
+            # 复用已核验运行绑定，避免不必要触发 agy-prepare 且绝不将请求发往已停机发送器。
+            if (not background and row.get('state') == 'ready'
+                    and service is not None and hasattr(service.transports, 'existing_agy')
                     and (prepared.get('phase') == 'switching_control' or allowed_prev_release is not None)):
                 existing = service.transports.existing_agy(
                     node['node_key'], row['environment_id'], assignment['revision'], row['generation'], account_id
@@ -129,14 +131,9 @@ class AgyPlacement:
                     deployment = hashlib.sha256(self.runtime.deployment.encode()).hexdigest()[:12]
                     base = os.environ.get('V3_RUNTIME_URL', 'http://orchestrator:8000').rstrip('/')
                     endpoint = f"{base}/cluster-transports/v2/{deployment}/{node['node_key']}/{row['environment_id']}/{assignment['revision']}"
-                    return {
-                        'account_id': account_id,
-                        'environment_id': existing.environment_id,
-                        'generation': existing.generation,
-                        'release_id': existing.release_id,
-                        'secret': existing.secret,
-                        'endpoint': endpoint,
-                    }
+                    # 复用已核验通道时必须连同 agy_request_backend 与 V2 协议能力位原样回传，
+                    # 避免热换窗或远端滚动放行期内网关误判为非 V2 通道并拒绝续轮。
+                    return existing.project_binding(endpoint, account_id=account_id)
             # 冷请求恰逢 node-control 热换窗时执行有界短等（≤5s），待新控制容器就绪再调用 agy-prepare。
             if not background and prepared.get('phase') == 'switching_control':
                 wait_until = time.monotonic() + 5.0
@@ -161,7 +158,8 @@ class AgyPlacement:
             path = self.service.connection(assignment['node_id']).sender_socket(row['environment_id'], address)
             self.service.transports.register(NodeTransport(node['id'], node['node_key'], account_id,
                 row['environment_id'], assignment['revision'], actual['generation'], path, binding['secret'],
-                agy=True, gateway_account_id=account_id, release_id=binding['release_id']))
+                agy=True, gateway_account_id=account_id, release_id=binding['release_id'],
+                binding_capabilities=extract_binding_capabilities(binding)))
             deployment = hashlib.sha256(self.runtime.deployment.encode()).hexdigest()[:12]
             base = os.environ.get('V3_RUNTIME_URL', 'http://orchestrator:8000').rstrip('/')
             endpoint = f"{base}/cluster-transports/v2/{deployment}/{node['node_key']}/{row['environment_id']}/{assignment['revision']}"
@@ -235,17 +233,42 @@ class AgyPlacement:
                 raise ValueError('AGY 环境归属或维护状态已变化')
             if assignment['kind'] == 'local':
                 return False, None
-            if action in ('stop', 'rebuild', 'reconcile', 'quiesce'):
-                with self._maintenance(account_id, body if action == 'quiesce' else None):
+            mutating_cache = action in ('kernel-set', 'kernel-apply', 'stop', 'rebuild', 'reconcile', 'quiesce')
+            dispatched = False
+            try:
+                if action in ('stop', 'rebuild', 'reconcile', 'quiesce'):
+                    with self._maintenance(account_id, body if action == 'quiesce' else None):
+                        dispatched = True
+                        result = self.exact(current, assignment, 'agy-control', action=action, body=body or {})
+                else:
+                    dispatched = mutating_cache
                     result = self.exact(current, assignment, 'agy-control', action=action, body=body or {})
-            else:
-                result = self.exact(current, assignment, 'agy-control', action=action, body=body or {})
+            except Exception:
+                # 远端变更已派发但回执或租约释放通信异常时，失效快路径复用缓存防止复用旧能力或已停发送器，
+                # 同时保留中继授权避免误杀仍在运行的原热工具轮。
+                if dispatched and mutating_cache:
+                    service = getattr(self, 'service', None)
+                    transports = getattr(service, 'transports', None)
+                    if transports is not None and hasattr(transports, 'mark_stale'):
+                        transports.mark_stale(assignment['node_key'], current['environment_id'], assignment['revision'])
+                raise
             actual = result['environment']
             if (actual.get('platform'), actual.get('gateway_account_id'), actual.get('account_id'),
                     actual.get('environment_id'), actual.get('generation')) != (
                     'antigravity', account_id, None, current['environment_id'], current['generation']):
                 raise ValueError('AGY 管理结果与当前环境不一致')
             self._mirror(current, assignment, actual)
+            # 换核仅失效快路径能力缓存（保留中继授权供双监督器免排空在途热工具轮回填）；
+            # 已确认停机/重建/静默后则直接摘除该环境绑定登记。
+            if mutating_cache:
+                service = getattr(self, 'service', None)
+                transports = getattr(service, 'transports', None)
+                if transports is not None:
+                    if action in ('kernel-set', 'kernel-apply'):
+                        if hasattr(transports, 'mark_stale'):
+                            transports.mark_stale(assignment['node_key'], current['environment_id'], assignment['revision'])
+                    elif hasattr(transports, 'drop'):
+                        transports.drop(assignment['node_key'], current['environment_id'], assignment['revision'])
             value = result['value']
             if action in ('kernel-read', 'kernel-set', 'kernel-apply') and isinstance(value, dict):
                 # kernel-apply 的真实返回把目录嵌在 value['catalog']，kernel-read/kernel-set 直接返回目录对象。

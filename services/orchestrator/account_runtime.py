@@ -1585,8 +1585,10 @@ class AccountRuntime:
         :param prepare_tui: 网关已请求准备固定交互 CLI。
         :return: 当前账号传输绑定，含受限服务秘密
         """
-        # 旧发送器只在宿主明确授权期间复用，重建始终使用当前配置的目标镜像。
-        if os.environ.get('V3_UPDATE_GATE_DIR') and not prepare_tui:
+        # 旧发送器只在宿主明确授权期间复用，重建始终使用当前配置的目标镜像；
+        # 远端节点（node_key 非空）跨账号发行逐号滚动期间，CC V2 新轮（prepare_tui=True）同样优先复用
+        # 仍在运行且获宿主授权的旧发送器（未运行或本机旧发行仍沿用原 prepare_tui 准备路径）。
+        if os.environ.get('V3_UPDATE_GATE_DIR') and (not prepare_tui or self.node_key is not None):
             binding = self.existing_transport(account, rollout_only=True)
             if binding:
                 return binding

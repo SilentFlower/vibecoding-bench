@@ -50,7 +50,7 @@ from cluster_migration_maintenance import paused_migration_lease, paused_migrati
 from cluster_node_recovery import RESTORE_NODE_DATA
 from cluster_profile_reader import profile_reader_source
 from cluster_execution_store import NodeExecutions
-from cluster_transport import NodeTransport
+from cluster_transport import NodeTransport, extract_binding_capabilities
 from cluster_update_gate import NodeGateCommand
 from credential_ownership import is_static_gateway_reconcile, ownership_blocks_maintenance, remote_matches_static_gateway_reconcile
 from runtime_files import atomic_json, private_directory
@@ -1735,6 +1735,50 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             or snapshot.get('agy_pending')
         )
 
+    def _compensate_rolling_residual_lease(
+        self,
+        job: dict,
+        *,
+        kind: str,
+        account_key: str,
+        account_id: int,
+        gateway_id: int | None,
+        name: str,
+        environment_id: str,
+    ) -> None:
+        """对滚动中已恢复账号补归还上次释放失败遗留的网关租约，避免外层提前抛错导致永久卡死。
+
+        :param job: 当前节点滚动维护作业。
+        :param kind: 账号类型（``agy`` 或 ``claude``）。
+        :param account_key: 作业内账号字符串键。
+        :param account_id: 记录失败时使用的账号数字标识。
+        :param gateway_id: 对应网关账号 ID。
+        :param name: 展示用账号名称。
+        :param environment_id: 环境标识。
+        :return: None。
+        """
+        lease_bucket = 'agy_leases' if kind == 'agy' else 'leases'
+        residual = (job.get(lease_bucket) or {}).get(account_key)
+        if residual is None or gateway_id is None or job.get('platform_operation'):
+            return
+        try:
+            self._release_residual_lease(f'/admin/runtime/accounts/{gateway_id}/lease', residual)
+            job[lease_bucket].pop(account_key, None)
+            (job.get('account_failures') or {}).pop(f'{kind}:{account_key}', None)
+            self._save(job)
+        except Exception:
+            job.setdefault('account_failures', {})[f'{kind}:{account_key}'] = {
+                'account_id': int(account_id),
+                'kind': kind,
+                'name': str(name)[:80],
+                'environment_id': str(environment_id),
+                'stage': 'rolling',
+                'code': 'lease_release_failed',
+                'reason': '账号已恢复但维护租约释放未确认，等待自动补归还',
+                'updated_at': time.time(),
+            }
+            self._save(job)
+
     def _install_rolling(self, installer, node_id: int, revision: int, row: dict, node, remote,
                          name: str, control, job: dict, prefetched) -> dict:
         """远端节点零停机滚动升级：先热换 node-control 并刷新 v3-network-guard（不停止 API 账号），
@@ -1865,6 +1909,11 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 environment = item['environment']
                 if (account_key in job.get('agy_restored', [])
                         or account_key in job.get('agy_cleared', [])):
+                    self._compensate_rolling_residual_lease(
+                        job, kind='agy', account_key=account_key, account_id=account_id,
+                        gateway_id=account_id, name=f'AGY #{account_id}',
+                        environment_id=environment['environment_id'],
+                    )
                     continue
                 if environment['generation'] == 0:
                     job.setdefault('agy_restored', []).append(account_key)
@@ -1887,19 +1936,23 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 try:
                     check = single_stack.enter_context(self._agy_lease(item, job))
                     check()
-                    scope = EnvironmentFence(
-                        operation_id=job['job_id'],
-                        node_key=row['node_key'],
-                        account_id=account_id,
-                        environment_id=environment['environment_id'],
-                        assignment_revision=item['assignment_revision'],
-                        generation=environment['generation'],
-                    )
-                    receipt = node.agy_environment(name, scope.model_dump(), 'agy-fence')
-                    if receipt.get('phase') != 'fenced' or receipt.get('operation_id') != job['job_id']:
-                        raise NodeSynchronizationWait('节点 AGY 单号停止回执需要核对')
-                    job.setdefault('agy_fences', {})[account_key] = scope.model_dump()
-                    self._save(job)
+                    # 已有 agy_fences 或 agy_source_restored 时跳过重复 agy-fence（覆盖节点已写 cancelled
+                    # 墓碑但中央未落盘 agy_source_restored 的回执丢失窗，交由幂等的 agy-restore-source 续办）。
+                    if (account_key not in job.get('agy_fences', {})
+                            and account_key not in job.get('agy_source_restored', [])):
+                        scope = EnvironmentFence(
+                            operation_id=job['job_id'],
+                            node_key=row['node_key'],
+                            account_id=account_id,
+                            environment_id=environment['environment_id'],
+                            assignment_revision=item['assignment_revision'],
+                            generation=environment['generation'],
+                        )
+                        receipt = node.agy_environment(name, scope.model_dump(), 'agy-fence')
+                        if receipt.get('phase') != 'fenced' or receipt.get('operation_id') != job['job_id']:
+                            raise NodeSynchronizationWait('节点 AGY 单号停止回执需要核对')
+                        job.setdefault('agy_fences', {})[account_key] = scope.model_dump()
+                        self._save(job)
                     # 始终向 _restore_agy_accounts 传入完整 job 并通过 only_account_keys 限定范围，
                     # 防止单号恢复期间 _save_job 将裁剪视图覆写到权威维护日志 current.json。
                     self._restore_agy_accounts(
@@ -1941,6 +1994,11 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 account_key = str(account['id'])
                 account_name = str(account.get('name') or f'claude#{account_key}')
                 if account_key in job.get('restored_accounts', []):
+                    self._compensate_rolling_residual_lease(
+                        job, kind='claude', account_key=account_key, account_id=account['id'],
+                        gateway_id=account.get('cc2api_account_id'), name=account_name,
+                        environment_id=environment['environment_id'],
+                    )
                     continue
                 if environment['generation'] == 0 or environment['state'] == 'retired' or account.get('deleted_at') is not None:
                     job.setdefault('restored_accounts', []).append(account_key)
@@ -1969,19 +2027,23 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                         identity = self._cli_identity(node, name, environment, version)
                         job.setdefault('cli_identities', {})[account_key] = {'version': version, 'identity': identity}
                         self._save(job)
-                    scope = EnvironmentFence(
-                        operation_id=job['job_id'],
-                        node_key=row['node_key'],
-                        account_id=account['id'],
-                        environment_id=environment['environment_id'],
-                        assignment_revision=account['assignment_revision'],
-                        generation=environment['generation'],
-                    )
-                    receipt = node.fence_environment(name, scope.model_dump())
-                    if receipt.get('phase') != 'fenced' or receipt.get('operation_id') != job['job_id']:
-                        raise NodeSynchronizationWait('节点单号停止回执需要核对')
-                    job.setdefault('fences', {})[account_key] = scope.model_dump()
-                    self._save(job)
+                    # 已有 fences 或 source_restored 时跳过重复 fence（覆盖节点已写 cancelled 墓碑
+                    # 但中央未落盘 source_restored 的回执丢失窗，交由幂等的 restore-source 续办）。
+                    if (account_key not in job.get('fences', {})
+                            and account_key not in job.get('source_restored', [])):
+                        scope = EnvironmentFence(
+                            operation_id=job['job_id'],
+                            node_key=row['node_key'],
+                            account_id=account['id'],
+                            environment_id=environment['environment_id'],
+                            assignment_revision=account['assignment_revision'],
+                            generation=environment['generation'],
+                        )
+                        receipt = node.fence_environment(name, scope.model_dump())
+                        if receipt.get('phase') != 'fenced' or receipt.get('operation_id') != job['job_id']:
+                            raise NodeSynchronizationWait('节点单号停止回执需要核对')
+                        job.setdefault('fences', {})[account_key] = scope.model_dump()
+                        self._save(job)
                     # 始终向 _restore_accounts 传入完整 job 并通过 only_account_keys 限定单号范围，严禁裁剪覆盖持久日志。
                     self._restore_accounts(
                         node, name, job, preserve=True,
@@ -2725,7 +2787,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     self.runtime, self.gateway, self.quota(account), cli_only=gateway_id is None)
                 # 凭据归属 ready 与网关是否允许唤醒相互独立。复用同一份配置，先判断再启动任何角色。
                 inactive = gateway_id is not None and self._inactive_cc(request.gateway_config, account)
-                retry = preserve and resumed and job.get('phase') == 'restoring'
+                retry = preserve and resumed and job.get('phase') in ('restoring', 'rolling')
                 if inactive or retry and account_key in job.get('cc_stop_fences', {}):
                     scope = self._settle_cc_restore(node, name, job, account, environment, retry=retry,
                         selected_release=selected_release, image=values.get('V3_ACCOUNT_IMAGE'), inactive=inactive,
@@ -2871,7 +2933,8 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         path = node.sender_socket(environment['environment_id'], address)
         self.service.transports.register(NodeTransport(node_id, node_row['node_key'], account_id,
             environment['environment_id'], assignment_revision, actual['generation'], path, binding['secret'],
-            agy=True, gateway_account_id=account_id, release_id=binding['release_id']))
+            agy=True, gateway_account_id=account_id, release_id=binding['release_id'],
+            binding_capabilities=extract_binding_capabilities(binding)))
         return binding
 
     def _restore_agy_accounts(self, node, name: str, job: dict, *, preserve: bool = True,

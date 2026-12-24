@@ -53,7 +53,7 @@ from cluster_transfer import NodeArchiveTransfer
 from cluster_profile_reader import profile_reader_source
 from cluster_execution import NodeInspection, NodePreparation, NodeReviewAdmission, NodeTransportInspection
 from cluster_owner_node import _stopped
-from cluster_transport import NodeTransport, NodeTransports
+from cluster_transport import NodeTransport, NodeTransports, extract_binding_capabilities
 from runtime_files import atomic_json
 from runtime_names import account_container_prefix
 from system_update_gate import NodeImageFetchPaused, UPDATE_GATE
@@ -989,7 +989,8 @@ class ClusterService:
                         raise ValueError('远程中继恢复期间原节点分配已变化')
                     self.transports.register(NodeTransport(assignment['node_id'], assignment['node_key'], account['id'],
                         row['environment_id'], assignment['revision'], row['generation'], socket, binding['secret'],
-                        gateway_account_id=binding['account_id'], release_id=binding['release_id']))
+                        gateway_account_id=binding['account_id'], release_id=binding['release_id'],
+                        binding_capabilities=extract_binding_capabilities(binding)))
                 # 读取会自己进入归属锁并复核分配，避免中央重启后的第一次恢复重入数据库写锁。
                 entry = self.transports.existing_cc(*scope)
                 if entry is None:
@@ -998,10 +999,9 @@ class ClusterService:
                 and entry.release_id != configured_release(runtime)
                 and not (allowed_prev_release is not None and entry.release_id == allowed_prev_release)):
             raise ValueError('远程运行绑定仍在原发行')
-        return {'account_id': entry.gateway_account_id, 'environment_id': entry.environment_id,
-                'generation': entry.generation, 'release_id': entry.release_id, 'secret': entry.secret,
-                'endpoint': self._remote_transport_endpoint(runtime, entry.node_key, entry.environment_id,
-                                                           entry.assignment_revision)}
+        return entry.project_binding(
+            self._remote_transport_endpoint(runtime, entry.node_key, entry.environment_id, entry.assignment_revision)
+        )
 
     def tui_transport_predecessors(self, account: dict, runtime, binding: dict, *,
                                    rollback_from: int | None = None, stopped: bool = False) -> list[dict]:
@@ -1233,8 +1233,9 @@ class ClusterService:
         if phase == 'completed' and _matches_upgrade_account_release(journal, node, configured_release(runtime)):
             install = previous[2] == generation
             result = [(previous[0], previous[1], install)]
-        elif (phase == 'restoring' and not journal.get('platform_operation')
+        elif (phase in ('restoring', 'rolling') and not journal.get('platform_operation')
                 and journal.get('target_account_release') == configured_release(runtime)
+                and (phase != 'rolling' or str(account['id']) in (journal.get('restored_accounts') or ()))
                 and self.node_account_admitted(
                     node,
                     kind='claude',
@@ -1244,7 +1245,8 @@ class ClusterService:
                     account_release=configured_release(runtime),
                     check_tui_install=bool(journal.get('tui_install')),
                 )):
-            # 节点部分恢复期间，对已通过单账号准入核验的账号开放同作业前驱证明，使新轮与旧工具回填可无缝衔接。
+            # 节点部分恢复或逐号滚动期间，对已恢复且租约已归还并获准接单的账号开放同作业前驱证明，
+            # 使新轮与旧工具回填可无缝衔接，避免同节点其他号等待时因缺失前驱返回 503。
             install = previous[2] == generation
             result = [(previous[0], previous[1], install)]
         elif first is not None and phase == 'rolled_back' and previous[1] == binding['release_id']:
@@ -1349,8 +1351,11 @@ class ClusterService:
         @param account_id 编排账号 ID（claude）或网关账号 ID（agy）。@param environment_id 可选环境 ID。
         @return 匹配的环境放行项或 None。
         """
-        runtime = getattr(self.synchronization, 'runtime', None)
-        node_entry = remote_node_rollout(runtime, node_row['node_key'])
+        node_key = node_row.get('node_key')
+        if not node_key:
+            return None
+        runtime = getattr(getattr(self, 'synchronization', None), 'runtime', None)
+        node_entry = remote_node_rollout(runtime, node_key)
         if not node_entry:
             return None
         envs = node_entry.get('environments') or {}
@@ -1548,8 +1553,11 @@ class ClusterService:
                 else None
             )
             preparation = json.loads(node_row['preparation_json']) if node_row.get('preparation_json') else {}
-            # node-control 热换窗（switching_control）或跨版本预热放行期间，优先复用已核验运行绑定，避免触发 prepare。
-            if (not cli_only and not prepare_tui
+            # node-control 热换窗（switching_control）或跨版本预热放行期间，仅对运行态环境复用已核验绑定，
+            # 避免触发 prepare 且不将请求路由至已停机发送器；CC V2 新轮（prepare_tui=True）同样复用
+            # 经宿主 remote_nodes 授权的存活发送器，由网关随后的 /internal/status 核验直发能力。
+            if (not cli_only
+                    and row.get('state') in ('ready', 'cli_reconcile')
                     and (preparation.get('phase') == 'switching_control' or allowed_prev_release is not None)):
                 existing = self.transports.existing_cc(
                     node_row['node_key'], row['environment_id'], assignment['revision'],
@@ -1560,16 +1568,9 @@ class ClusterService:
                     existing.release_id == target_account_release
                     or (allowed_prev_release is not None and existing.release_id == allowed_prev_release)
                 ):
-                    return {
-                        'account_id': existing.gateway_account_id,
-                        'environment_id': existing.environment_id,
-                        'generation': existing.generation,
-                        'release_id': existing.release_id,
-                        'secret': existing.secret,
-                        'endpoint': self._remote_transport_endpoint(
-                            runtime, existing.node_key, existing.environment_id, existing.assignment_revision
-                        ),
-                    }
+                    return existing.project_binding(self._remote_transport_endpoint(
+                        runtime, existing.node_key, existing.environment_id, existing.assignment_revision
+                    ))
             # 冷请求恰逢 node-control 热换窗时执行有界短等（≤5s），待新控制容器就绪再调用 prepare。
             if preparation.get('phase') == 'switching_control':
                 wait_until = time.monotonic() + 5.0
@@ -1646,7 +1647,8 @@ class ClusterService:
         path = node.sender_socket(row['environment_id'], address)
         self.transports.register(NodeTransport(node_row['id'], node_row['node_key'], account['id'], row['environment_id'],
             assignment['revision'], actual['generation'], path, binding['secret'],
-            gateway_account_id=binding['account_id'], release_id=binding['release_id']))
+            gateway_account_id=binding['account_id'], release_id=binding['release_id'],
+            binding_capabilities=extract_binding_capabilities(binding)))
         endpoint = self._remote_transport_endpoint(runtime, node_row['node_key'], row['environment_id'], assignment['revision'])
         for notification in peer.get('native_notifications', []):
             if notification == account['cc2api_account_id']:
