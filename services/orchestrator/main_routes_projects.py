@@ -54,14 +54,17 @@ from pydantic import StrictInt
 from pydantic import StrictStr
 from quota_protocol import quota_timestamp
 from sse_starlette.sse import EventSourceResponse
+from system_update_gate import current_slot
 from system_update_gate import initial_slot_stage
 from system_updates import wait_for_gateway_start
 from typing import Optional
 import asyncio
 import json
+import logging
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 from main_sessions import ContinueManager
 from main_sessions import LoginManager
@@ -726,6 +729,46 @@ def _complete_remote_continue_recovery(operation_id: str) -> None:
         _m().continue_manager.cleanup(session.sid)
 
 
+def _cluster_transport_dir() -> Path:
+    """解析本编排实例独占的远端 SSH 隧道 socket 根目录。
+
+    蓝绿双槽共用 `/data` 挂载卷，若不按槽位与容器私有目录隔离，旧槽退场执行 `SshNode.close()`
+    时会 `unlink` 共享目录中的 `.sock`，触发新槽误判活隧道失效并强杀在途生成流。
+    :return: 当前实例使用的隧道根目录路径。
+    """
+    configured = os.environ.get('V3_CLUSTER_TRANSPORT_DIR', '').strip()
+    slot = current_slot()
+
+    def slot_private_dir(slot_name: str) -> Path:
+        # 优先使用容器私有 `/run`（0755 root 独占，全路径 ≤91 字节低于 100 字节 UDS 上限）；
+        # 非 root 本地单测环境 `/run` 不可写时回退至解析去链接后的系统临时目录。
+        run_root = Path('/run')
+        if not run_root.is_symlink() and run_root.is_dir() and os.access(run_root, os.W_OK | os.X_OK):
+            return run_root / f'v3-ct-{slot_name}'
+        return Path(tempfile.gettempdir()).resolve() / f'v3-ct-{slot_name}'
+
+    if configured:
+        base = Path(configured)
+        # 蓝绿模式下即使显式配置了公共 V3_CLUSTER_TRANSPORT_DIR（未按槽位区分），仍按槽位隔离防止双槽互踩；
+        # 若追加槽位后拼接真实 32 位 node_key + 32 位 environment_id.sock 超过 100 字节 UDS 上限，自动回退槽位私有短目录。
+        if slot is not None and base.name != slot and not base.name.endswith(f'-{slot}'):
+            scoped = base / slot
+            sample_sock = scoped / ('0' * 32) / ('0' * 32 + '.sock')
+            if len(os.fsencode(sample_sock)) > 100:
+                fallback = slot_private_dir(slot)
+                logging.getLogger(__name__).warning(
+                    '蓝绿模式显式 V3_CLUSTER_TRANSPORT_DIR 追加槽位后超出 UDS 长度上限，改用槽位私有短目录 slot=%s fallback=%s',
+                    slot,
+                    fallback,
+                )
+                return fallback
+            return scoped
+        return base
+    if slot is not None:
+        return slot_private_dir(slot)
+    return _m().BENCH_DATA / 'cluster-transport'
+
+
 class SlotLifecycleController:
     """编排进程三阶段蓝绿生命周期控制器（`standby -> serving -> active`）。
 
@@ -757,7 +800,7 @@ class SlotLifecycleController:
             _m().CA_DIR.mkdir(parents=True, exist_ok=True)
             _m().runner = _m().Runner()
             _m().cluster_service = (ClusterService(ClusterStore(_m().get_db, _m()._db_lock), _m().BENCH_DATA, _m().runner.client,
-                Path(os.environ.get('V3_CLUSTER_TRANSPORT_DIR', str(_m().BENCH_DATA / 'cluster-transport')))) if _m().V3_ENABLED else None)
+                _cluster_transport_dir()) if _m().V3_ENABLED else None)
             _m().cluster_terminal_sessions = None
             _m().cluster_runner = None
             _m().cluster_logins = None

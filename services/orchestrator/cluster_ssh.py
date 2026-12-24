@@ -7,6 +7,7 @@ import re
 import selectors
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -282,6 +283,10 @@ class SshNode:
         self.lock = threading.RLock()
         self.processes: dict[str, subprocess.Popen] = {}
         self.targets: dict[str, str] = {}
+        # 记录本实例创建的本地 socket `(st_dev, st_ino)`，退出收口时仅删除归属本实例的文件，
+        # 防止误配共享目录时旧槽退场误删新槽仍在承载在途流的隧道 socket。
+        self.socket_identities: dict[str, tuple[int, int]] = {}
+        self._control_identity: tuple[int, int] | None = None
 
     def save_identity(self, private_key: str) -> None:
         """原子保存专用密钥并校验其可被无交互读取。
@@ -736,11 +741,48 @@ print(json.dumps(result))
         """
         return self._forward('node-pty', self.config.data_root + '/node-agent/control.sock')
 
+    @staticmethod
+    def _socket_identity(path: Path) -> tuple[int, int] | None:
+        """只读读取本地 Unix socket 的 `(st_dev, st_ino)` 身份。
+
+        :param path: 目标 socket 路径。
+        :return: 属于当前 UID 的 Unix socket 身份元组，不存在或类型不符时返回 None。
+        """
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.geteuid():
+            return None
+        return (metadata.st_dev, metadata.st_ino)
+
+    @staticmethod
+    def _socket_listening(path: Path) -> bool:
+        """探活本地 Unix socket 是否仍有存活进程监听，避免把活跃 ControlMaster 误判为残留。
+
+        :param path: 目标 Unix socket 路径。
+        :return: 确认无监听者（ConnectionRefusedError/FileNotFoundError）返回 False；其余保守返回 True。
+        """
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.2)
+            try:
+                probe.connect(str(path))
+                return True
+            except (ConnectionRefusedError, FileNotFoundError):
+                return False
+            except OSError:
+                # 权限异常、瞬时阻塞等未知错误保守视为活跃，绝不盲删。
+                return True
+
     def tunnel_alive(self, name: str) -> bool:
-        """检查隧道进程和本地套接字。:param name: 隧道名称。:return: 两者均在时为 True。"""
+        """检查隧道进程和本地套接字。:param name: 隧道名称。:return: 进程存活且本地套接字有效时为 True。"""
         with self.lock:
             current = self.processes.get(name)
-            return current is not None and current.poll() is None and (self.sockets / (name + '.sock')).exists()
+            return (
+                current is not None
+                and current.poll() is None
+                and self._socket_identity(self.sockets / (name + '.sock')) is not None
+            )
 
     def tunnel_pid(self, name: str) -> int | None:
         """读取存活隧道的进程号。:param name: 隧道名称。:return: 存活进程号或 None。"""
@@ -790,7 +832,7 @@ print(json.dumps(result))
             if len(os.fsencode(path)) > 100:
                 raise ValueError('节点隧道路径过长，请缩短共享目录')
             current = self.processes.get(name)
-            if current and current.poll() is None and path.exists() and self.targets.get(name) == target:
+            if current and self.tunnel_alive(name) and self.targets.get(name) == target:
                 return path
             if current is not None:
                 self._stop(name)
@@ -799,11 +841,23 @@ print(json.dumps(result))
                 if not S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.geteuid():
                     raise ValueError('节点隧道路径存在未知文件')
                 path.unlink()
+            control = self.sockets / 'control.sock'
+            if name == 'docker' and (control.exists() or control.is_symlink()):
+                if self._socket_identity(control) is None:
+                    raise ValueError('节点控制套接字路径存在未知文件')
+                # 容器异常退出（如 SIGKILL）后残留的死 control.sock 会导致新 OpenSSH 放弃多路复用；
+                # 仅在确认无存活监听者（ConnectionRefusedError）时清理，绝不误删仍在服务的活 ControlMaster。
+                if not self._socket_listening(control):
+                    try:
+                        control.unlink()
+                    except FileNotFoundError:
+                        pass
+            before_control = self._socket_identity(control) if name == 'docker' else None
             descriptor = self._password_descriptor()
             try:
                 arguments = self._arguments(False, descriptor)
                 if name == 'docker':
-                    arguments += ['-M', '-S', str(self.sockets / 'control.sock')]
+                    arguments += ['-M', '-S', str(control)]
                 arguments += ['-N', '-o', 'ExitOnForwardFailure=yes',
                     '-o', 'StreamLocalBindMask=0177', '-L', str(path) + ':' + target, '--', self.config.host]
                 process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -815,26 +869,58 @@ print(json.dumps(result))
                     os.close(descriptor)
             self.processes[name] = process
             self.targets[name] = target
+            self.socket_identities.pop(name, None)
+            if name == 'docker':
+                self._control_identity = None
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and process.poll() is None:
-                if path.exists():
-                    return path
+                sock_identity = self._socket_identity(path)
+                if sock_identity is not None:
+                    self.socket_identities[name] = sock_identity
+                    if name == 'docker' and before_control is None:
+                        # OpenSSH 的 docker.sock 偶发早于 control.sock 约 1ms 落盘，短等以确保可靠登记控制套接字 inode。
+                        ctrl_deadline = min(deadline, time.monotonic() + 1.0)
+                        while time.monotonic() < ctrl_deadline and process.poll() is None:
+                            ctrl_identity = self._socket_identity(control)
+                            if ctrl_identity is not None:
+                                self._control_identity = ctrl_identity
+                                break
+                            time.sleep(0.01)
+                    if process.poll() is None:
+                        return path
+                    break
                 time.sleep(0.025)
             self._stop(name)
             raise ValueError('SSH 隧道建立失败，请检查主机指纹、认证和转发权限')
 
     def _stop(self, name: str) -> None:
         self.targets.pop(name, None)
+        expected_identity = self.socket_identities.pop(name, None)
+        expected_control = self._control_identity if name == 'docker' else None
+        if name == 'docker':
+            self._control_identity = None
+        path = self.sockets / (name + '.sock')
+        control = self.sockets / 'control.sock'
+        # 若共享目录中的 .sock 或 control.sock 已被其他实例接管（inode 已变），
+        # 直接发 SIGKILL 终止旧 ssh 进程组，避免 OpenSSH 在 SIGTERM cleanup 中按路径误删新实例的活套接字。
+        actual_identity = self._socket_identity(path)
+        actual_control = self._socket_identity(control) if name == 'docker' else None
+        socket_replaced = (
+            (expected_identity is not None and actual_identity is not None and actual_identity != expected_identity)
+            or (expected_control is not None and actual_control is not None and actual_control != expected_control)
+        )
         process = self.processes.pop(name, None)
         if process:
             try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
+                if not socket_replaced:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
             finally:
                 # sshpass 与 ssh 分属父子进程，父进程退出后仍收口整个原会话。
                 try:
@@ -842,16 +928,28 @@ print(json.dumps(result))
                 except ProcessLookupError:
                     pass
                 process.wait(timeout=5)
-        path = self.sockets / (name + '.sock')
         try:
-            if S_ISSOCK(path.lstat().st_mode):
+            metadata = path.lstat()
+            # 仅当磁盘上的 socket 仍与本实例创建时的 `(st_dev, st_ino)` 一致时才删除，
+            # 绝不误删未由本实例创建或已被对偶蓝绿槽接管重建的活套接字。
+            if (
+                expected_identity is not None
+                and S_ISSOCK(metadata.st_mode)
+                and metadata.st_uid == os.geteuid()
+                and (metadata.st_dev, metadata.st_ino) == expected_identity
+            ):
                 path.unlink()
         except FileNotFoundError:
             pass
         if name == 'docker':
-            control = self.sockets / 'control.sock'
             try:
-                if S_ISSOCK(control.lstat().st_mode) and control.lstat().st_uid == os.geteuid():
+                metadata = control.lstat()
+                if (
+                    expected_control is not None
+                    and S_ISSOCK(metadata.st_mode)
+                    and metadata.st_uid == os.geteuid()
+                    and (metadata.st_dev, metadata.st_ino) == expected_control
+                ):
                     control.unlink()
             except FileNotFoundError:
                 pass

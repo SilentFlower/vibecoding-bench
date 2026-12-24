@@ -159,6 +159,7 @@ services:
       V3_SLOT: blue
       V3_RUNTIME_URL: http://orchestrator-blue:8000
       CC2API_BASE_URL: http://gateway-blue:5674
+      V3_CLUSTER_TRANSPORT_DIR: /run/v3-ct-blue
     labels:
       vibebench.product: v3
       vibebench.deployment: ${V3_DEPLOYMENT_ID}
@@ -184,6 +185,7 @@ services:
       V3_SLOT: green
       V3_RUNTIME_URL: http://orchestrator-green:8000
       CC2API_BASE_URL: http://gateway-green:5674
+      V3_CLUSTER_TRANSPORT_DIR: /run/v3-ct-green
     labels:
       vibebench.product: v3
       vibebench.deployment: ${V3_DEPLOYMENT_ID}

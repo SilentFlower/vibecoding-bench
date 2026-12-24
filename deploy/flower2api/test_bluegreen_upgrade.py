@@ -998,6 +998,25 @@ class BlueGreenUpgradeTests(unittest.TestCase):
         self.assertEqual(kernel_actions, ['stage', 'apply', 'restore'])
         self.assertNotIn('applied', result2.get('tui_kernel') or {})
 
+    def test_compose_updates_isolates_bluegreen_cluster_transport_dirs(self) -> None:
+        """回归：`compose-updates.yml` 必须为蓝绿编排槽显式配置互异且非 `/data` 共享卷的短 `V3_CLUSTER_TRANSPORT_DIR`。"""
+        raw = source_path(REPO, 'deploy/v3/compose-updates.yml').read_text()
+        service_dirs: dict[str, str] = {}
+        current_service: str | None = None
+        for line in raw.splitlines():
+            if line.startswith('  ') and not line.startswith('    ') and line.rstrip().endswith(':'):
+                current_service = line.strip().rstrip(':')
+            elif current_service in ('orchestrator-blue', 'orchestrator-green') and 'V3_CLUSTER_TRANSPORT_DIR:' in line:
+                service_dirs[current_service] = line.split('V3_CLUSTER_TRANSPORT_DIR:', 1)[1].strip()
+        self.assertEqual(set(service_dirs), {'orchestrator-blue', 'orchestrator-green'})
+        blue_dir = service_dirs['orchestrator-blue']
+        green_dir = service_dirs['orchestrator-green']
+        self.assertNotEqual(blue_dir, green_dir)
+        for slot_dir in (blue_dir, green_dir):
+            self.assertFalse(slot_dir.startswith('/data'), f'蓝绿隧道目录不得落在共享 /data 卷：{slot_dir}')
+            sample_sock = Path(slot_dir) / ('5' * 32) / 'c491a4ba-27a1-4990-b910-21804535b3e2.sock'
+            self.assertLessEqual(len(os.fsencode(sample_sock)), 100)
+
 
 if __name__ == '__main__':
     unittest.main()

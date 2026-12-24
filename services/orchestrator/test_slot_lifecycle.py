@@ -223,6 +223,7 @@ class OrchestratorSlotLifecycleTests(unittest.TestCase):
         """P1-08 回归：真实 `lifespan` 在 standby 与 active 模式下进入并退出均不抛 NameError/AttributeError，且完整取消并等待后台任务。"""
         import asyncio
         from types import SimpleNamespace
+        import main  # noqa: F401
         import main_routes_projects as mrp
 
         stopped: list[str] = []
@@ -310,6 +311,64 @@ class OrchestratorSlotLifecycleTests(unittest.TestCase):
         self.assertIn('account_runtime.stop', stopped)
         self.assertIn('cluster_service.close', stopped)
         self.assertIn('scheduler.stop_window_waits', stopped)
+
+    def test_cluster_transport_dir_isolates_bluegreen_slots_within_uds_limit(self) -> None:
+        """蓝绿双槽默认使用互不重叠的私有短隧道目录（不落共享 /data），且拼入最长 UUID 仍满足 100 字节 UDS 上限。"""
+        from types import SimpleNamespace
+        import main  # noqa: F401
+        import main_routes_projects as mrp
+
+        shared_data = self.root / 'shared-data'
+        fake_main = SimpleNamespace(BENCH_DATA=shared_data)
+        with patch.object(mrp, '_m', return_value=fake_main):
+            # 1. 蓝绿模式已带槽位后缀的显式目录保持原值；显式公共目录按槽位隔离，追加槽位超 100 字节上限时自动回退槽位私有短目录。
+            with patch.dict(os.environ, {'V3_SLOT': 'blue', 'V3_CLUSTER_TRANSPORT_DIR': '/run/v3-ct-blue'}, clear=False):
+                self.assertEqual(mrp._cluster_transport_dir(), Path('/run/v3-ct-blue'))
+            with patch.dict(os.environ, {'V3_SLOT': 'green', 'V3_CLUSTER_TRANSPORT_DIR': '/run/v3-ct-green'}, clear=False):
+                self.assertEqual(mrp._cluster_transport_dir(), Path('/run/v3-ct-green'))
+            with patch.dict(os.environ, {'V3_SLOT': 'blue', 'V3_CLUSTER_TRANSPORT_DIR': '/run/shared-ct'}, clear=False):
+                self.assertEqual(mrp._cluster_transport_dir(), Path('/run/shared-ct/blue'))
+            with patch.dict(os.environ, {'V3_SLOT': 'green', 'V3_CLUSTER_TRANSPORT_DIR': '/run/shared-ct'}, clear=False):
+                self.assertEqual(mrp._cluster_transport_dir(), Path('/run/shared-ct/green'))
+            # P1-02 回归：显式共享目录 `/run/flower2api/transport`（25 字节）追加 `/blue` / `/green` 会使 32 位 sender 路径达 101/102 字节，
+            # 必须自动回退槽位私有短目录并记录告警，保证全路径 ≤ 100 字节。
+            with patch.dict(os.environ, {'V3_SLOT': 'blue', 'V3_CLUSTER_TRANSPORT_DIR': '/run/flower2api/transport'}, clear=False):
+                with self.assertLogs('main_routes_projects', level='WARNING') as blue_logs:
+                    long_blue = mrp._cluster_transport_dir()
+            with patch.dict(os.environ, {'V3_SLOT': 'green', 'V3_CLUSTER_TRANSPORT_DIR': '/run/flower2api/transport'}, clear=False):
+                with self.assertLogs('main_routes_projects', level='WARNING') as green_logs:
+                    long_green = mrp._cluster_transport_dir()
+            self.assertNotEqual(long_blue, long_green)
+            self.assertTrue(str(long_blue).endswith('v3-ct-blue'))
+            self.assertTrue(str(long_green).endswith('v3-ct-green'))
+            self.assertIn('UDS 长度上限', '\n'.join(blue_logs.output))
+            self.assertIn('UDS 长度上限', '\n'.join(green_logs.output))
+            for root in (long_blue, long_green):
+                self.assertLessEqual(len(os.fsencode(root / ('5' * 32) / ('a' * 32 + '.sock'))), 100)
+
+            # 2. 蓝绿双槽未显式配置时按槽位物理隔离，绝不落入共享 BENCH_DATA/cluster-transport。
+            clean_env = {k: v for k, v in os.environ.items() if k != 'V3_CLUSTER_TRANSPORT_DIR'}
+            with patch.dict(os.environ, {**clean_env, 'V3_SLOT': 'blue'}, clear=True):
+                blue_dir = mrp._cluster_transport_dir()
+            with patch.dict(os.environ, {**clean_env, 'V3_SLOT': 'green'}, clear=True):
+                green_dir = mrp._cluster_transport_dir()
+            self.assertNotEqual(blue_dir, green_dir)
+            self.assertNotEqual(blue_dir, shared_data / 'cluster-transport')
+            self.assertNotEqual(green_dir, shared_data / 'cluster-transport')
+            self.assertTrue(str(blue_dir).endswith('v3-ct-blue'))
+            self.assertTrue(str(green_dir).endswith('v3-ct-green'))
+            # 验证即便拼接 32 位 node_key 与 36 位带连字符 UUID.sock，总字节长度仍严格 <= 100。
+            sample_uuid = 'c491a4ba-27a1-4990-b910-21804535b3e2'
+            for root in (blue_dir, green_dir):
+                full_sock = root / ('5' * 32) / f'{sample_uuid}.sock'
+                self.assertLessEqual(len(os.fsencode(full_sock)), 100)
+
+            # 3. 单槽传统模式（无 V3_SLOT）维持原显式目录与默认 BENCH_DATA/cluster-transport 兼容路径。
+            single_env = {k: v for k, v in clean_env.items() if k != 'V3_SLOT'}
+            with patch.dict(os.environ, {**single_env, 'V3_CLUSTER_TRANSPORT_DIR': '/run/custom-ct'}, clear=True):
+                self.assertEqual(mrp._cluster_transport_dir(), Path('/run/custom-ct'))
+            with patch.dict(os.environ, single_env, clear=True):
+                self.assertEqual(mrp._cluster_transport_dir(), shared_data / 'cluster-transport')
 
 
 if __name__ == '__main__':

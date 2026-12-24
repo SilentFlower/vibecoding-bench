@@ -1,9 +1,10 @@
 """使用隔离回环 sshd 验证真实认证、主机指纹和 Unix socket 隧道。"""
 from __future__ import annotations
 
-import os
 import json
+import os
 import shutil
+import signal
 import socket
 import socketserver
 import subprocess
@@ -238,6 +239,134 @@ LogLevel QUIET
         with self.assertRaises(NodeSshError):
             wrong.bootstrap('synthetic')
         self.assertEqual(record, json.loads((data / 'cluster-node.json').read_text()))
+
+    def test_old_slot_close_never_unlinks_new_slot_live_tunnel_socket(self) -> None:
+        """即使双槽误共享同一隧道目录，旧实例退场也不得删除新实例活隧道的 socket 或触发新槽自杀在途流。:return: None。"""
+        name = 'f' * 32
+        remote = self.root / 'remote-shared.sock'
+        server = socketserver.ThreadingUnixStreamServer(str(remote), _Echo)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def connect_unix(path: Path) -> socket.socket:
+            deadline = time.monotonic() + 0.5
+            while True:
+                stream = socket.socket(socket.AF_UNIX)
+                stream.settimeout(5)
+                try:
+                    stream.connect(str(path))
+                    return stream
+                except ConnectionRefusedError:
+                    stream.close()
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+
+        # 旧槽实例先建立同路径隧道并开启旧在途连接，随后新槽实例接管同路径并开启新在途连接。
+        old_slot = self.node
+        old_local = old_slot._forward(name, str(remote))
+        old_inode = old_local.lstat().st_ino
+        old_pid = old_slot.tunnel_pid(name)
+        self.assertIsNotNone(old_pid)
+
+        with connect_unix(old_local) as old_in_flight:
+            old_in_flight.sendall(b'old-before')
+            self.assertEqual(b'old-before', old_in_flight.recv(10))
+
+            new_slot = SshNode('a' * 32, self.config, self.root / 'private', self.root / 'transport')
+            self.addCleanup(new_slot.close)
+            new_local = new_slot._forward(name, str(remote))
+            self.assertEqual(old_local, new_local)
+            new_inode = new_local.lstat().st_ino
+            self.assertNotEqual(old_inode, new_inode)
+            new_pid = new_slot.tunnel_pid(name)
+            self.assertIsNotNone(new_pid)
+
+            with connect_unix(new_local) as in_flight:
+                in_flight.sendall(b'before-old-exit')
+                self.assertEqual(b'before-old-exit', in_flight.recv(15))
+
+                # P1-01 回归：新槽接管后、旧槽关闭前，旧槽已准入请求再次调用 ensure_tunnel()
+                # 不得触发重建、不得强杀旧槽在途连接，也不得删除新槽活套接字。
+                self.assertEqual(new_local, old_slot.ensure_tunnel(name))
+                self.assertEqual(old_pid, old_slot.tunnel_pid(name))
+                self.assertEqual(new_inode, new_local.lstat().st_ino)
+                old_in_flight.sendall(b'old-still-live')
+                self.assertEqual(b'old-still-live', old_in_flight.recv(14))
+                in_flight.sendall(b'new-still-live')
+                self.assertEqual(b'new-still-live', in_flight.recv(14))
+
+                # 模拟旧槽收到 SIGTERM 优雅退场及迟到 invalidate_tunnel：仅停旧槽进程，严禁 unlink 新槽 inode 的 .sock。
+                old_slot.close()
+                old_slot.invalidate_tunnel(name)
+                self.assertTrue(new_local.exists())
+                self.assertEqual(new_inode, new_local.lstat().st_ino)
+                self.assertTrue(new_slot.tunnel_alive(name))
+                # 后续新请求调用 ensure_tunnel() 必须原样复用活隧道，不得误杀承载在途流的 SSH 进程。
+                self.assertEqual(new_local, new_slot.ensure_tunnel(name))
+                self.assertEqual(new_pid, new_slot.tunnel_pid(name))
+
+                in_flight.sendall(b'after-old-exit')
+                self.assertEqual(b'after-old-exit', in_flight.recv(14))
+
+        # 同步验证 docker 隧道的 control.sock 同样按 inode 归属隔离。
+        old_docker = old_slot._forward('docker', str(remote))
+        old_ctrl = old_slot.sockets / 'control.sock'
+        self.assertTrue(old_ctrl.exists())
+        old_ctrl.unlink()
+        new_docker = new_slot._forward('docker', str(remote))
+        new_ctrl_ino = old_ctrl.lstat().st_ino
+        old_slot.close()
+        self.assertTrue(new_docker.exists())
+        self.assertTrue(old_ctrl.exists())
+        self.assertEqual(new_ctrl_ino, old_ctrl.lstat().st_ino)
+
+        # 确认新槽自身正常退场仍会清理自己归属的 socket 与 control.sock 文件。
+        new_slot.close()
+        self.assertFalse(new_local.exists())
+        self.assertFalse(new_docker.exists())
+        self.assertFalse(old_ctrl.exists())
+
+    def test_stale_control_socket_recovers_after_sigkill_and_cleans_on_close(self) -> None:
+        """P2-01 回归：容器遭 SIGKILL 异常退出遗留死 control.sock 后，重启实例自动清理重建 ControlMaster 并在正常退出时回收。:return: None。"""
+        remote = self.root / 'remote-crash.sock'
+        server = socketserver.ThreadingUnixStreamServer(str(remote), _Echo)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        crashed = self.node
+        docker_sock = crashed._forward('docker', str(remote))
+        ctrl_sock = crashed.sockets / 'control.sock'
+        self.assertTrue(ctrl_sock.exists())
+        self.assertTrue(SshNode._socket_listening(ctrl_sock))
+        self.assertEqual(b'before-crash', crashed._command('printf before-crash'))
+
+        # 模拟进程被 SIGKILL 强杀（未经过 close()），磁盘残留失去监听者的 docker.sock 与 control.sock。
+        proc = crashed.processes['docker']
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=5)
+        self.assertTrue(docker_sock.exists())
+        self.assertTrue(ctrl_sock.exists())
+        self.assertFalse(SshNode._socket_listening(ctrl_sock))
+
+        # 重启后的新实例在同目录重建 docker 隧道：必须清理死 control.sock、重建活 ControlMaster 并记录新归属。
+        restarted = SshNode('a' * 32, self.config, self.root / 'private', self.root / 'transport')
+        self.addCleanup(restarted.close)
+        rebuilt_sock = restarted._forward('docker', str(remote))
+        self.assertEqual(docker_sock, rebuilt_sock)
+        self.assertTrue(ctrl_sock.exists())
+        self.assertTrue(SshNode._socket_listening(ctrl_sock))
+        self.assertIsNotNone(restarted._control_identity)
+        self.assertEqual(SshNode._socket_identity(ctrl_sock), restarted._control_identity)
+        self.assertEqual(b'after-crash', restarted._command('printf after-crash'))
+
+        restarted.close()
+        self.assertFalse(rebuilt_sock.exists())
+        self.assertFalse(ctrl_sock.exists())
 
 
 class BoundedNodeCommandTests(unittest.TestCase):
