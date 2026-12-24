@@ -480,6 +480,10 @@ def adopt_bluegreen(
             next_epoch = int((previous_upstream or {}).get('activation_epoch') or 0) + 1
             stopped_legacy = False
             try:
+                # 必须先停止原单槽 gateway/orchestrator 再写入 ingress-upstream.json：
+                # HostDeployment._stop_controls() 经 controls() 解析活跃槽，若先落盘蓝绿路由会按 blue 槽查询而漏停旧单槽。
+                backend._stop_controls()
+                stopped_legacy = True
                 write_ingress_upstream(
                     root / 'gate',
                     active_slot='blue',
@@ -487,28 +491,32 @@ def adopt_bluegreen(
                     draining_gateway_url=None,
                     activation_epoch=next_epoch,
                 )
-                # 停止原单槽 gateway/orchestrator 释放 18080 端口，并由 bluegreen profile 接管。
-                backend._stop_controls()
-                stopped_legacy = True
                 backend._compose(
                     '--profile', 'bluegreen', 'up', '-d', '--no-deps',
                     'ingress', 'gateway-blue', 'orchestrator-blue',
                 )
                 deadline = time.monotonic() + 60.0
                 backend.wait_standby_ready('blue', deadline)
-                ingress_status = backend.ingress_request('/_ingress/status', timeout=10.0)
+                while True:
+                    try:
+                        ingress_status = backend.ingress_request('/_ingress/status', timeout=min(10.0, max(1.0, deadline - time.monotonic())))
+                        break
+                    except Exception:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.2)
                 if ingress_status.get('active_upstream') != 'http://gateway-blue:5674':
                     backend.ingress_request('/_ingress/switch', {'upstream': 'http://gateway-blue:5674'})
                 blue_controls = list(backend.slot_controls('blue', require_both=True).values())
                 backend.refresh_account_firewall(blue_controls)
             except Exception:
-                # 首次接管任一步失败：销毁新建蓝槽与 ingress，恢复原路由文件并拉起原单槽控制容器。
+                # 首次接管任一步失败：销毁新建蓝槽与 ingress（含端口冲突残留的 Created 态），恢复原路由文件并拉起原单槽控制容器。
                 try:
                     backend.destroy_slot('blue', graceful_seconds=5)
                 except Exception:
                     pass
                 try:
-                    ing = backend.ingress_container()
+                    ing = backend.ingress_container(include_stopped=True)
                     if ing is not None:
                         backend.remove_containers([ing['Id']])
                 except Exception:

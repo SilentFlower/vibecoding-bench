@@ -313,12 +313,13 @@ def slot_controls(
     return result
 
 
-def ingress_container(docker_fn, deployment: str) -> dict | None:
-    """查找当前部署运行中的内置 `v3-ingress` 入口代理容器。
+def ingress_container(docker_fn, deployment: str, *, include_stopped: bool = False) -> dict | None:
+    """查找当前部署的内置 `v3-ingress` 入口代理容器。
 
     :param docker_fn: Docker CLI 调用边界。
     :param deployment: 部署标识。
-    :return: 运行中 `ingress` 容器 inspect 对象，不存在或未运行时返回 None。
+    :param include_stopped: 为 True 时包含未启动的 `Created`/`Exited` 容器，供失败回滚彻底清理。
+    :return: `ingress` 容器 inspect 对象；不存在或未满足运行要求时返回 None。
     """
     records = docker_fn(
         'ps', '-a', '--no-trunc',
@@ -333,7 +334,7 @@ def ingress_container(docker_fn, deployment: str) -> dict | None:
     if len(ids) > 1:
         raise ValueError('部署入口代理容器不唯一')
     item = json.loads(docker_fn('inspect', ids[0]))[0]
-    if not (item.get('State') or {}).get('Running'):
+    if not include_stopped and not (item.get('State') or {}).get('Running'):
         return None
     return item
 

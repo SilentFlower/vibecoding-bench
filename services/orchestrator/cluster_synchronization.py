@@ -649,12 +649,23 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 raise
 
         snapshot = request_lease('GET')
+        if snapshot.get('agy_pending') is True:
+            if proof and any(all(holder.get(key) == value for key, value in proof.items())
+                             for holder in snapshot.get('holders', [])):
+                request_lease('POST', {'operation': 'release', **proof})
+                if job.get('agy_leases', {}).get(str(account_id)) == proof:
+                    job['agy_leases'].pop(str(account_id), None)
+                    self._save(job)
+            raise NodeSynchronizationWait('原 AGY 活跃回执仍需在源节点收口')
         holders = snapshot.get('holders')
         if holders:
             if (proof is None or len(holders) != 1 or any(holders[0].get(key) != proof[key] for key in ('owner', 'generation'))
                     or snapshot.get('active') != 0):
                 raise NodeSynchronizationWait('节点 AGY 账号仍有 API 或原租约，等待原工作收口')
             request_lease('POST', {'operation': 'release', **proof})
+            if job.get('agy_leases', {}).get(str(account_id)) == proof:
+                job['agy_leases'].pop(str(account_id), None)
+                self._save(job)
         snapshot = request_lease('POST', {'operation': 'prepare', 'owner': owner})
         holders = snapshot.get('holders')
         if not isinstance(holders, list) or len(holders) != 1 or holders[0].get('owner') != owner:
@@ -664,7 +675,27 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         self._save(job)
         if snapshot.get('active') != 0 or snapshot.get('importing') != 0:
             raise NodeSynchronizationWait('节点 AGY 账号 API 排空尚未确认，继续等待')
-        self.gateway._request('POST', path, {'operation': 'claim', **proof})
+        try:
+            request_lease('POST', {'operation': 'claim', **proof})
+        except Exception as error:
+            cause = error.__cause__ if not isinstance(error, HTTPError) else error
+            latest = request_lease('GET')
+            held = any(
+                all(holder.get(key) == value for key, value in proof.items())
+                for holder in latest.get('holders', [])
+            )
+            # claim 未生效（典型如 agy_pending 返 503）时必须立刻归还刚建的 draining 租约，
+            # 防止遗留孤儿排他租约在重试退避期锁死账号并导致 429/503。
+            if held and (latest.get('lease') or {}).get('phase') == 'draining':
+                request_lease('POST', {'operation': 'release', **proof})
+                if job.get('agy_leases', {}).get(str(account_id)) == proof:
+                    job['agy_leases'].pop(str(account_id), None)
+                    self._save(job)
+            if latest.get('agy_pending') is True or (
+                isinstance(cause, HTTPError) and cause.code == 503
+            ):
+                raise NodeSynchronizationWait('原 AGY 活跃回执仍需在源节点收口') from None
+            raise
         stopped, failed = threading.Event(), threading.Event()
 
         def heartbeat():
@@ -885,6 +916,9 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     all(holder.get(key) == value for key, value in proof.items())
                     for holder in latest.get('holders', [])):
                 self.gateway._request('POST', path, {'operation': 'release', **proof})
+                if job.get('leases', {}).get(str(account['id'])) == proof:
+                    job['leases'].pop(str(account['id']), None)
+                    self._save(job)
                 raise NodeSynchronizationWait('原 V2 工具轮仍需在源节点收口') from None
             raise
         stopped, failed = threading.Event(), threading.Event()
@@ -1686,14 +1720,20 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             pass
 
     def _account_busy_for_rolling(self, gateway_account_id: int) -> bool:
-        """非阻塞查询账号当前是否在网关处于活跃/等待/持租态，供单号滚动跳过忙碌号。
-        @param gateway_account_id 网关账号 ID。@return 忙碌时为 True。
+        """非阻塞查询账号当前是否在网关处于活跃/等待/持租或有未收口回执态，供单号滚动跳过忙碌号。
+        @param gateway_account_id 网关账号 ID。@return 忙碌或有活跃回执待收口时为 True。
         """
         try:
             snapshot = self.gateway._request('GET', f'/admin/runtime/accounts/{gateway_account_id}/lease')
         except Exception:
             return False
-        return bool(snapshot.get('active') or snapshot.get('waiting') or snapshot.get('lease'))
+        return bool(
+            snapshot.get('active')
+            or snapshot.get('waiting')
+            or snapshot.get('lease')
+            or snapshot.get('tui_pending')
+            or snapshot.get('agy_pending')
+        )
 
     def _install_rolling(self, installer, node_id: int, revision: int, row: dict, node, remote,
                          name: str, control, job: dict, prefetched) -> dict:
@@ -1872,7 +1912,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                         (job.get('account_failures') or {}).pop(f'agy:{account_key}', None)
                     self._save(job)
                 except Exception as error:
-                    if isinstance(error, (MigrationFailure, NodeSynchronizationWait)) and getattr(error, 'code', None) in (None, 'busy'):
+                    if isinstance(error, (MigrationFailure, NodeSynchronizationWait, RuntimeBusy)) and getattr(error, 'code', None) in (None, 'busy'):
                         job.setdefault('account_failures', {})[f'agy:{account_key}'] = {
                             'account_id': int(account_id),
                             'kind': 'agy',
@@ -1953,7 +1993,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                         (job.get('account_failures') or {}).pop(f'claude:{account_key}', None)
                     self._save(job)
                 except Exception as error:
-                    if isinstance(error, (MigrationFailure, NodeSynchronizationWait)) and getattr(error, 'code', None) in (None, 'busy'):
+                    if isinstance(error, (MigrationFailure, NodeSynchronizationWait, RuntimeBusy)) and getattr(error, 'code', None) in (None, 'busy'):
                         job.setdefault('account_failures', {})[f'claude:{account_key}'] = {
                             'account_id': int(account['id']),
                             'kind': 'claude',

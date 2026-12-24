@@ -694,7 +694,7 @@ print(json.dumps(result))
                 cli_error = CliVersionPrepareError.from_wire(result.get('cli_failure'))
                 if cli_error is not None:
                     raise cli_error
-            if (operation in ('environment-maintenance', 'prepare', 'prepare-files', 'agy-prepare', 'agy-control')
+            if (operation in ('environment-maintenance', 'prepare', 'prepare-files', 'fence', 'agy-fence', 'agy-prepare', 'agy-control')
                     and isinstance(result, dict) and result.get('ok') is False
                     and result.get('error_type') in ('RuntimeBusy', 'RuntimeCapacityUnavailable')):
                 from account_runtime import RuntimeBusy

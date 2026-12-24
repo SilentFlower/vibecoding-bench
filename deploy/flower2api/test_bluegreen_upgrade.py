@@ -521,6 +521,7 @@ class BlueGreenUpgradeTests(unittest.TestCase):
 
         class _AdoptBackend:
             fail_wait = False
+            created_ingress = False
 
             def __init__(self, policy):
                 self.policy = policy
@@ -529,7 +530,9 @@ class BlueGreenUpgradeTests(unittest.TestCase):
             def active_slot(self):
                 return None
 
-            def ingress_container(self):
+            def ingress_container(self, *, include_stopped: bool = False):
+                if include_stopped and self.created_ingress:
+                    return {'Id': 'created-ingress', 'State': {'Running': False, 'Status': 'created'}}
                 return None
 
             def controls(self, require_both=False):
@@ -542,10 +545,15 @@ class BlueGreenUpgradeTests(unittest.TestCase):
                 return {'control': {'Config': {'Labels': {'vibebench.control-bluegreen': '1'}}}}
 
             def _stop_controls(self):
+                # 必须先停旧单槽再落盘 ingress-upstream.json，否则 HostDeployment.controls() 会按蓝绿路由漏停旧单槽。
+                if read_ingress_upstream(self.gate) is not None:
+                    raise AssertionError('停止旧单槽前绝不能先写入 ingress-upstream.json')
                 calls.append(('stop_legacy',))
 
             def _compose(self, *args):
                 calls.append(('compose', args))
+                if 'ingress' in args:
+                    self.created_ingress = True
 
             def wait_standby_ready(self, slot, deadline):
                 calls.append(('wait_ready', slot))
@@ -567,6 +575,8 @@ class BlueGreenUpgradeTests(unittest.TestCase):
 
             def remove_containers(self, ids):
                 calls.append(('remove_containers', sorted(ids)))
+                if 'created-ingress' in ids:
+                    self.created_ingress = False
 
             def start_containers(self, ids):
                 calls.append(('start_containers', sorted(ids)))
@@ -575,12 +585,13 @@ class BlueGreenUpgradeTests(unittest.TestCase):
         self.assertEqual(preview['status'], 'adopt-planned')
         self.assertEqual(calls, [])
 
-        # 失败回滚路径：移除半拉起蓝槽、删去新路由并重新拉起原单槽控制容器。
+        # 失败回滚路径：移除半拉起蓝槽与 Created 态 ingress、删去新路由并重新拉起原单槽控制容器。
         _AdoptBackend.fail_wait = True
         with self.assertRaises(TimeoutError):
             adopt_bluegreen(base.root / 'policy.json', apply=True, backend_type=_AdoptBackend)
         self.assertIsNone(read_ingress_upstream(base.root / 'gate'))
         self.assertIn(('destroy_slot', 'blue'), calls)
+        self.assertIn(('remove_containers', ['created-ingress']), calls)
         self.assertIn(('start_containers', ['legacy-gw', 'legacy-orch']), calls)
         calls.clear()
         _AdoptBackend.fail_wait = False

@@ -1248,13 +1248,17 @@ impl AccountService {
         super::tui_native_drain::occupied_v2(self.tui_database(), id).await
     }
 
-    /// 读取待源节点收口的 AGY 活跃回执（`sending`/`waiting`/`ready` 且未过期），保护滚动/迁移 claim 不截断在途工具轮。
+    /// 核对仍依赖源节点的 AGY 工具回执，保护滚动更新和迁移期间的在途工具轮。
     /// @param id 已认证维护对应的 AGY 账号。@return 存在未收口活跃回执时为真。
     pub(crate) async fn agy_pending(&self, id: i64) -> Result<bool, AppError> {
         let now = now_ms() as i64;
+        // 与 Receipt::closed_tui_tool_source 对齐。已关闭的 V2 原轮可凭历史续接，
+        // 回执保留到期以核对迟到的工具结果。停放时已取得发送权的 sending 仍须排空。
         let found = sqlx::query_scalar::<_, i64>(
             "SELECT CAST(1 AS BIGINT) FROM agy_tool_receipts \
              WHERE account_id = $1 AND expires_ms > $2 AND phase IN ('sending', 'waiting', 'ready') \
+             AND NOT (phase = 'ready' AND source_closed = 1 AND substr(session_scope, 1, 4) = 'tui:' \
+                      AND source_id <> '' AND attempt_id = '') \
              LIMIT 1",
         )
         .bind(id)
@@ -6592,6 +6596,56 @@ mod tests {
             .unwrap();
     }
 
+    /// 校验已关闭的 V2 工具轮可通过历史继续，仍在发送或缺少关闭证明的回执须阻止换批。
+    /// @return 无。
+    #[tokio::test]
+    async fn agy_pending_allows_only_closed_unclaimed_tui_receipts() {
+        let (_store, svc) = setup_account_service().await;
+        let future = now_ms() as i64 + 60_000;
+        let cases = [
+            ("ready", 1, "tui:parked:s", "src", "", false),
+            ("ready", 1, "tui:s", "src", "", false),
+            ("ready", 0, "tui:s", "src", "", true),
+            ("ready", 1, "tui:s", "", "", true),
+            ("ready", 1, "tui:s", "src", "att", true),
+            ("ready", 1, "legacy", "src", "", true),
+            ("waiting", 1, "tui:s", "src", "", true),
+            ("sending", 1, "tui:parked:s", "src", "att", true),
+        ];
+        for (index, (phase, closed, scope, source, attempt, pending)) in
+            cases.into_iter().enumerate()
+        {
+            let account = index as i64 + 1;
+            sqlx::query(
+                "INSERT INTO agy_tool_receipts VALUES \
+                 ($1,'c','p','s',1,$2,$3,$4,$5,'',$6,0,$7,$8,'[]')",
+            )
+            .bind(format!("k-{account}"))
+            .bind(account)
+            .bind(scope)
+            .bind(source)
+            .bind(attempt)
+            .bind(phase)
+            .bind(closed)
+            .bind(future)
+            .execute(&svc.tui_database())
+            .await
+            .unwrap();
+            assert_eq!(
+                svc.agy_pending(account).await.unwrap(),
+                pending,
+                "用例 {index}"
+            );
+        }
+
+        // 同账号同时有停放和在途回执时，任一在途回执都须阻止切换。
+        sqlx::query("UPDATE agy_tool_receipts SET account_id=1 WHERE phase='sending'")
+            .execute(&svc.tui_database())
+            .await
+            .unwrap();
+        assert!(svc.agy_pending(1).await.unwrap());
+    }
+
     /// 实测 CC 与 AGY 选号在存在健康替代时剔除排他租约账号（含打破粘性），以及 agy_pending 活跃回执判定。@return 无。
     #[tokio::test]
     async fn cc_and_agy_selection_avoid_leased_accounts_and_agy_pending_detects_active_receipts() {
@@ -6622,7 +6676,7 @@ mod tests {
         assert_eq!(selected.account.id, cc2.id, "CC 选号存在健康替代时必须避开排他租约账号并打破粘性");
         assert!(!selected.sticky);
 
-        // AGY 活跃回执保护判定：存在未过期 sending/waiting/ready 回执时 agy_pending 返回 true，终态后返回 false。
+        // 尚在等待原任务的工具回执阻止切换，终态回执允许切换。
         let agy_id = cc1.id;
         assert!(!svc.agy_pending(agy_id).await.unwrap());
         let future_ms = now_ms() as i64 + 60_000;

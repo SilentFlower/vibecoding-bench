@@ -1522,9 +1522,13 @@ class HostDeployment:
         """
         return _find_slot_controls(docker, self.policy['deployment'], self.data, slot=slot, require_both=require_both)
 
-    def ingress_container(self) -> dict | None:
-        """查找本部署运行中的内置 `v3-ingress` 容器。:return: inspect 对象或 None。"""
-        return _find_ingress_container(docker, self.policy['deployment'])
+    def ingress_container(self, *, include_stopped: bool = False) -> dict | None:
+        """查找本部署的内置 `v3-ingress` 容器。
+
+        :param include_stopped: 为 True 时包含未启动容器，供首次蓝绿接管失败回滚清理。
+        :return: inspect 对象或 None。
+        """
+        return _find_ingress_container(docker, self.policy['deployment'], include_stopped=include_stopped)
 
     def active_slot(self) -> str | None:
         """读取当前活跃蓝绿槽位名（`blue` / `green`）；单槽部署返回 None。:return: 槽位名或 None。"""

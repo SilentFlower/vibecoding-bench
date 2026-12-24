@@ -1051,6 +1051,8 @@ async fn runtime_lease_status(
     snapshot["waiting"] = serde_json::json!(queue.waiting_count());
     if account.is_claude_code() {
         snapshot["tui_pending"] = json!(state.account_svc.tui_pending(id).await?);
+    } else if account.is_antigravity() {
+        snapshot["agy_pending"] = json!(state.account_svc.agy_pending(id).await?);
     }
     Ok(Json(snapshot))
 }

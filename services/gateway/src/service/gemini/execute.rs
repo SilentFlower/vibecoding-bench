@@ -718,9 +718,16 @@ pub(super) async fn execute(
                     unavailable_history_accounts = combined_excluded;
                     res
                 } else {
-                    account_svc
+                    match account_svc
                         .select_agy_smart_excluding_draining(request, &draining_excluded_accounts)
-                        .await?
+                        .await
+                    {
+                        Ok(selected) => selected,
+                        Err(error @ AppError::ServiceUnavailable(_)) => {
+                            return Err(history_preparation_error.take().unwrap_or(error));
+                        }
+                        Err(error) => return Err(error),
+                    }
                 };
                 let resolved = &model_names[model_index];
                 let claim = if let Some((key, body_key, receipt)) = &history
@@ -806,12 +813,18 @@ pub(super) async fn execute(
                         return Err(AppError::AdmissionLimited { retry_after: 1 });
                     }
                     Err(AgyAdmissionError::Error(error @ AppError::ServiceUnavailable(_)))
-                        if portable_history =>
+                        if (portable_history || receipt_account.is_none())
+                            && Instant::now() < deadline =>
                     {
                         if let Some(mut unsent) = claim {
                             let _ = unsent.restore_unsent().await;
                         }
-                        unavailable_history_accounts.push(account.id);
+                        if !draining_excluded_accounts.contains(&account.id) {
+                            draining_excluded_accounts.push(account.id);
+                        }
+                        if portable_history && !unavailable_history_accounts.contains(&account.id) {
+                            unavailable_history_accounts.push(account.id);
+                        }
                         history_preparation_error = Some(error);
                         continue;
                     }
@@ -1009,6 +1022,10 @@ pub(super) async fn execute(
             ))
         }
         .await;
+        let can_failover_fresh = !portable_history
+            && history.is_none()
+            && claim.is_none()
+            && search_binding.is_none();
         let (snapshot, current, ingress, native_model, transport, credential_relay) =
             match preparation {
                 Ok(prepared) => prepared,
@@ -1016,9 +1033,14 @@ pub(super) async fn execute(
                     error @ (AppError::ServiceUnavailable(_)
                     | AppError::TuiSenderUnavailable(_)
                     | AppError::NotFound),
-                ) if portable_history => {
-                    // 此时发送权尚未认领，可以在原 HTTP 预算内换用另一获准账号。
-                    unavailable_history_accounts.push(account.id);
+                ) if (portable_history || can_failover_fresh) && Instant::now() < deadline => {
+                    // 此时发送权尚未认领（独立历史或无回执新轮次），可在原 HTTP 预算内排除故障号并换用同组健康账号。
+                    if !draining_excluded_accounts.contains(&account.id) {
+                        draining_excluded_accounts.push(account.id);
+                    }
+                    if portable_history && !unavailable_history_accounts.contains(&account.id) {
+                        unavailable_history_accounts.push(account.id);
+                    }
                     history_preparation_error = Some(error);
                     continue;
                 }

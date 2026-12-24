@@ -996,6 +996,72 @@ class RemoteRollingUpgradeTests(unittest.TestCase):
         self.assertEqual(reentry_done['phase'], 'ready')
         self.assertEqual(healthy_new.stopped, 0, '重入恢复绝不可停止或删除唯一的健康新控制容器')
 
+    def test_agy_pending_and_claim_503_release_draining_lease_and_wait_cleanly(self) -> None:
+        """回归：AGY 存在未收口回执时滚动跳过；即便进入 _agy_lease 且 claim 返 503，也必须立刻归还 draining 租约并转为温和等待。"""
+        import uuid
+        from urllib.error import HTTPError
+
+        node_id, row, _svc, sync, _remote, fake_node, _ctrl_name, _net_name = self._build_sync_fixture('c')
+        node_key = row['node_key']
+        journal = fake_node.private / 'maintenance/current.json'
+        journal.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1. _account_busy_for_rolling 识别 agy_pending / tui_pending。
+        for field in ('agy_pending', 'tui_pending'):
+            sync.gateway._request.side_effect = lambda m, p, b=None, f=field: {'active': 0, 'waiting': 0, 'lease': None, f: True}
+            self.assertTrue(sync._account_busy_for_rolling(27), f'{field}=True 必须判为忙碌跳过')
+
+        # 2. GET /lease 直接返回 agy_pending=True 时，_agy_lease 不发起 prepare 直接温和等待。
+        calls: list[tuple] = []
+
+        def gw_pending_get(method, path, body=None, **kw):
+            calls.append((method, path, body))
+            return {'holders': [], 'active': 0, 'importing': 0, 'lease': None, 'agy_pending': True}
+
+        sync.gateway._request.side_effect = gw_pending_get
+        job = {'job_id': uuid.uuid4().hex, 'node_id': node_id, 'node_key': node_key, 'journal': str(journal)}
+        with self.assertRaisesRegex(NodeSynchronizationWait, '活跃回执'):
+            with sync._agy_lease({'account_id': 27}, job):
+                self.fail('agy_pending=True 时不得进入临界区')
+        self.assertEqual([c[0] for c in calls], ['GET'], 'agy_pending=True 时绝不应调用 POST prepare')
+
+        # 3. 竞态下 prepare 成功、claim 遭遇 503（经 ConnectionError 包装 HTTPError(503)）：必须立即 release 并清空 agy_leases，再抛 NodeSynchronizationWait。
+        calls.clear()
+        held_lease: dict | None = None
+
+        def gw_claim_503(method, path, body=None, **kw):
+            nonlocal held_lease
+            calls.append((method, path, body))
+            if method == 'GET':
+                return {
+                    'holders': [held_lease] if held_lease else [],
+                    'lease': held_lease,
+                    'active': 0,
+                    'importing': 0,
+                    'agy_pending': held_lease is not None,
+                }
+            op = (body or {}).get('operation')
+            if op == 'prepare':
+                held_lease = {'owner': body['owner'], 'generation': 'gen-1', 'phase': 'draining', 'exclusive': True}
+                return {'holders': [held_lease], 'lease': held_lease, 'active': 0, 'importing': 0}
+            if op == 'claim':
+                err = ConnectionError('cc2api 请求失败：原 AGY 活跃回执仍需在源节点收口')
+                raise err from HTTPError(path, 503, 'Service Unavailable', {}, None)
+            if op == 'release':
+                held_lease = None
+                return {'holders': [], 'lease': None, 'active': 0, 'importing': 0}
+            raise AssertionError(f'意外租约操作: {op}')
+
+        sync.gateway._request.side_effect = gw_claim_503
+        job2 = {'job_id': uuid.uuid4().hex, 'node_id': node_id, 'node_key': node_key, 'journal': str(journal)}
+        with self.assertRaisesRegex(NodeSynchronizationWait, '活跃回执'):
+            with sync._agy_lease({'account_id': 27}, job2):
+                self.fail('claim 503 时不得进入临界区')
+        ops = [(c[0], (c[2] or {}).get('operation')) for c in calls]
+        self.assertEqual(ops, [('GET', None), ('POST', 'prepare'), ('POST', 'claim'), ('GET', None), ('POST', 'release')])
+        self.assertIsNone(held_lease, 'claim 503 后必须立即释放刚建的 draining 排他租约，杜绝遗留孤儿租约锁死账号')
+        self.assertEqual(job2.get('agy_leases'), {}, '释放成功后必须同步清理持久化 agy_leases 证明')
+
 
 if __name__ == '__main__':
     unittest.main()

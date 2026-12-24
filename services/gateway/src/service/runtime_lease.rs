@@ -246,32 +246,28 @@ impl RuntimeGate {
         )
     }
 
-    /// 查询当前账号是否持有未过期（或待对账）的排他维护租约，供选号阶段优先避开。
-    /// @return 持有有效排他租约时为真。
+    /// 查询当前账号是否持有尚未释放的排他维护租约，供选号阶段优先避开。
+    /// 未释放的排他租约即便超过 `expires_at` 仍会被准入与 `upstream_activity_for` 拒绝，
+    /// 选号必须保持同一口径，杜绝“选号不避让、准入直接返 503”。
+    /// @return 持有未释放排他租约时为真。
     pub(crate) fn has_exclusive_lease(&self) -> bool {
         self.state
             .lock()
             .unwrap()
             .lease
             .as_ref()
-            .is_some_and(|lease| {
-                lease.exclusive && (lease.phase == "reconcile" || lease.expires_at > now())
-            })
+            .is_some_and(|lease| lease.exclusive)
     }
 
-    /// 查询当前账号是否持有滚动排空类排他租约（节点迁移、节点同步、系统滚动更新）。
-    /// @return 持有有效滚动排空租约时为真。
+    /// 查询当前账号是否持有尚未释放的滚动排空类排他租约（节点迁移、节点同步、系统滚动更新）。
+    /// @return 持有未释放滚动排空租约时为真。
     pub(crate) fn has_rolling_drain_lease(&self) -> bool {
         self.state
             .lock()
             .unwrap()
             .lease
             .as_ref()
-            .is_some_and(|lease| {
-                lease.exclusive
-                    && is_rolling_drain_owner(&lease.owner)
-                    && (lease.phase == "reconcile" || lease.expires_at > now())
-            })
+            .is_some_and(|lease| lease.exclusive && is_rolling_drain_owner(&lease.owner))
     }
 
     /// 异步等待该账号进入滚动排空类排他租约，供 `AccountQueue::acquire` 等槽期间通过 `tokio::select!` 0ms 唤醒改选。
@@ -326,12 +322,10 @@ impl RuntimeGate {
                         return GateEnterResult::Admitted;
                     }
                     if tui != Some(true)
-                        && exclusive.is_some_and(|lease| {
-                            is_rolling_drain_owner(&lease.owner)
-                                && (lease.phase == "reconcile" || lease.expires_at > now())
-                        })
+                        && exclusive.is_some_and(|lease| is_rolling_drain_owner(&lease.owner))
                     {
-                        // 滚动排空/迁移中不要让等待的新请求占槽干等，立即返回 Draining 改选健康同组账号。
+                        // 滚动排空/迁移中（含待对账或已过 TTL 尚未释放的排他租约）不要让等待的新请求占槽干等，
+                        // 立即返回 Draining 改选健康同组账号。
                         return GateEnterResult::Draining;
                     }
                 }
@@ -836,5 +830,42 @@ mod tests {
         gate.update(&lease.owner, &lease.generation, "release")
             .unwrap();
         assert!(gate.enter(Duration::from_millis(20)).await);
+    }
+
+    #[tokio::test]
+    async fn expired_unreleased_rolling_lease_still_triggers_avoidance_and_draining() {
+        let gate = RuntimeGate::new(Arc::new(AtomicI64::new(0)));
+        let lease = gate
+            .prepare("maintenance:node-sync:job123:agy:27")
+            .unwrap();
+        // 模拟排他滚动租约已过 TTL 但尚未显式 release（与 upstream_activity_for 仍拒绝该租约对齐）。
+        gate.state
+            .lock()
+            .unwrap()
+            .lease
+            .as_mut()
+            .unwrap()
+            .expires_at = 0;
+        assert!(
+            gate.has_exclusive_lease(),
+            "未释放的过期排他租约必须继续在选号阶段避让，杜绝选号放行而准入返 503"
+        );
+        assert!(
+            gate.has_rolling_drain_lease(),
+            "未释放的过期滚动租约必须继续触发 0ms Draining 改选"
+        );
+        let result = gate
+            .enter_or_draining(Duration::from_millis(50), None)
+            .await;
+        assert_eq!(result, GateEnterResult::Draining);
+        gate.update(&lease.owner, &lease.generation, "release")
+            .unwrap();
+        assert!(!gate.has_exclusive_lease());
+        assert!(!gate.has_rolling_drain_lease());
+        assert_eq!(
+            gate.enter_or_draining(Duration::from_millis(50), None)
+                .await,
+            GateEnterResult::Admitted
+        );
     }
 }
