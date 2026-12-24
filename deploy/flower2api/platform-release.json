@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.72.5",
-  "changes": "- **消除蓝绿切前验收窗口内远端节点中继 503**：\n  - `DeploymentGate.reserve()` 新增仅限数据面只读中继（`node-stream:*`）使用的 `allow_slot_drain` 放行边界，在蓝绿 `slot-drain`（`phase == 'idle'` 且非 `standby`）期间继续服务同槽网关切前与排空中的在途转发，不计入 `control_active` 且不影响切前静止确认。\n  - `standby` 阶段、离线维护（`phase != 'idle'`）及一切非 `node-stream:` 控制面作业继续保持严格拦截不变。\n- **数据库迁移与镜像影响**：\n  - **零数据库迁移**：`bench`（#6）与 `gateway`（#32）表结构与 `v1.72.4` 一致。\n  - **仅更新控制面镜像**：`account` 镜像源码无变更，升级期间免重建本机及远端账号容器。"
+  "version": "v1.72.6",
+  "changes": "- **修复 AGY V2 长会话跨凭据代次调用 `WebSearch` 触发流内 500 及重试 409**：\n  - `tui_supervisor.py` 解耦 `original.relay_enabled` 与 `original.parkable`：有会话作用域的 `WebSearch` 工具轮保持不可停放及 150s 热等上界，但在受管刷新启用时沿用 `refresh_snapshot` 延续 `tool_wait_expires_at_ms` 并声明 `native_tui_credential_relay=true`，避免跨过原启动快照到期点时向网关上报已过期截止引发 `AGY工具等待回执无效或已到期` 与 `409 AGY_TOOL_CONTINUATION_TERMINAL`。\n  - 匿名无会话轮（`scope=None`）与未启用受管刷新时继续维持原快照到期约束；同步重算唯一现役 `1.6.1-v2` 确定性登记包。\n- **收紧蓝绿离线降级仅限数据库迁移并支持副本预演在线轻量 DDL**：\n  - 蓝绿升级区分零迁移、在线轻量 DDL 与离线迁移：通过 SQLite 副本预演核验结构变更为只增不破坏后支持 `--online` 在线轻量 DDL；运行期探针/锁异常或短周期自动后台活动不再误触发离线停服砍流。\n- **数据库迁移与镜像影响**：\n  - **零数据库迁移**：`bench`（#6）与 `gateway`（#32）表结构与 `v1.72.5` 一致。\n  - **同步更新控制面与账号镜像**：本版更新了 AGY `1.6.1-v2` 登记包（`cd6bb93f`），升级后可将账号内核切至新版 `1.6.1-v2` 启用 `WebSearch` 跨代热续轮修复。"
 }
