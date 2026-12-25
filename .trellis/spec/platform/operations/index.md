@@ -9,6 +9,7 @@
 | 规范 | 说明 |
 | --- | --- |
 | [Codex Flower 团队](./codex-flower-team.md) | 单主控启动、巡检范围与发行材料验签 |
+| [Claude Code 版本升级跨层检查清单](./claude-code-version-upgrade-sop.md) | CC V2 / AGY V2 / 网关 / new-api 跨层版本升级 SOP、400k 自动压缩与 2.1.354 实踩坑位 |
 | [账号环境共同合同](../../orchestrator/backend/account-runtime-v3.md) | 数据身份与生命周期的权威位置 |
 
 ## Pre-Development Checklist

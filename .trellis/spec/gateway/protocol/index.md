@@ -11,6 +11,7 @@ services/gateway/ 的 Claude Code 画像和请求协议。
 | [Claude Code Profile Upgrade（总览、CCH 与 Beta）](./claude-code-profile-upgrade.md) | 版本常量、CCH 算法与 Beta 顺序主契约及协议子规范导航 |
 | [Body 契约与 2.1.280 补充端点](./profile-body-and-endpoints.md) | Fable/Opus/Haiku Body 改写、2.1.280 非遥测端点与超时 |
 | [版本画像升级校验与反模式](./profile-upgrade-verification.md) | 升级错误矩阵、案例、必需测试与 Common Mistakes |
+| [Claude Code 版本升级跨层检查清单](../../platform/operations/claude-code-version-upgrade-sop.md) | CC V2 / AGY V2 / 网关 / new-api 跨层版本升级 SOP 与真机验收清单 |
 | [Auto Mode Safeguards / Classifier 与 Fast Mode](./profile-auto-and-fast-mode.md) | Auto/Plan safeguards、classifier 版本化与 Fast Mode 透传 |
 | [版本画像切换与按 UA 选择画像](./profile-switching-and-ua.md) | 版本画像切换与客户端 UA 请求画像选择 |
 | [Claude Code 2.1.293 画像与准入预设](./profile-293-preset.md) | 2.1.293 画像、280/293 准入预设与原生 Messages 代理关联头 |

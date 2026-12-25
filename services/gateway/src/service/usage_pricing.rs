@@ -295,7 +295,10 @@ mod tests {
         assert!(calculate_cost("claude-fable-99", "", usage).is_none());
         assert!(calculate_cost("claude-fable-5", "unknown", usage).is_none());
         assert_eq!(cache_write_tokens(usage), 1_000_000);
-        assert_eq!(price_version(), "model-price-repo-7d9f0ab97-sub2api-main-cc354");
+        assert_eq!(
+            price_version(),
+            "model-price-repo-7d9f0ab97-sub2api-main-cc354-helium"
+        );
     }
 
     #[test]
@@ -346,6 +349,7 @@ mod tests {
             ("gemini-4-argon", 2.4),
             ("gemini-4-carbon", 2.4),
             ("gemini-4-hydrogen", 0.9),
+            ("gemini-helium", 0.9),
             ("claude-fable-5-2", 4.8),
             ("claude-fable-latest", 4.8),
             ("gpt-5.6-sol", 3.5),
@@ -437,6 +441,18 @@ mod tests {
         }
         assert_cost("claude-opus-5-5-high", "", usage, 0.4);
         assert_cost("gemini-4-neon-xhigh", "", usage, 0.3);
+        for tier in ["low", "medium", "high", "xhigh"] {
+            assert_cost(&format!("gemini-helium-{tier}"), "", usage, 0.15);
+        }
+        assert_cost(
+            "gemini-helium-xhigh",
+            "",
+            MessageUsage {
+                cache_read_input_tokens: 1_000_000,
+                ..Default::default()
+            },
+            0.075,
+        );
         assert_cost("gemini-3.6-flash-20261130-tiered", "", usage, 0.075);
         assert_cost("gemini-3.6-flash-low-20261130", "", usage, 0.075);
         for model in [
