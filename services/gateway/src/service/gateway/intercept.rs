@@ -717,6 +717,23 @@ pub(super) const SUGGESTION_SHAS: &[&str] = &[
 pub(super) const AWAY_SUMMARY_PROMPT: &str = "The user stepped away and is coming back. Recap in under 40 words, 1-2 plain sentences, no markdown. Lead with the overall goal and current task, then the one next action. Skip root-cause narrative, fix internals, secondary to-dos, and em-dash tangents.";
 pub(super) const AWAY_SUMMARY_PROMPT_2_1_354: &str = "The user stepped away and is coming back. Recap in under 40 words and 400 characters, 1-2 plain sentences, no markdown. Lead with the overall goal and current task, then the one next action. If plans or questions wait for the user, spend most of the words on naming each one by subject, not number, and where to read it, as a path from the project root, after the next action. Give PRs and artifacts as URLs if you have seen the URL. Skip root-cause narrative, fix internals, secondary to-dos, and em-dash tangents.";
 pub(super) const AWAY_SUMMARY_PROMPTS: &[&str] = &[AWAY_SUMMARY_PROMPT, AWAY_SUMMARY_PROMPT_2_1_354];
+const TITLE_TOOLS_USED_OPEN: &str = "<tools-used-before-summary>";
+const TITLE_TOOLS_USED_CLOSE_LINE: &str = "</tools-used-before-summary>\n";
+
+/// 剥离 2.1.354 标题正文开头可选的单行 `<tools-used-before-summary>...</tools-used-before-summary>\n` 前缀。
+/// @param text 原始标题用户正文。@return 剥离合法单行前缀后的正文切片；前缀异常时保持原样。
+fn strip_title_tools_used_prefix(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix(TITLE_TOOLS_USED_OPEN) else {
+        return text;
+    };
+    let Some((inner, after)) = rest.split_once(TITLE_TOOLS_USED_CLOSE_LINE) else {
+        return text;
+    };
+    if inner.contains('\n') || inner.contains('\r') || inner.contains('<') {
+        return text;
+    }
+    after
+}
 
 /// 核对固定客户端自动生成的结构化标题（兼容 2.1.293 与 2.1.354 多版本摘要）。
 /// @param body 公开 Messages。@param forwarded 是否兼容省略传输元数据的转发形态。
@@ -741,7 +758,8 @@ pub(super) fn is_tui_session_title(body: &JsonValue, forwarded: bool, instructio
             instruction_shas.contains(&digest.as_str())
         })
         || !single_user_text(body).is_some_and(|text| {
-            text.strip_prefix("<session>\n")
+            strip_title_tools_used_prefix(text)
+                .strip_prefix("<session>\n")
                 .is_some_and(|transcript| transcript.contains("\n</session>\n\n"))
         })
     {

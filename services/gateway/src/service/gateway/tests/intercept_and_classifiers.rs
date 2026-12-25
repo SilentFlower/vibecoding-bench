@@ -1271,6 +1271,37 @@ async fn claude_code_354_trailing_slash_and_auxiliary_templates_work_for_cc_and_
     assert!(is_tui_session_title(&title_req, false, &[TITLE_SYSTEM_SHA, &custom_title_sha]));
     assert!(!is_tui_session_title(&title_req, false, &[TITLE_SYSTEM_SHA]));
 
+    // 2.1.354 在 `<session>\n` 前可选附加单行 `<tools-used-before-summary>...</tools-used-before-summary>\n`；
+    // 合法单行前缀应放行，多行/嵌套标签或缺失 `</tools-used-before-summary>` 保持拒绝。
+    let mut tools_prefixed_title = title_req.clone();
+    tools_prefixed_title["messages"] = json!([{
+        "role": "user",
+        "content": "<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>\n<session>\nhello\n</session>\n\nWrite the title."
+    }]);
+    assert!(is_tui_session_title(
+        &tools_prefixed_title,
+        false,
+        &[TITLE_SYSTEM_SHA, &custom_title_sha]
+    ));
+    assert!(is_tui_session_title(
+        &tools_prefixed_title,
+        true,
+        &[TITLE_SYSTEM_SHA, &custom_title_sha]
+    ));
+    for invalid_prefix in [
+        "<tools-used-before-summary>line1\nline2</tools-used-before-summary>\n<session>\nhello\n</session>\n\nWrite the title.",
+        "<tools-used-before-summary>a<b>c</tools-used-before-summary>\n<session>\nhello\n</session>\n\nWrite the title.",
+        "<tools-used-before-summary>unclosed\n<session>\nhello\n</session>\n\nWrite the title.",
+    ] {
+        let mut bad = title_req.clone();
+        bad["messages"] = json!([{"role": "user", "content": invalid_prefix}]);
+        assert!(!is_tui_session_title(
+            &bad,
+            true,
+            &[TITLE_SYSTEM_SHA, &custom_title_sha]
+        ));
+    }
+
     let custom_sug = "[SUGGESTION MODE: synthetic 354 suggestion]";
     let custom_sug_sha = format!("{:x}", Sha256::digest(custom_sug.as_bytes()));
     let sug_req = json!({

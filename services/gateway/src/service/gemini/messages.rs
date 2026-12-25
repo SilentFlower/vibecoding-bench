@@ -163,6 +163,21 @@ fn builtin_claude_skill_line(line: &str) -> bool {
     })
 }
 
+/// 识别技能条目内无空行的多行描述续行（如 Claude Code 2.1.354 `claude-api` 的 `TRIGGER`/`SKIP` 行）。
+/// 排除空行、新条目、标题、围栏、标签边界与 Hook 前缀，避免误吞清单之后的独立区块。
+/// @param line 不含换行符的单行正文。@return 可归属当前技能条目的续行时为真。
+fn is_skill_continuation_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    !trimmed.is_empty()
+        && !line.starts_with("- ")
+        && !trimmed.starts_with('#')
+        && !trimmed.starts_with("```")
+        && !trimmed.starts_with("~~~")
+        && !line.starts_with(USER_PROMPT_SUBMIT_CONTEXT_PREFIX)
+        && !is_skill_list_header(line)
+        && !(trimmed.starts_with('<') && trimmed.trim_end().ends_with('>'))
+}
+
 /// 预判当前技能清单是否全部命中待省略内置项，避免删光后残留孤立标题行。
 /// @param ahead 标题行之后的剩余行迭代器副本。@return 至少有一项且全部待省略时为真。
 fn skill_list_all_omitted(mut ahead: std::iter::Peekable<std::str::SplitInclusive<'_, char>>) -> bool {
@@ -178,6 +193,9 @@ fn skill_list_all_omitted(mut ahead: std::iter::Peekable<std::str::SplitInclusiv
             break;
         }
         if !content.starts_with("- ") {
+            if saw_item && is_skill_continuation_line(content) {
+                continue;
+            }
             break;
         }
         allow_blank = false;
@@ -194,8 +212,12 @@ enum SkillListState {
     None,
     /// 刚看到技能列表标题，允许紧跟一个空白分隔行再出现 `- ` 条目。
     Header,
-    /// 正在扫描技能清单的 `- ` 条目行。
-    Items,
+    /// 标题后已跳过一个空白分隔行，等待首个 `- ` 条目。
+    HeaderAfterBlank,
+    /// 正在扫描保留的技能条目（含其无空行的多行描述续行）。
+    KeepItem,
+    /// 正在跳过待省略的内置技能条目（连同无空行的多行描述续行一并跳过）。
+    OmitItem,
 }
 
 /// 用同一次扫描识别客户端独立段落和检查点边界，避免把 Hook 示例中的标签误当作分隔符。
@@ -267,10 +289,11 @@ fn append_extension_text<'a>(
             skill_list = SkillListState::None;
         } else if is_skill_list_header(content) {
             if !options.builtin_claude_skills && skill_list_all_omitted(lines.clone()) {
-                // 清单里只有被省略的内置技能时，一并跳过标题及自带分隔空行。
+                // 清单里只有被省略的内置技能时，一并跳过标题、各条目续行及自带分隔空行。
                 filtered.get_or_insert_with(|| text[start..offset].to_owned());
                 offset += line.len();
                 let mut allow_blank = true;
+                let mut saw_item = false;
                 while let Some(next) = lines.peek() {
                     let next_content = next.trim_end_matches(['\r', '\n']);
                     if next_content.is_empty() {
@@ -282,9 +305,14 @@ fn append_extension_text<'a>(
                         break;
                     }
                     if !next_content.starts_with("- ") {
+                        if saw_item && is_skill_continuation_line(next_content) {
+                            offset += lines.next().unwrap().len();
+                            continue;
+                        }
                         break;
                     }
                     allow_blank = false;
+                    saw_item = true;
                     offset += lines.next().unwrap().len();
                 }
                 paragraph = true;
@@ -294,15 +322,27 @@ fn append_extension_text<'a>(
             skill_list = SkillListState::Header;
         } else if skill_list != SkillListState::None {
             if content.starts_with("- ") {
-                skill_list = SkillListState::Items;
                 if !options.builtin_claude_skills && builtin_claude_skill_line(content) {
+                    skill_list = SkillListState::OmitItem;
                     filtered.get_or_insert_with(|| text[start..offset].to_owned());
                     offset += line.len();
                     paragraph = false;
                     continue;
                 }
+                skill_list = SkillListState::KeepItem;
             } else if content.is_empty() && skill_list == SkillListState::Header {
-                skill_list = SkillListState::Items;
+                skill_list = SkillListState::HeaderAfterBlank;
+            } else if skill_list == SkillListState::OmitItem
+                && is_skill_continuation_line(content)
+            {
+                // 2.1.354 的 claude-api 描述拆为多行（TRIGGER/SKIP 续行不带 `- `），须随首行一并移除，避免粘到上一条技能。
+                offset += line.len();
+                paragraph = false;
+                continue;
+            } else if skill_list == SkillListState::KeepItem
+                && is_skill_continuation_line(content)
+            {
+                // 保留技能的多行描述续行期间保持列表态，避免后续内置技能漏过滤。
             } else {
                 skill_list = SkillListState::None;
             }

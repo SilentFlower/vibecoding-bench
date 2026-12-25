@@ -7782,6 +7782,29 @@ with patch.object(sup, 'TITLE_SYSTEM_SHAS', frozenset((hashlib.sha256(b'syntheti
         system=[sup.CLAUDE_IDENTITY, 'synthetic-354-title'],
     )
     assert sup._messages_auxiliary(titled, '<session>\nhi\n</session>\n\nWrite the title.') == 'title'
+    prefixed = '<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>\n<session>\nhi\n</session>\n\nWrite the title.'
+    titled_prefixed = make_val(
+        [{'role': 'user', 'parts': [{'text': prefixed}]}],
+        system=[sup.CLAUDE_IDENTITY, 'synthetic-354-title'],
+    )
+    assert sup._messages_auxiliary(titled_prefixed, prefixed) == 'title'
+
+# 账号剥离 systemInstruction 后，带 2.1.354 单行 `<tools-used-before-summary>` 前缀的标准/自定义语言标题仍须识别为 title，异常前缀拒绝。
+prefixed_default = (
+    '<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>\n'
+    '<session>\nuser: 报错排查\n</session>\n\n'
+    'Write the title in the predominant language of the session — a stray word or code token '
+    "in another language doesn't change it, and neither does the English of these instructions."
+)
+assert sup._messages_auxiliary(make_val([{'role': 'user', 'parts': [{'text': prefixed_default}]}]), prefixed_default) == 'title'
+prefixed_custom = '<tools-used-before-summary>Bash, Read</tools-used-before-summary>\n' + custom_lang_title
+assert sup._messages_auxiliary(make_val([{'role': 'user', 'parts': [{'text': prefixed_custom}]}]), prefixed_custom) == 'title'
+for bad_prefixed in (
+    '<tools-used-before-summary>a\nb</tools-used-before-summary>\n' + custom_lang_title,
+    '<tools-used-before-summary>a<b>c</tools-used-before-summary>\n' + custom_lang_title,
+    '<tools-used-before-summary>unclosed\n' + custom_lang_title,
+):
+    assert sup._messages_auxiliary(make_val([{'role': 'user', 'parts': [{'text': bad_prefixed}]}]), bad_prefixed) is None
 """
         subprocess.run([sys.executable, '-I', '-c', program, str(candidate), str(artifact.REPO / 'services/orchestrator')],
                        check=True, timeout=60)

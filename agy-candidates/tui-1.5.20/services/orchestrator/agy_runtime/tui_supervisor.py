@@ -85,25 +85,45 @@ TITLE_PROMPT_SUFFIX = (
     '\n</session>\n\nWrite the title in the predominant language of the session — a stray word or code token '
     "in another language doesn't change it, and neither does the English of these instructions."
 )
+TITLE_TOOLS_USED_OPEN = '<tools-used-before-summary>'
+TITLE_TOOLS_USED_CLOSE_LINE = '</tools-used-before-summary>\n'
 COMPACTION_MARKERS = (
     'Your task is to create a detailed summary of the conversation so far',
     'CRITICAL: Respond with TEXT ONLY',
 )
 
 
+def _strip_title_tools_used_prefix(prompt: str) -> str:
+    """剥离 2.1.354 标题正文开头可选的单行 `<tools-used-before-summary>...</tools-used-before-summary>\\n` 前缀。
+    @param prompt 用户轮完整正文。
+    @return 剥离合法单行前缀后的正文；前缀异常时保持原样。
+    """
+    if not prompt.startswith(TITLE_TOOLS_USED_OPEN):
+        return prompt
+    rest = prompt[len(TITLE_TOOLS_USED_OPEN):]
+    close_index = rest.find(TITLE_TOOLS_USED_CLOSE_LINE)
+    if close_index < 0:
+        return prompt
+    inner = rest[:close_index]
+    if '\n' in inner or '\r' in inner or '<' in inner:
+        return prompt
+    return rest[close_index + len(TITLE_TOOLS_USED_CLOSE_LINE):]
+
+
 def _is_title_prompt(prompt: str, *, verified_system: bool) -> bool:
-    """核对结构化标题请求的正文包装（兼容标准尾行与 2.1.354 自定义语言单行尾缀）。
+    """核对结构化标题请求的正文包装（兼容 2.1.354 可选前置工具标签与自定义语言单行尾缀）。
     @param prompt 用户轮完整正文。
     @param verified_system 系统段是否已通过固定 SHA-256 核验。
     @return 命中结构化标题包装时返回 True。
     """
-    if not prompt.startswith('<session>\n') or '\n</session>\n\n' not in prompt:
+    body = _strip_title_tools_used_prefix(prompt)
+    if not body.startswith('<session>\n') or '\n</session>\n\n' not in body:
         return False
     if verified_system:
         return True
-    if prompt.endswith(TITLE_PROMPT_SUFFIX):
+    if body.endswith(TITLE_PROMPT_SUFFIX):
         return True
-    tail = prompt.rsplit('\n</session>\n\n', 1)[1]
+    tail = body.rsplit('\n</session>\n\n', 1)[1]
     return tail.startswith('Write the title in ') and tail.endswith('.') and '\n' not in tail and len(tail) <= 128
 
 
