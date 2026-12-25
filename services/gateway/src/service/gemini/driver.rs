@@ -1632,6 +1632,10 @@ pub(super) async fn drive(
                                 && tui
                                 && native["native_tui_credential_relay"] == true,
                             client_args: tui && native["native_tui_tool_client_args"] == true,
+                            call_arg_schemas: (tui
+                                && native["native_tui_tool_client_args"] == true)
+                                .then(|| parse_tui_call_arg_schemas(native))
+                                .flatten(),
                             tui_text_followup_system: (tui && native["native_tui_tool_text_followup"] == true)
                                 .then(|| receipts::digest(&body["systemInstruction"])),
                             system_prompt_policy: system_prompt_policy.clone(),

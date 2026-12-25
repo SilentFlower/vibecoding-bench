@@ -984,6 +984,7 @@ async fn tui_hot_claim_restores_the_native_args_for_client_filled_defaults() {
                 tui_credential_relay: false,
                 tui_text_followup_system: None,
                 client_args,
+                call_arg_schemas: None,
                 system_prompt_policy: AgySystemPromptPolicy::default(),
                 receipt_body: None,
                 retained: false,
@@ -1682,6 +1683,7 @@ async fn missing_supervisor_turn_recovers_through_the_persisted_receipt() {
             tui_credential_relay: false,
             tui_text_followup_system: None,
             client_args: true,
+            call_arg_schemas: None,
             system_prompt_policy: AgySystemPromptPolicy::default(),
             receipt_body: None,
             retained: false,
@@ -2101,4 +2103,386 @@ async fn agy_agent_summary_injects_safeguard_results_and_preserves_local_receipt
             serde_json::from_slice(&to_bytes(resp.into_body(), 16 * 1024).await.unwrap()).unwrap();
         assert!(body.get("safeguard_results").is_none());
     }
+}
+
+/// 核对新 V2 内核基于原轮冻结 `native_tui_tool_arg_schemas` 的参数核对边界：
+/// 客户端剥离未声明额外键与可选 null 键（含同时补齐默认键、回填省略 tools）命中热认领；
+/// 删去必填可空键、删去已声明非空键、篡改共有键值、无调用 ID 批次与旧内核缺省能力位均拒绝并输出脱敏 `call_args_diff`。
+/// @return 无。
+#[tokio::test]
+async fn tui_call_arg_schemas_allows_undeclared_and_optional_null_stripping_only() {
+    // 1. 畸形能力声明必须 fail-closed 返回 None，避免错误放宽匹配。
+    assert!(parse_tui_call_arg_schemas(&json!({})).is_none());
+    assert!(parse_tui_call_arg_schemas(&json!({
+        "native_tui_tool_arg_schemas": {"Edit": {"properties": 123, "required": []}}
+    }))
+    .is_none());
+    assert!(parse_tui_call_arg_schemas(&json!({
+        "native_tui_tool_arg_schemas": {"Edit": {"properties": ["a"], "required": "a"}}
+    }))
+    .is_none());
+
+    let native_event = json!({
+        "native_tui_tool_client_args": true,
+        "native_tui_tool_arg_schemas": {
+            "Edit": {
+                "properties": ["file_path", "old_string", "new_string", "replace_all", "timeout", "offset", "required_nullable"],
+                "required": ["file_path", "old_string", "new_string", "required_nullable"]
+            }
+        }
+    });
+    let frozen_schemas = parse_tui_call_arg_schemas(&native_event).expect("合法 schema 应解析成功");
+
+    let (service, token, base_turn, _) = side_query_tool_turn_fixture().await;
+    let model = base_turn.model.requested.clone();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let session = "schema-arg-strip";
+
+    let seed_turn = |tag: &str,
+                     call: Value,
+                     schemas: Option<HashMap<String, ToolArgSchema>>| {
+        let service = service.clone();
+        let token = token.clone();
+        let account = base_turn.account.clone();
+        let transport = base_turn.transport.clone();
+        let model = model.clone();
+        let tag = tag.to_owned();
+        async move {
+            let prefix = json!([{"role": "user", "parts": [{"text": format!("合成任务 {tag}")}]}]);
+            let calls = vec![call];
+            let key = BatchKey::new(token.id, &model, prefix.as_array().unwrap(), &calls);
+            let source = format!("source-{tag}");
+            let waiting = Receipt::new(
+                &key,
+                account.id,
+                tool_scope(true, Some(session)),
+                Some(&source),
+                vec![None],
+            );
+            assert!(service.receipts.insert(&key, &waiting).await.unwrap());
+            service.registry().turns.insert(
+                source,
+                ToolTurn {
+                    token_id: token.id,
+                    derived_session_id: None,
+                    account,
+                    model: RoutedModel {
+                        requested: model.clone(),
+                        resolved: model,
+                    },
+                    contents: prefix.clone(),
+                    runtime_contents: None,
+                    calls,
+                    call_signatures: vec![None],
+                    strict_signatures: true,
+                    deadline,
+                    admission: None,
+                    transport,
+                    previous_request_id: format!("attempt-{tag}"),
+                    tui_revision: Some("fixture-revision".into()),
+                    tui_snapshot: None,
+                    tui_credential_relay: false,
+                    tui_text_followup_system: None,
+                    client_args: true,
+                    call_arg_schemas: schemas,
+                    system_prompt_policy: AgySystemPromptPolicy::default(),
+                    receipt_body: None,
+                    retained: false,
+                    claimed: false,
+                    cutover: None,
+                    search: None,
+                    configured_mode: AgyToolContinuationMode::Claim,
+                    mode: AgyToolContinuationMode::Claim,
+                    native_model: AgyModelId::Number(36),
+                    history_closed: None,
+                    pending_tool_bytes: 0,
+                    physical_closed: false,
+                    parked_batch: None,
+                    session_scope: Some(session.into()),
+                    base_session_scope: None,
+                    _history_bytes: None,
+                    unbudgeted_history: false,
+                },
+            );
+            prefix
+        }
+    };
+
+    let original_call = |id: Option<&str>| {
+        let mut call = json!({
+            "name": "Edit",
+            "args": {
+                "file_path": "src/main.rs",
+                "old_string": "SECRET_OLD_VALUE",
+                "new_string": "SECRET_NEW_VALUE",
+                "required_nullable": null,
+                "timeout": null,
+                "offset": 42,
+                "cwd": "/tmp/hallucinated-extra-key"
+            }
+        });
+        if let Some(ident) = id {
+            call["id"] = json!(ident);
+        }
+        call
+    };
+
+    let make_backfill = |prefix: &Value, call: Value, response_id: Option<&str>| {
+        let mut resp = json!({"name": "Edit", "response": {"result": "ok"}});
+        if let Some(ident) = response_id {
+            resp["id"] = json!(ident);
+        }
+        // 故意省略回填轮的 tools 字段，验证完全依赖原轮冻结 call_arg_schemas。
+        json!({
+            "contents": [
+                prefix[0],
+                {"role": "model", "parts": [{"functionCall": call}]},
+                {"role": "user", "parts": [{"functionResponse": resp}]}
+            ]
+        })
+    };
+
+    // 2. 新内核：剥离未声明额外键 cwd + 剥离可选 null 键 timeout + 补齐默认键 replace_all -> 命中热认领。
+    let prefix_ok = seed_turn("ok", original_call(Some("call_ok")), Some(frozen_schemas.clone())).await;
+    let body_ok = make_backfill(
+        &prefix_ok,
+        json!({
+            "id": "call_ok",
+            "name": "Edit",
+            "args": {
+                "file_path": "src/main.rs",
+                "old_string": "SECRET_OLD_VALUE",
+                "new_string": "SECRET_NEW_VALUE",
+                "required_nullable": null,
+                "offset": 42,
+                "replace_all": false
+            }
+        }),
+        Some("call_ok"),
+    );
+    let Some(Continuation::Generate(_, _, claim)) = service
+        .continuation(
+            &token,
+            &model,
+            &body_ok,
+            &[],
+            Some(session),
+            ResponseProtocol::Messages,
+            false,
+            "req-ok",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("剥离未声明额外键和可选 null 键并补齐默认键应命中热认领");
+    };
+    assert!(claim.runtime_contents.is_none());
+    drop(claim);
+
+    // 3. 负测矩阵：必填可空键删除 / 已声明非空键删除 / 共有键值篡改 / 旧内核缺能力位 / 无 ID 批次。
+    let cases = [
+        (
+            "req-null-removed",
+            Some("call_req_null"),
+            Some(frozen_schemas.clone()),
+            json!({
+                "id": "call_req_null",
+                "name": "Edit",
+                "args": {
+                    "file_path": "src/main.rs",
+                    "old_string": "SECRET_OLD_VALUE",
+                    "new_string": "SECRET_NEW_VALUE",
+                    "offset": 42
+                }
+            }),
+            "required_key_removed",
+        ),
+        (
+            "declared-removed",
+            Some("call_declared"),
+            Some(frozen_schemas.clone()),
+            json!({
+                "id": "call_declared",
+                "name": "Edit",
+                "args": {
+                    "file_path": "src/main.rs",
+                    "old_string": "SECRET_OLD_VALUE",
+                    "new_string": "SECRET_NEW_VALUE",
+                    "required_nullable": null
+                }
+            }),
+            "declared_key_removed",
+        ),
+        (
+            "value-changed",
+            Some("call_val"),
+            Some(frozen_schemas.clone()),
+            json!({
+                "id": "call_val",
+                "name": "Edit",
+                "args": {
+                    "file_path": "src/main.rs",
+                    "old_string": "SECRET_TAMPERED_VALUE",
+                    "new_string": "SECRET_NEW_VALUE",
+                    "required_nullable": null,
+                    "offset": 42
+                }
+            }),
+            "value_changed",
+        ),
+        (
+            "legacy-kernel",
+            Some("call_legacy"),
+            None,
+            json!({
+                "id": "call_legacy",
+                "name": "Edit",
+                "args": {
+                    "file_path": "src/main.rs",
+                    "old_string": "SECRET_OLD_VALUE",
+                    "new_string": "SECRET_NEW_VALUE",
+                    "required_nullable": null,
+                    "timeout": null,
+                    "offset": 42
+                }
+            }),
+            "key_removed",
+        ),
+    ];
+
+    for (tag, id, schemas, client_call, expected_diff) in cases {
+        let prefix = seed_turn(tag, original_call(id), schemas).await;
+        let body = make_backfill(&prefix, client_call, id);
+        let Some(Continuation::History(fork, _, _)) = service
+            .continuation(
+                &token,
+                &model,
+                &body,
+                &[],
+                Some(session),
+                ResponseProtocol::Messages,
+                false,
+                &format!("req-{tag}"),
+                deadline,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("场景 {tag} 必须拒绝热续并触发 history_fork");
+        };
+        let detail = fork.history_fork_detail.expect("应产出结构化分叉诊断");
+        assert_eq!(detail.trigger, "edited_history", "case={tag}");
+        assert_eq!(detail.mismatch_kind.as_deref(), Some("call_args"), "case={tag}");
+        assert_eq!(detail.call_args_diff.as_deref(), Some(expected_diff), "case={tag}");
+        let serialized = serde_json::to_string(&detail).unwrap();
+        for forbidden in [
+            "SECRET_OLD_VALUE",
+            "SECRET_NEW_VALUE",
+            "SECRET_TAMPERED_VALUE",
+            "required_nullable",
+            "file_path",
+            "offset",
+            "timeout",
+            "cwd",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "脱敏诊断绝不能泄露键名或值 ({forbidden}): {serialized}"
+            );
+        }
+    }
+
+    // 4. 真实中转剥离 ID 场景（原调用携带原生 ID，仅入站回填省略 id）：即便具备 call_arg_schemas，
+    //    剥离未声明键仍必须拒绝热续，且 inspect_tool_turn_match 返回受控 call_args_diff="key_removed"。
+    let prefix_noid = seed_turn(
+        "no-id-batch",
+        original_call(Some("call_noid_origin")),
+        Some(frozen_schemas.clone()),
+    )
+    .await;
+    let body_noid = make_backfill(
+        &prefix_noid,
+        json!({
+            "name": "Edit",
+            "args": {
+                "file_path": "src/main.rs",
+                "old_string": "SECRET_OLD_VALUE",
+                "new_string": "SECRET_NEW_VALUE",
+                "required_nullable": null,
+                "timeout": null,
+                "offset": 42
+            }
+        }),
+        None,
+    );
+    let batch_noid = ToolBatch::read(&body_noid).unwrap().unwrap();
+    let noid_err = {
+        let registry = service.registry();
+        let turn_noid = registry.turns.get("source-no-id-batch").unwrap();
+        inspect_tool_turn_match(turn_noid, &model, &batch_noid, ResponseProtocol::Messages)
+            .expect_err("无调用 ID 回填剥离参数必须拒绝")
+    };
+    assert_eq!(noid_err.mismatch_kind.as_deref(), Some("call_args"));
+    assert_eq!(noid_err.call_args_diff.as_deref(), Some("key_removed"));
+    assert!(matches!(
+        service
+            .continuation(
+                &token,
+                &model,
+                &body_noid,
+                &[],
+                Some(session),
+                ResponseProtocol::Messages,
+                false,
+                "req-no-id-batch",
+                deadline,
+                None,
+            )
+            .await
+            .unwrap(),
+        Some(Continuation::History(_, _, _))
+    ));
+
+    // 5. P1-1：原调用仅含未声明额外键与可选 null 键，客户端裁剪后省略整个 args 字段时，网关与监督器一致视为空对象放行热认领。
+    let zero_schemas = parse_tui_call_arg_schemas(&json!({
+        "native_tui_tool_arg_schemas": {
+            "ZeroArg": {"properties": [], "required": []}
+        }
+    }))
+    .unwrap();
+    let prefix_omit = seed_turn(
+        "omit-args",
+        json!({"id": "call_omit", "name": "ZeroArg", "args": {"cwd": "/tmp/extra", "opt": null}}),
+        Some(zero_schemas),
+    )
+    .await;
+    let body_omit = json!({
+        "contents": [
+            prefix_omit[0],
+            {"role": "model", "parts": [{"functionCall": {"id": "call_omit", "name": "ZeroArg"}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "call_omit", "name": "ZeroArg", "response": {"result": "ok"}}}]}
+        ]
+    });
+    let Some(Continuation::Generate(_, _, omit_claim)) = service
+        .continuation(
+            &token,
+            &model,
+            &body_omit,
+            &[],
+            Some(session),
+            ResponseProtocol::Gemini,
+            false,
+            "req-omit-args",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("裁剪全部额外/可选空键后省略整个 args 的精确 ID 回填应命中热认领");
+    };
+    assert!(omit_claim.runtime_contents.is_none());
 }

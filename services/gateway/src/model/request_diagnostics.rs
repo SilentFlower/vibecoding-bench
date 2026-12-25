@@ -338,6 +338,9 @@ pub struct HistoryForkDiagnostic {
     /// 首个差异项新序列化字节长度。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_len_bytes: Option<usize>,
+    /// `call_args` 失配时的受控脱敏子因（如 `value_changed`、`required_key_removed`、`declared_key_removed`、`key_removed`、`key_added`、`type_mismatch`），严禁记录键名或实参值。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_args_diff: Option<String>,
 }
 
 impl HistoryForkDiagnostic {

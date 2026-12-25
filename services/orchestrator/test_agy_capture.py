@@ -2,14 +2,25 @@
 import hashlib
 import json
 import os
+import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from agy_runtime.capture import BODY_LIMIT, RETENTION_MS, cleanup_snapshot_steps, read_snapshot, save_egress, save_ingress, save_submission
+from agy_runtime.capture import (
+    BODY_LIMIT,
+    RETENTION_MS,
+    cleanup_environment_steps,
+    cleanup_snapshot_steps,
+    read_snapshot,
+    save_egress,
+    save_ingress,
+    save_submission,
+)
 from agy_runtime.system_prompt import USER_REMINDER_SOURCE, default_policy, prepare_system
 from runtime_files import atomic_json
 
@@ -155,6 +166,69 @@ class AgyCaptureTests(unittest.TestCase):
         """容量遍历拒绝链接，防止跨目录读取和淘汰。@return 无。"""
         (self.capture/'linked').symlink_to(self.root,target_is_directory=True)
         with self.assertRaises(ValueError):self.save()
+
+    def test_cleanup_environment_steps_skips_remote_and_fenced_environments(self):
+        """仅清理本机未隔离 AGY 环境的过期快照，远端归属与迁移栅栏环境静默跳过且 failed 为 0。@return 无。"""
+        db_path = self.root / 'orchestrator.db'
+        connection = sqlite3.connect(db_path)
+        connection.execute('CREATE TABLE account_environments (environment_id TEXT PRIMARY KEY, account_id INTEGER)')
+        connection.execute('CREATE TABLE platform_api_environments (environment_id TEXT PRIMARY KEY, gateway_account_id INTEGER)')
+        local_env = '1' * 32
+        remote_env = '2' * 32
+        fenced_env = '3' * 32
+        for env_id, gw_id in ((local_env, 14), (remote_env, 27), (fenced_env, 29)):
+            connection.execute('INSERT INTO account_environments VALUES (?, NULL)', (env_id,))
+            connection.execute('INSERT INTO platform_api_environments VALUES (?, ?)', (env_id, gw_id))
+        connection.commit()
+        connection.close()
+
+        # 仅为本机与栅栏环境写入过期快照；远端环境在本机无目录且 _root 会抛错。
+        expired_paths = {}
+        for env_id, gw_id in ((local_env, 14), (fenced_env, 29)):
+            env_capture = self.root / 'envs' / env_id / 'flows/api/agy-prepared'
+            env_capture.mkdir(parents=True, mode=0o700)
+            attempt = str(uuid.uuid4())
+            save_submission(env_capture, gw_id, attempt, self.decoded, self.submitted, 'synthetic-at')
+            snapshot_path = env_capture / 'snapshots' / f'{attempt}.json'
+            payload = json.loads(snapshot_path.read_text())
+            payload['captured_at_ms'] = int(time.time() * 1000) - RETENTION_MS - 1000
+            atomic_json(snapshot_path, payload)
+            expired_paths[env_id] = snapshot_path
+
+        class SyntheticRuntime:
+            """提供 cleanup_environment_steps 所需的最小运行时接口。"""
+
+            def __init__(self, base: Path, db: Path) -> None:
+                self.base = base
+                self.db = db
+                self.stopping = threading.Event()
+                self.root_calls = []
+
+            def database(self):
+                conn = sqlite3.connect(self.db)
+                conn.row_factory = sqlite3.Row
+                return conn
+
+            def owns_environment(self, row: dict) -> bool:
+                return row['environment_id'] != remote_env
+
+            def _check_node_fence(self, row: dict) -> None:
+                if row['environment_id'] == fenced_env:
+                    raise ValueError('该环境属于已隔离的迁移源')
+
+            def _root(self, row: dict) -> Path:
+                self.root_calls.append(row['environment_id'])
+                if row['environment_id'] == remote_env:
+                    raise ValueError('该环境的资料位于远程节点，请通过所属节点操作')
+                return self.base / 'envs' / row['environment_id']
+
+        runtime = SyntheticRuntime(self.root, db_path)
+        steps = list(cleanup_environment_steps(runtime))
+        self.assertEqual(sum(step['failed'] for step in steps), 0)
+        self.assertEqual(sum(step['deleted'] for step in steps), 1)
+        self.assertEqual(runtime.root_calls, [local_env])
+        self.assertFalse(expired_paths[local_env].exists())
+        self.assertTrue(expired_paths[fenced_env].exists())
 
 
 if __name__=='__main__':unittest.main()

@@ -3200,6 +3200,7 @@ async fn history_fork_detail_records_sanitized_causes_without_leaking_content() 
     let d4 = fork4.history_fork_detail.unwrap();
     assert_eq!(d4.trigger, "edited_history");
     assert_eq!(d4.mismatch_kind.as_deref(), Some("call_args"));
+    assert_eq!(d4.call_args_diff.as_deref(), Some("value_changed"));
     assert!(d4.old_len_bytes.is_some() && d4.new_len_bytes.is_some());
     all_details.push(d4);
 

@@ -153,7 +153,9 @@ fn nonempty(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.is_empty())
 }
 
-fn transport_field(key: &str, value: &Value) -> bool {
+/// 判定 JSON 字段是否属于客户端/代理附加的传输层控制字段（不参与业务参数等价核对）。
+/// @param key JSON 对象键名。@param value 对应字段值。@return 为传输层控制字段时返回真。
+pub fn is_transport_field(key: &str, value: &Value) -> bool {
     match key {
         "cache_control" => value["type"] == "ephemeral",
         "caller" => {
@@ -166,7 +168,7 @@ fn transport_field(key: &str, value: &Value) -> bool {
 fn strip_transport_fields(value: &mut Value) {
     match value {
         Value::Object(fields) => fields.retain(|key, item| {
-            if transport_field(key, item) {
+            if is_transport_field(key, item) {
                 return false;
             }
             strip_transport_fields(item);
@@ -184,16 +186,16 @@ pub fn json_matches(actual: &Value, expected: &Value, allow_added: bool) -> bool
         (Value::Object(actual), Value::Object(expected)) => {
             let original = expected
                 .iter()
-                .filter(|(key, item)| !transport_field(key, item));
+                .filter(|(key, item)| !is_transport_field(key, item));
             (allow_added
                 || actual
                     .iter()
-                    .filter(|(key, item)| !transport_field(key, item))
+                    .filter(|(key, item)| !is_transport_field(key, item))
                     .count()
                     == original.clone().count())
                 && original.into_iter().all(|(key, item)| {
                     actual.get(key).is_some_and(|value| {
-                        !transport_field(key, value) && json_matches(value, item, allow_added)
+                        !is_transport_field(key, value) && json_matches(value, item, allow_added)
                     })
                 })
         }

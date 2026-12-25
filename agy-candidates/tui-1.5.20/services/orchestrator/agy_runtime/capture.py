@@ -355,6 +355,11 @@ def cleanup_environment_steps(runtime):
         for stored in rows:
             if runtime.stopping.is_set():return
             row=dict(stored);after=row['environment_id']
+            # 跳过归属远程节点或处于节点迁移栅栏隔离状态的 AGY 环境，避免后台清理周期性误报失败。
+            if hasattr(runtime,'owns_environment') and not runtime.owns_environment(row):continue
+            if hasattr(runtime,'_check_node_fence'):
+                try:runtime._check_node_fence(row)
+                except (ValueError,OSError):continue
             try:yield from cleanup_snapshot_steps(runtime._root(row),row['gateway_account_id'],runtime.stopping.is_set)
             except (ValueError,OSError):yield {'scanned':0,'deleted':0,'failed':1}
 

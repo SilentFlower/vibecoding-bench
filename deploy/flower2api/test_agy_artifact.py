@@ -8102,4 +8102,737 @@ with tempfile.TemporaryDirectory() as folder:
         subprocess.run([sys.executable, '-I', '-c', program, str(candidate), str(artifact.REPO / 'services/orchestrator')],
                        check=True, timeout=60)
 
+    def test_tui_supervisor_call_arg_schemas_hot_and_isolated_parked_recovery(self) -> None:
+        """在真实 TuiSupervisor 状态机内验证 Bug #1：原工具轮冻结 $ref 展开的参数白名单下发、热续轮剥离未声明键与可选 null 键
+        （含补齐默认键与回填省略 tools）、Turn N+2 同进程热复用、无 ID/必填可空键/已声明非空键/键值篡改拒绝，
+        以及隔离 tools_scope 停放工具轮剥离参数后按 parked-id 路由恢复。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive, system_prompt
+from agy_runtime import tui_supervisor as supervisor
+
+system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
+
+edit_tools_raw = [{'functionDeclarations': [{
+    'name': 'Edit',
+    'description': '编辑文件',
+    'parametersJsonSchema': {
+        '$ref': '#/$defs/EditInput',
+        '$defs': {
+            'EditInput': {
+                'type': 'object',
+                'properties': {
+                    'file_path': {'type': 'string'},
+                    'old_string': {'type': 'string'},
+                    'new_string': {'type': 'string'},
+                    'replace_all': {'type': 'boolean'},
+                    'timeout': {'type': 'integer'},
+                    'offset': {'type': 'integer'},
+                    'required_nullable': {'type': ['string', 'null']},
+                },
+                'required': ['file_path', 'old_string', 'new_string', 'required_nullable'],
+                'additionalProperties': False,
+            },
+        },
+    },
+}, {
+    'name': 'ZeroArg',
+    'description': '无参工具',
+    'parametersJsonSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
+}]}]
+
+created_actors = []
+events = []
+tool_waiting = Event()
+
+def capture(event):
+    events.append(event)
+    if event.get('event', {}).get('native_tool_pending'):
+        tool_waiting.set()
+
+class FakeConversation:
+    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, extra_tools=None,
+                 native_history=None, system='', compact='', relay=None, history=None):
+        self.folder = folder
+        self.home = folder / 'home'
+        self.tools = list(tools or [])
+        self.caller = SimpleNamespace(batch=None) if self.tools else None
+        self.after_planner = None
+        self.can_add_tools = False
+        self.page_reader = None
+        self.inherit_mcp = bool(self.tools)
+        self.compact = compact
+        self.native_history = native_history
+        self.resume = previous['session'] if previous else str(uuid4())
+        self.step = previous['step'] if previous else -1
+        self.worker_id = str(uuid4())
+        self.closed = False
+        created_actors.append(self)
+
+    def alive(self):
+        return not self.closed
+
+    def close(self):
+        self.closed = True
+
+    def ask(self, prompt, until, cancelled, *, before_write=None, **options):
+        if before_write:
+            before_write()
+        self.step += 2
+        db_path = self.home / '.gemini/antigravity-cli/conversations' / f'{self.resume}.db'
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not db_path.exists():
+            db_path.write_bytes(b'sqlite-fixture')
+        if prompt.startswith('trigger-zero'):
+            return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                    'user_step': self.step - 1, 'text': '', 'usage': {},
+                    'calls': [{
+                        'id': 'call_zero_1',
+                        'name': 'ZeroArg',
+                        'args': {'cwd': '/tmp/extra-undeclared', 'opt': None},
+                    }]}
+        if prompt.startswith('trigger-edit'):
+            return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                    'user_step': self.step - 1, 'text': '', 'usage': {},
+                    'calls': [{
+                        'id': 'call_edit_1',
+                        'name': 'Edit',
+                        'args': {
+                            'file_path': 'src/app.rs',
+                            'old_string': 'old',
+                            'new_string': 'new',
+                            'required_nullable': None,
+                            'timeout': None,
+                            'offset': 10,
+                            'cwd': '/tmp/extra-undeclared',
+                        },
+                    }]}
+        return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                'user_step': self.step - 1, 'text': 'ok:' + prompt[:24], 'usage': {}}
+
+    def resume_tools(self, results, until, cancelled, *, on_delivered=None, **options):
+        if on_delivered:
+            on_delivered()
+        self.step += 2
+        return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                'user_step': self.step - 1, 'text': 'edit-done', 'usage': {}}
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    binding = {'account_id': 19, 'environment_id': '3' * 32, 'environment_generation': 1}
+    now = time.time_ns() // 1_000_000
+    config = {**binding, 'source_sha256': interactive.SOURCE_SHA, 'memory_mib': 0, 'proxy_url': '',
+              'work_root': str(root / 'work'), 'session_root': str(root / 'sessions'),
+              'binary_path': str(root / 'synthetic-image'), 'max_workers': 2}
+    with (patch.object(supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}),
+          patch.object(supervisor, 'ImagePool'), patch.object(supervisor, 'Output') as output,
+          patch.object(interactive, 'Conversation', FakeConversation)):
+        output.return_value.emit.side_effect = capture
+        owner = supervisor.TuiSupervisor(config)
+        owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+
+        def submit(contents, session, *, tools_raw, **fields):
+            req = str(uuid4())
+            body = {'contents': contents, **({'tools': tools_raw} if tools_raw is not None else {})}
+            owner.submit({'type': 'submit', 'schema_version': 1, **binding, 'request_id': req,
+                'client_session': session, 'messages_history': True, 'api_token_id': 5,
+                'credential_snapshot': {'account_id': 19, 'credential_generation': 1, 'access_token': 'tok',
+                    'expires_at': now + 60000, 'email': 'u@example.invalid'},
+                'model': 'gemini-4-neon-high', 'native_model': 'MODEL_PLACEHOLDER_M325',
+                'deadline_unix_ms': now + 15000, 'body': body,
+                'system_prompt_policy': system_prompt.default_policy(), **fields})
+            return req
+
+        def wait_done(req):
+            deadline_at = time.monotonic() + 5
+            while time.monotonic() < deadline_at:
+                matched = [e for e in events if e.get('request_id') == req]
+                if any(e.get('type') in ('job_finalized', 'rejected') for e in matched):
+                    return matched
+                time.sleep(0.01)
+            raise AssertionError(f'request {req} did not finalize')
+
+        def finish_tools(prev_req, contents, tools_raw=None):
+            fid = str(uuid4())
+            done = Event()
+            body = {'contents': contents, **({'tools': tools_raw} if tools_raw is not None else {})}
+            owner.finish_tools({'request_id': fid, 'previous_request_id': prev_req, 'api_token_id': 5, 'body': body}, done)
+            assert done.wait(5)
+            return [e for e in events if e.get('request_id') == fid][-1]
+
+        def make_backfill(c0, client_call, resp_id='call_edit_1'):
+            resp = {'name': 'Edit', 'response': {'result': 'ok'}}
+            if resp_id is not None:
+                resp['id'] = resp_id
+            return [*c0, {'role': 'model', 'parts': [{'functionCall': client_call}]},
+                    {'role': 'user', 'parts': [{'functionResponse': resp}]}]
+
+        try:
+            # 1. 热续轮：原轮 $ref 展开下发 native_tui_tool_arg_schemas；负测拒绝，白名单剥离+补齐默认键放行且 Turn N+2 复用同进程。
+            sess_hot = 'd' * 64
+            c0 = [{'role': 'user', 'parts': [{'text': 'trigger-edit-hot'}]}]
+            tool_waiting.clear()
+            r1 = submit(c0, sess_hot, tools_raw=edit_tools_raw)
+            assert tool_waiting.wait(5)
+            wait_evt = [e['event'] for e in events if e.get('request_id') == r1 and e.get('event', {}).get('native_tool_pending')][-1]
+            assert wait_evt['native_tui_tool_client_args'] is True
+            assert wait_evt['native_tui_tool_arg_schemas'] == {
+                'Edit': {
+                    'properties': ['file_path', 'new_string', 'offset', 'old_string', 'replace_all', 'required_nullable', 'timeout'],
+                    'required': ['file_path', 'new_string', 'old_string', 'required_nullable'],
+                }
+            }
+
+            # 1a. 删除必填可空键 required_nullable -> 拒绝。
+            bad_req_null = make_backfill(c0, {'id': 'call_edit_1', 'name': 'Edit', 'args': {
+                'file_path': 'src/app.rs', 'old_string': 'old', 'new_string': 'new', 'offset': 10,
+            }})
+            assert finish_tools(r1, bad_req_null)['code'] == 'gemini_pending_call_mismatch'
+
+            # 1b. 删除已声明非空键 offset -> 拒绝。
+            bad_declared = make_backfill(c0, {'id': 'call_edit_1', 'name': 'Edit', 'args': {
+                'file_path': 'src/app.rs', 'old_string': 'old', 'new_string': 'new', 'required_nullable': None,
+            }})
+            assert finish_tools(r1, bad_declared)['code'] == 'gemini_pending_call_mismatch'
+
+            # 1c. 改写共有键值 old_string -> 拒绝。
+            bad_val = make_backfill(c0, {'id': 'call_edit_1', 'name': 'Edit', 'args': {
+                'file_path': 'src/app.rs', 'old_string': 'TAMPERED', 'new_string': 'new', 'required_nullable': None, 'offset': 10,
+            }})
+            assert finish_tools(r1, bad_val)['code'] == 'gemini_pending_call_mismatch'
+
+            # 1d. 无入站 id 中转回填剥离未声明键 cwd -> 绝不能因补齐 id 误入放宽分支，必须拒绝。
+            bad_noid = make_backfill(c0, {'name': 'Edit', 'args': {
+                'file_path': 'src/app.rs', 'old_string': 'old', 'new_string': 'new', 'required_nullable': None, 'offset': 10,
+            }}, resp_id=None)
+            assert finish_tools(r1, bad_noid)['code'] == 'gemini_pending_call_mismatch'
+
+            # 1e. 剥离未声明键 cwd 与可选 null 键 timeout + 补齐默认键 replace_all，且回填省略 tools -> 放行！
+            ok_c1 = make_backfill(c0, {'id': 'call_edit_1', 'name': 'Edit', 'args': {
+                'file_path': 'src/app.rs', 'old_string': 'old', 'new_string': 'new',
+                'required_nullable': None, 'offset': 10, 'replace_all': False,
+            }})
+            ok_evt = finish_tools(r1, ok_c1, tools_raw=None)
+            assert ok_evt['type'] == 'tools_finished', ok_evt
+            r1_follow = submit(ok_c1, sess_hot, tools_raw=None, previous_tool_attempt=r1, previous_tool_revision=owner.revision)
+            assert wait_done(r1_follow)[-1]['status'] == 'completed'
+            assert len(created_actors) == 1
+
+            # 1f. Turn N+2 携带客户端裁剪后的 functionCall.args 继续对话 -> 直接命中同一空闲活进程！
+            c2 = [*ok_c1, {'role': 'model', 'parts': [{'text': 'edit-done'}]},
+                  {'role': 'user', 'parts': [{'text': 'turn-n-plus-2'}]}]
+            r2 = submit(c2, sess_hot, tools_raw=edit_tools_raw)
+            assert wait_done(r2)[-1]['status'] == 'completed'
+            assert len(created_actors) == 1
+
+            # 2. 隔离工作区（tools_scope）停放工具轮后客户端剥离参数冷恢复（P1-4 路由不回落主工作区）。
+            sess_iso = 'e' * 64
+            # 先用一个无工具单轮把主作用域写为 ready(inherit_mcp=False)，迫使带工具轮落入隔离 tools_scope。
+            r_side = submit([{'role': 'user', 'parts': [{'text': 'side-first'}]}], sess_iso, tools_raw=None)
+            assert wait_done(r_side)[-1]['status'] == 'completed'
+            main_scope = supervisor.hashlib.sha256(
+                supervisor.json.dumps([19, '3' * 32, 1, 5, sess_iso]).encode()
+            ).hexdigest()
+            assert supervisor.read_private(owner.sessions / main_scope / 'session.json')['inherit_mcp'] is False
+
+            iso_c0 = [{'role': 'user', 'parts': [{'text': 'trigger-edit-iso-park'}]}]
+            tool_waiting.clear()
+            r_iso = submit(iso_c0, sess_iso, tools_raw=edit_tools_raw)
+            assert tool_waiting.wait(5)
+            iso_actor = created_actors[-1]
+            iso_actor.after_planner = iso_actor.step
+            iso_actor.caller.batch = {
+                'session': iso_actor.resume,
+                'step': iso_actor.step,
+                'results': None,
+                'planner_sha256': '1' * 64,
+                'calls': [{
+                    'id': 'call_edit_1',
+                    'name': 'Edit',
+                    'args': {
+                        'file_path': 'src/app.rs', 'old_string': 'old', 'new_string': 'new',
+                        'required_nullable': None, 'timeout': None, 'offset': 10, 'cwd': '/tmp/extra-undeclared',
+                    },
+                }],
+            }
+            park_fid = str(uuid4())
+            park_done = Event()
+            owner.finish_tools({'request_id': park_fid, 'previous_request_id': r_iso, 'api_token_id': 5,
+                                'body': {'tuiPark': True}}, park_done)
+            assert park_done.wait(5)
+            assert wait_done(r_iso)[-1]['status'] == 'completed'
+            tools_scope = supervisor._digest([main_scope, 'tools', 'gemini-4-neon-high'])
+            parked_cp = supervisor.read_private(owner.sessions / tools_scope / 'session.json')
+            assert 'parked_tool' in parked_cp and 'call_arg_schemas' in parked_cp['parked_tool']
+            assert 'restart' in parked_cp
+
+            # 2a. 停放冷恢复负测：删除必填可空键必须被拒绝且不污染主工作区。
+            bad_park_c1 = make_backfill(iso_c0, {'id': 'call_edit_1', 'name': 'Edit', 'args': {
+                'file_path': 'src/app.rs', 'old_string': 'old', 'new_string': 'new', 'offset': 10,
+            }})
+            try:
+                submit(bad_park_c1, sess_iso, tools_raw=None)
+                raise AssertionError('停放恢复删除必填可空键必须拒绝')
+            except supervisor.InputError as err:
+                assert str(err) == 'gemini_pending_call_mismatch', str(err)
+
+            # 2b. 停放恢复正测（含真实 restart 恢复坐标）：剥离 cwd 与 timeout + 补齐 replace_all 且省略 tools ->
+            #     命中 tools_scope 并经 _resume_checkpoint (checkpoint_resume='parked_tool') 无冷导入恢复成功！
+            ok_park_c1 = make_backfill(iso_c0, {'id': 'call_edit_1', 'name': 'Edit', 'args': {
+                'file_path': 'src/app.rs', 'old_string': 'old', 'new_string': 'new',
+                'required_nullable': None, 'offset': 10, 'replace_all': False,
+            }})
+            def fake_resume_copy(source, destination, session_id, step, tail, planner_sha, **kw):
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(b'resumed-db')
+                return step + len(tail)
+            with patch.object(supervisor.tui_native_history, 'resume_copy', side_effect=fake_resume_copy):
+                r_iso_resume = submit(ok_park_c1, sess_iso, tools_raw=None)
+                iso_resume_evts = wait_done(r_iso_resume)
+            assert iso_resume_evts[-1]['status'] == 'completed', iso_resume_evts
+            assert iso_resume_evts[-1].get('tui_diagnostic', {}).get('checkpoint_resume') == 'parked_tool', iso_resume_evts[-1]
+            assert created_actors[-1].native_history is None
+            # 主工作区仍保持原无工具 ready 状态，未被停放恢复误命中或覆盖。
+            assert supervisor.read_private(owner.sessions / main_scope / 'session.json')['inherit_mcp'] is False
+            assert supervisor.read_private(owner.sessions / tools_scope / 'session.json')['phase'] == 'ready'
+
+            # 3. 核对开放对象（直接与根 $ref 指向 additionalProperties=True/dict）均保守关闭未声明键剥离，而空 properties={} 允许剥离。
+            edge_defs = [
+                {'name': 'OpenMap', 'inputSchema': {'type': 'object', 'properties': {'a': {'type': 'string'}}, 'additionalProperties': True}},
+                {'name': 'RefOpenMap', 'inputSchema': {
+                    '$ref': '#/$defs/EnvInput',
+                    'type': 'object',
+                    'properties': {'HOME': {'type': 'string'}},
+                    '$defs': {'EnvInput': {'type': 'object', 'properties': {'HOME': {'type': 'string'}}, 'additionalProperties': {'type': 'string'}}},
+                }},
+                {'name': 'ZeroArg', 'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False}},
+            ]
+            edge_schemas = supervisor._extract_call_arg_schemas(edge_defs, [
+                {'id': 'c1', 'name': 'OpenMap', 'args': {}},
+                {'id': 'c2', 'name': 'RefOpenMap', 'args': {}},
+                {'id': 'c3', 'name': 'ZeroArg', 'args': {}},
+            ])
+            assert edge_schemas['OpenMap'] == {'properties': None, 'required': []}
+            assert edge_schemas['RefOpenMap'] == {'properties': None, 'required': []}
+            assert edge_schemas['ZeroArg'] == {'properties': [], 'required': []}
+            assert not supervisor._client_args_match({'a': '1'}, {'a': '1', 'dyn': '2'}, edge_schemas['OpenMap'])
+            assert not supervisor._client_args_match({'HOME': '/root'}, {'HOME': '/root', 'API_ENV': 'prod'}, edge_schemas['RefOpenMap'])
+            assert supervisor._client_args_match({'a': '1'}, {'a': '1', 'opt': None}, edge_schemas['OpenMap'])
+            assert supervisor._client_args_match({}, {'hallucinated': '/tmp'}, edge_schemas['ZeroArg'])
+
+            # 4. P1-1：客户端剥离全部额外/可选空键后直接省略整个 args 字段，热续轮与停放恢复双路径均须与网关一致放行。
+            sess_omit = '1' * 64
+            z0 = [{'role': 'user', 'parts': [{'text': 'trigger-zero-hot'}]}]
+            tool_waiting.clear()
+            rz1 = submit(z0, sess_omit, tools_raw=edit_tools_raw)
+            assert tool_waiting.wait(5)
+            z1_omit = [*z0, {'role': 'model', 'parts': [{'functionCall': {'id': 'call_zero_1', 'name': 'ZeroArg'}}]},
+                       {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_zero_1', 'name': 'ZeroArg', 'response': {'result': 'ok'}}}]}]
+            assert finish_tools(rz1, z1_omit, tools_raw=None)['type'] == 'tools_finished'
+            rz1_follow = submit(z1_omit, sess_omit, tools_raw=None, previous_tool_attempt=rz1, previous_tool_revision=owner.revision)
+            assert wait_done(rz1_follow)[-1]['status'] == 'completed'
+
+            sess_omit_park = '2' * 64
+            zp0 = [{'role': 'user', 'parts': [{'text': 'trigger-zero-park'}]}]
+            tool_waiting.clear()
+            rzp = submit(zp0, sess_omit_park, tools_raw=edit_tools_raw)
+            assert tool_waiting.wait(5)
+            pfid = str(uuid4()); pdone = Event()
+            owner.finish_tools({'request_id': pfid, 'previous_request_id': rzp, 'api_token_id': 5, 'body': {'tuiPark': True}}, pdone)
+            assert pdone.wait(5) and wait_done(rzp)[-1]['status'] == 'completed'
+            zp1_omit = [*zp0, {'role': 'model', 'parts': [{'functionCall': {'id': 'call_zero_1', 'name': 'ZeroArg'}}]},
+                        {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_zero_1', 'name': 'ZeroArg', 'response': {'result': 'ok'}}}]}]
+            rzp_resume = submit(zp1_omit, sess_omit_park, tools_raw=None)
+            assert wait_done(rzp_resume)[-1]['status'] == 'completed'
+
+            # 5. P1-3：Gemini 隔离工作区停放轮（经 history_fork 落入隔离工作区），前文被中转剥离 ID 并注入绕过占位签名，
+            #    当前停放轮保留调用 ID 但剥离未声明参数 -> 按归一化前缀 parked-id-v1 路由准确命中隔离工作区并恢复成功！
+            sess_gem = '3' * 64
+            gem_prior = [
+                {'role': 'user', 'parts': [{'text': 'earlier-gem-turn'}]},
+                {'role': 'model', 'parts': [{'functionCall': {'id': 'old_call', 'name': 'ZeroArg', 'args': {}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'id': 'old_call', 'name': 'ZeroArg', 'response': {'result': 'r0'}}}]},
+                {'role': 'model', 'parts': [{'text': 'earlier-done'}]},
+                {'role': 'user', 'parts': [{'text': 'trigger-zero-gem-park'}]},
+            ]
+            tool_waiting.clear()
+            rg_park = submit(gem_prior, sess_gem, tools_raw=edit_tools_raw, messages_history=False, tui_history_fork=True)
+            assert tool_waiting.wait(5)
+            gpfid = str(uuid4()); gpdone = Event()
+            owner.finish_tools({'request_id': gpfid, 'previous_request_id': rg_park, 'api_token_id': 5, 'body': {'tuiPark': True}}, gpdone)
+            assert gpdone.wait(5) and wait_done(rg_park)[-1]['status'] == 'completed'
+            gem_scope = supervisor.hashlib.sha256(
+                supervisor.json.dumps([19, '3' * 32, 1, 5, sess_gem]).encode()
+            ).hexdigest()
+            forked_gem_scope = supervisor._digest([gem_scope, rg_park])
+            # 模拟中转剥离先前历史工具调用的 ID 并注入 Gemini 绕过占位签名，同时当前停放轮保留调用 ID 但省略整个 args。
+            relayed_prior = [
+                {'role': 'user', 'parts': [{'text': 'earlier-gem-turn'}]},
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'ZeroArg', 'args': {}}, 'thoughtSignature': 'skip_thought_signature_validator'}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'ZeroArg', 'response': {'result': 'r0'}}}]},
+                {'role': 'model', 'parts': [{'text': 'earlier-done'}]},
+                {'role': 'user', 'parts': [{'text': 'trigger-zero-gem-park'}]},
+            ]
+            relayed_gem_backfill = [
+                *relayed_prior,
+                {'role': 'model', 'parts': [{'functionCall': {'id': 'call_zero_1', 'name': 'ZeroArg'}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_zero_1', 'name': 'ZeroArg', 'response': {'result': 'ok'}}}]},
+            ]
+            assert owner._history_workspace(gem_scope, relayed_gem_backfill, messages=False, model='gemini-4-neon-high') == forked_gem_scope
+            rg_resume = submit(relayed_gem_backfill, sess_gem, tools_raw=None, messages_history=False)
+            assert wait_done(rg_resume)[-1]['status'] == 'completed'
+            assert supervisor.read_private(owner.sessions / forked_gem_scope / 'session.json')['phase'] == 'ready'
+        finally:
+            owner.close()
+"""
+        subprocess.run([sys.executable, '-I', '-c', program, str(candidate), str(artifact.REPO / 'services/orchestrator')],
+                       check=True, timeout=60)
+
+    def test_tui_supervisor_no_tools_history_isolation_and_bidirectional_guards(self) -> None:
+        """在真实 TuiSupervisor 状态机内验证 Bug #2：inherit_mcp=True 主会话下未识别的无工具带历史侧路切至隔离无工具工作区、
+        主带工具下一轮零 agy_tui_history_mismatch 热命中、无工具子流续轮热命中、同分叉点多笔异文无工具侧路互不碰撞，
+        以及正向/反向在途同文互斥、跨工作区防重（cancelled/active）与主停放检查点不可绕过。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from threading import Event
+from unittest.mock import patch
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive, system_prompt
+from agy_runtime import tui_supervisor as supervisor
+
+system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
+
+tools_raw = [{'functionDeclarations': [{
+    'name': 'Read',
+    'description': '读取文件',
+    'parametersJsonSchema': {'type': 'object', 'properties': {'path': {'type': 'string'}}, 'required': ['path']},
+}]}]
+
+created_actors = []
+events = []
+block_started = Event()
+block_release = Event()
+tool_waiting = Event()
+
+def capture(event):
+    events.append(event)
+    if event.get('event', {}).get('native_tool_pending'):
+        tool_waiting.set()
+
+class FakeConversation:
+    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, extra_tools=None,
+                 native_history=None, system='', compact='', relay=None, history=None):
+        self.folder = folder
+        self.home = folder / 'home'
+        self.tools = list(tools or [])
+        self.caller = object() if self.tools else None
+        self.can_add_tools = False
+        self.page_reader = None
+        self.inherit_mcp = bool(self.tools)
+        self.compact = compact
+        self.native_history = native_history
+        self.resume = previous['session'] if previous else str(uuid4())
+        self.step = previous['step'] if previous else -1
+        self.worker_id = str(uuid4())
+        self.model = model
+        self.closed = False
+        self.ask_prompts = []
+        created_actors.append(self)
+
+    def alive(self):
+        return not self.closed
+
+    def close(self):
+        self.closed = True
+
+    def ask(self, prompt, until, cancelled, *, before_write=None, **options):
+        if before_write:
+            before_write()
+        self.ask_prompts.append(prompt)
+        if prompt.startswith('fail-after-write:'):
+            raise supervisor.InputError('agy_tui_execution_failed')
+        if prompt.startswith('hold:'):
+            block_started.set()
+            assert block_release.wait(5)
+        self.step += 2
+        db_path = self.home / '.gemini/antigravity-cli/conversations' / f'{self.resume}.db'
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not db_path.exists():
+            db_path.write_bytes(b'sqlite-fixture')
+        reply = 'reply:' + prompt
+        transcript = self.home / interactive.TRANSCRIPT / self.resume / '.system_generated/logs/transcript_full.jsonl'
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        with transcript.open('a', encoding='utf-8') as stream:
+            stream.write(supervisor.json.dumps({
+                'step_index': self.step - 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+                'content': '<USER_REQUEST>\n' + prompt + '\n</USER_REQUEST>\n',
+            }) + '\n')
+            if not prompt.startswith('park-tool:'):
+                stream.write(supervisor.json.dumps({
+                    'step_index': self.step, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+                    'model': self.model, 'content': reply,
+                }) + '\n')
+        if prompt.startswith('park-tool:'):
+            return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                    'user_step': self.step - 1, 'text': '', 'usage': {},
+                    'calls': [{'id': 'call_p1', 'name': 'Read', 'args': {'path': 'a.txt'}}]}
+        return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                'user_step': self.step - 1, 'text': reply, 'usage': {}}
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    binding = {'account_id': 19, 'environment_id': '4' * 32, 'environment_generation': 1}
+    now = time.time_ns() // 1_000_000
+    config = {**binding, 'source_sha256': interactive.SOURCE_SHA, 'memory_mib': 0, 'proxy_url': '',
+              'work_root': str(root / 'work'), 'session_root': str(root / 'sessions'),
+              'binary_path': str(root / 'synthetic-image'), 'max_workers': 4}
+    with (patch.object(supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}),
+          patch.object(supervisor, 'ImagePool'), patch.object(supervisor, 'Output') as output,
+          patch.object(interactive, 'Conversation', FakeConversation)):
+        output.return_value.emit.side_effect = capture
+        owner = supervisor.TuiSupervisor(config)
+        owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+
+        def submit(contents, session, *, tools=None, **fields):
+            req = str(uuid4())
+            body = {'contents': contents, **({'tools': tools} if tools is not None else {})}
+            owner.submit({'type': 'submit', 'schema_version': 1, **binding, 'request_id': req,
+                'client_session': session, 'messages_history': True, 'api_token_id': 5,
+                'credential_snapshot': {'account_id': 19, 'credential_generation': 1, 'access_token': 'tok',
+                    'expires_at': now + 60000, 'email': 'u@example.invalid'},
+                'model': 'gemini-4-neon-high', 'native_model': 'MODEL_PLACEHOLDER_M325',
+                'deadline_unix_ms': now + 15000, 'body': body,
+                'system_prompt_policy': system_prompt.default_policy(), **fields})
+            return req
+
+        def wait_done(req):
+            deadline_at = time.monotonic() + 5
+            while time.monotonic() < deadline_at:
+                matched = [e for e in events if e.get('request_id') == req]
+                if any(e.get('type') in ('job_finalized', 'rejected') for e in matched):
+                    return matched
+                time.sleep(0.01)
+            raise AssertionError(f'request {req} did not finalize')
+
+        def assert_completed(req):
+            evts = wait_done(req)
+            assert evts[-1].get('status') == 'completed', evts
+            return evts
+
+        try:
+            sess = 'f' * 64
+            main_scope = supervisor.hashlib.sha256(
+                supervisor.json.dumps([19, '4' * 32, 1, 5, sess]).encode()
+            ).hexdigest()
+
+            # 1. 主带工具 Turn 1 落地 main_scope (inherit_mcp=True)。
+            h0 = [{'role': 'user', 'parts': [{'text': 'main-turn-1'}]}]
+            r_m1 = submit(h0, sess, tools=tools_raw)
+            assert_completed(r_m1)
+            main_actor = created_actors[-1]
+            h1 = [*h0, {'role': 'model', 'parts': [{'text': 'reply:main-turn-1'}]}]
+            h1_key = supervisor._history_key(h1)
+            cp_main_1 = supervisor.read_private(owner.sessions / main_scope / 'session.json')
+            assert cp_main_1['inherit_mcp'] is True and cp_main_1['history_key'] == h1_key
+
+            # 2. 未识别的无工具带历史侧路 Turn A1 到达 -> 自动迁入隔离 no_tools_scope，主工作区检查点零污染！
+            c_a1 = [*h1, {'role': 'user', 'parts': [{'text': 'side-unrecognized-A1'}]}]
+            r_a1 = submit(c_a1, sess, tools=None)
+            assert_completed(r_a1)
+            side_actor_a = created_actors[-1]
+            assert side_actor_a is not main_actor and side_actor_a.inherit_mcp is False
+            cp_main_after_a1 = supervisor.read_private(owner.sessions / main_scope / 'session.json')
+            assert cp_main_after_a1['history_key'] == h1_key and cp_main_after_a1['inherit_mcp'] is True
+
+            # 3. 主带工具 Turn 2 继续对话 -> 直接热命中原 main_actor，零 agy_tui_history_mismatch！
+            c_m2 = [*h1, {'role': 'user', 'parts': [{'text': 'main-turn-2'}]}]
+            r_m2 = submit(c_m2, sess, tools=tools_raw)
+            assert_completed(r_m2)
+            assert main_actor.ask_prompts == ['main-turn-1', 'main-turn-2']
+            assert len(created_actors) == 2
+            h2 = [*c_m2, {'role': 'model', 'parts': [{'text': 'reply:main-turn-2'}]}]
+
+            # 4. 无工具子流 Turn A2 沿 history-workspaces 回接原 side_actor_a 热复用缓存！
+            h_a1 = [*c_a1, {'role': 'model', 'parts': [{'text': 'reply:side-unrecognized-A1'}]}]
+            c_a2 = [*h_a1, {'role': 'user', 'parts': [{'text': 'side-unrecognized-A2'}]}]
+            r_a2 = submit(c_a2, sess, tools=None)
+            assert wait_done(r_a2)[-1]['status'] == 'completed'
+            assert side_actor_a.ask_prompts == ['side-unrecognized-A1', 'side-unrecognized-A2']
+            assert len(created_actors) == 2
+
+            # 5. 同分叉点 H1 到达第二笔异文无工具侧路 Turn A1' -> 独立隔离工作区，不与 A1 冲突！
+            c_a1_b = [*h1, {'role': 'user', 'parts': [{'text': 'side-unrecognized-A1-distinct'}]}]
+            r_a1_b = submit(c_a1_b, sess, tools=None)
+            assert wait_done(r_a1_b)[-1]['status'] == 'completed'
+            assert len(created_actors) == 3
+
+            # 6. 主历史推进至 H2 后，主工作区在途阻塞期间：
+            #    (a) 同文无工具重试被双向在途互斥拦截 (agy_tui_session_busy，不发 distinct_text_history 防双发)；
+            #    (b) 异文无工具带历史遵循既有 agy_tui_distinct_text_history 契约交由网关走隔离 history_fork！
+            block_started.clear(); block_release.clear()
+            c_m3 = [*h2, {'role': 'user', 'parts': [{'text': 'hold:main-turn-3'}]}]
+            r_m3 = submit(c_m3, sess, tools=tools_raw)
+            assert block_started.wait(5)
+            try:
+                submit(c_m3, sess, tools=None)
+                raise AssertionError('主带工具在途时同文无工具重试必须返回 agy_tui_session_busy')
+            except supervisor.InputError as err:
+                assert str(err) == 'agy_tui_session_busy' and err.diagnostic_code is None, (str(err), err.diagnostic_code)
+            c_b1 = [*h2, {'role': 'user', 'parts': [{'text': 'side-concurrent-B1'}]}]
+            try:
+                submit(c_b1, sess, tools=None)
+                raise AssertionError('主带工具在途时异文带历史应返回 agy_tui_distinct_text_history 供网关分叉')
+            except supervisor.InputError as err:
+                assert str(err) == 'agy_tui_session_busy' and err.diagnostic_code == 'agy_tui_distinct_text_history', (
+                    str(err), err.diagnostic_code
+                )
+            block_release.set()
+            assert_completed(r_m3)
+            assert main_actor.ask_prompts == ['main-turn-1', 'main-turn-2', 'hold:main-turn-3']
+            h3 = [*c_m3, {'role': 'model', 'parts': [{'text': 'reply:hold:main-turn-3'}]}]
+
+            # 7. P0-1 反向在途双发防护：无工具带历史先在隔离工作区在途阻塞，
+            #    (a) 同文带工具重试必须被拦截；(b) 异文主带工具轮仍可并行执行主工作区零阻塞！
+            block_started.clear(); block_release.clear()
+            c_rev = [*h3, {'role': 'user', 'parts': [{'text': 'hold:reverse-retry'}]}]
+            r_rev_nt = submit(c_rev, sess, tools=None)
+            assert block_started.wait(5)
+            try:
+                submit(c_rev, sess, tools=tools_raw)
+                raise AssertionError('无工具先到在途时同文带工具重试必须被拦截防止双发')
+            except supervisor.InputError as err:
+                assert str(err) == 'agy_tui_session_busy' and err.diagnostic_code is None, (str(err), err.diagnostic_code)
+            c_m4 = [*h3, {'role': 'user', 'parts': [{'text': 'main-turn-4-parallel'}]}]
+            r_m4 = submit(c_m4, sess, tools=tools_raw)
+            assert_completed(r_m4)
+            assert main_actor.ask_prompts == ['main-turn-1', 'main-turn-2', 'hold:main-turn-3', 'main-turn-4-parallel']
+            block_release.set()
+            assert_completed(r_rev_nt)
+            h4 = [*c_m4, {'role': 'model', 'parts': [{'text': 'reply:main-turn-4-parallel'}]}]
+
+            # 8. P0-1 / P2-1 真实写入后异常收口 + 增量重试（带工具与无工具）反向防重：
+            #    无工具带历史在 no_tools_scope 写入后真实失败落盘未决回执，随后带工具完整重试、带工具增量重试与无工具增量重试
+            #    均必须拦截，且全部 actor 物理提交总数绝不增加！
+            c_fail = [*h4, {'role': 'user', 'parts': [{'text': 'fail-after-write:real-crash'}]}]
+            r_fail = submit(c_fail, sess, tools=None)
+            fail_evts = wait_done(r_fail)
+            assert fail_evts[-1].get('status') == 'error', fail_evts
+            total_asks_after_fail = sum(len(actor.ask_prompts) for actor in created_actors)
+            for retry_label, retry_contents, retry_tools in (
+                ('完整带历史带工具重试', c_fail, tools_raw),
+                ('无历史增量带工具重试', [{'role': 'user', 'parts': [{'text': 'fail-after-write:real-crash'}]}], tools_raw),
+                ('无历史增量无工具重试', [{'role': 'user', 'parts': [{'text': 'fail-after-write:real-crash'}]}], None),
+            ):
+                try:
+                    submit(retry_contents, sess, tools=retry_tools)
+                    raise AssertionError(f'{retry_label}必须命中隔离无工具工作区未决状态拦截')
+                except supervisor.InputError as err:
+                    assert str(err) == 'agy_tui_session_uncertain', (retry_label, str(err))
+            assert sum(len(actor.ask_prompts) for actor in created_actors) == total_asks_after_fail
+
+            # 8b. 反向落盘防重：cancelled / crashed active / timed_out_input 同样在完整重试与增量重试下全部拦截。
+            c_cancel = [*h4, {'role': 'user', 'parts': [{'text': 'reverse-cancelled-input'}]}]
+            cancel_full = supervisor._history_key(c_cancel)
+            cancel_scope = supervisor._digest([main_scope, 'no_tools', 'gemini-4-neon-high', cancel_full])
+            cancel_prompt_sha = supervisor.hashlib.sha256(b'reverse-cancelled-input').hexdigest()
+            cancel_dir = supervisor.private_dir(owner.sessions / cancel_scope / 'cancelled')
+            supervisor.atomic_json(cancel_dir / (cancel_prompt_sha + '.json'), {'request_id': str(uuid4())})
+            for retry_contents in (c_cancel, [{'role': 'user', 'parts': [{'text': 'reverse-cancelled-input'}]}]):
+                try:
+                    submit(retry_contents, sess, tools=tools_raw)
+                    raise AssertionError('隔离无工具工作区已取消的同文请求切回带工具重试必须拦截')
+                except supervisor.InputError as err:
+                    assert str(err) == 'agy_tui_turn_cancelled', str(err)
+
+            c_crash = [*h4, {'role': 'user', 'parts': [{'text': 'reverse-crashed-active'}]}]
+            crash_full = supervisor._history_key(c_crash)
+            crash_scope = supervisor._digest([main_scope, 'no_tools', 'gemini-4-neon-high', crash_full])
+            crash_prompt_sha = supervisor.hashlib.sha256(b'reverse-crashed-active').hexdigest()
+            crash_dir = supervisor.private_dir(owner.sessions / crash_scope)
+            supervisor.atomic_json(crash_dir / 'session.json', {
+                'phase': 'active', 'model': 'gemini-4-neon-high', 'kernel': supervisor.BUILTIN,
+                'request_id': str(uuid4()), 'prompt_sha256': crash_prompt_sha,
+            })
+            for retry_contents in (c_crash, [{'role': 'user', 'parts': [{'text': 'reverse-crashed-active'}]}]):
+                try:
+                    submit(retry_contents, sess, tools=tools_raw)
+                    raise AssertionError('隔离无工具工作区崩溃遗留 active 的同文请求切回带工具重试必须拦截')
+                except supervisor.InputError as err:
+                    assert str(err) == 'agy_tui_session_uncertain', str(err)
+
+            c_timeout = [*h4, {'role': 'user', 'parts': [{'text': 'reverse-timed-out-input'}]}]
+            to_full = supervisor._history_key(c_timeout)
+            to_scope = supervisor._digest([main_scope, 'no_tools', 'gemini-4-neon-high', to_full])
+            to_dir = supervisor.private_dir(owner.sessions / to_scope)
+            supervisor.atomic_json(to_dir / 'session.json', {
+                'phase': 'empty', 'model': 'gemini-4-neon-high', 'kernel': supervisor.BUILTIN,
+                'stop_history_key': supervisor._history_key(h4),
+                'timed_out_input': {'key': supervisor._history_key(c_timeout[-1:])},
+            })
+            for retry_contents in (c_timeout, [{'role': 'user', 'parts': [{'text': 'reverse-timed-out-input'}]}]):
+                try:
+                    submit(retry_contents, sess, tools=tools_raw)
+                    raise AssertionError('隔离无工具工作区留存 timed_out_input 的同文请求切回带工具重试必须拦截')
+                except supervisor.InputError as err:
+                    assert str(err) == 'agy_tui_session_uncertain', str(err)
+
+            # 8c. P1-2：主工作区文本超时恢复后启用 history_prompt_key 且留有旧短正文与 recovery- 回执，
+            #     客户端携带推进后的已确认前缀 h4 再发字面相同的无工具「继续」必须放行迁入隔离工作区！
+            main_cp_path = owner.sessions / main_scope / 'session.json'
+            main_cp_hpk = supervisor.read_private(main_cp_path)
+            main_cp_hpk['history_prompt_key'] = True
+            supervisor.atomic_json(main_cp_path, main_cp_hpk)
+            cont_turn = {'role': 'user', 'parts': [{'text': '继续'}]}
+            cont_sha = supervisor.hashlib.sha256('继续'.encode()).hexdigest()
+            cont_plain = supervisor._history_key([cont_turn])
+            unres_dir = supervisor.private_dir(owner.sessions / main_scope / 'unresolved')
+            supervisor.atomic_json(unres_dir / (cont_sha + '.json'), {'request_id': str(uuid4())})
+            supervisor.atomic_json(unres_dir / ('recovery-' + cont_plain + '.json'), {'request_id': str(uuid4())})
+            r_cont_nt = submit([*h4, cont_turn], sess, tools=None)
+            assert_completed(r_cont_nt)
+            # 清理人工写入的旧恢复回执标记，保持后续步骤干净。
+            (unres_dir / (cont_sha + '.json')).unlink(missing_ok=True)
+            (unres_dir / ('recovery-' + cont_plain + '.json')).unlink(missing_ok=True)
+
+            # 9. 主工作区存在 parked_tool 时，无工具带历史侧路不可绕过停放检查点约束！
+            tool_waiting.clear()
+            c_park = [*h4, {'role': 'user', 'parts': [{'text': 'park-tool:main'}]}]
+            r_park = submit(c_park, sess, tools=tools_raw)
+            assert tool_waiting.wait(5)
+            pfid = str(uuid4())
+            pdone = Event()
+            owner.finish_tools({'request_id': pfid, 'previous_request_id': r_park, 'api_token_id': 5,
+                                'body': {'tuiPark': True}}, pdone)
+            assert pdone.wait(5)
+            assert_completed(r_park)
+            try:
+                submit([*h4, {'role': 'user', 'parts': [{'text': 'bypass-parked-attempt'}]}], sess, tools=None)
+                raise AssertionError('主工作区处于 parked_tool 时无工具带历史请求不得绕过原约束')
+            except supervisor.InputError as err:
+                assert str(err) in ('gemini_pending_history_mismatch', 'agy_tui_history_mismatch'), str(err)
+        finally:
+            owner.close()
+"""
+        subprocess.run([sys.executable, '-I', '-c', program, str(candidate), str(artifact.REPO / 'services/orchestrator')],
+                       check=True, timeout=60)
+
+
 

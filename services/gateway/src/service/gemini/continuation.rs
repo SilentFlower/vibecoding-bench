@@ -48,6 +48,15 @@ pub(super) struct PreparedGenerationPrompt {
     pub(super) previous_turn: Option<(String, String, Option<String>, AgySystemPromptPolicy)>,
 }
 
+/// 原工具轮中单个被调工具的精简参数白名单，用于核对客户端按自身 schema 剥离未声明键或可选空键，避免依赖回填轮工具声明。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ToolArgSchema {
+    /// 已归一化 schema 声明的顶层 `properties` 键集合；缺失或开放对象时为 `None`，此时不放行剥离非空键。
+    pub(super) properties: Option<BTreeSet<String>>,
+    /// 已归一化 schema 声明的 `required` 必填键集合；其中任一键被删除（含原值为 `null`）均严格拒绝。
+    pub(super) required: BTreeSet<String>,
+}
+
 /// 仍在等待客户端工具结果的原生请求归属。
 pub(super) struct ToolTurn {
     pub(super) token_id: i64,
@@ -70,6 +79,8 @@ pub(super) struct ToolTurn {
     pub(super) tui_text_followup_system: Option<String>,
     /// 原生内核按调用 ID 与名称核对回填，接受客户端补全的默认参数。
     pub(super) client_args: bool,
+    /// 原生 V2 内核随工具等待事件冻结下发的被调工具参数白名单；旧内核缺省为 `None` 以保持既有严格核对。
+    pub(super) call_arg_schemas: Option<HashMap<String, ToolArgSchema>>,
     pub(super) system_prompt_policy: AgySystemPromptPolicy,
     pub(super) receipt_body: Option<Value>,
     pub(super) retained: bool,

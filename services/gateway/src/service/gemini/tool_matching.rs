@@ -1,6 +1,7 @@
 //! 工具批配对、后缀检查、扩展键与前驱匹配。
 
 use super::*;
+use crate::service::tui_tool_history::is_transport_field;
 
 pub(super) fn has_tool_result(body: &Value) -> bool {
     body["contents"].as_array().is_some_and(|contents| {
@@ -1071,6 +1072,7 @@ fn compare_prefix_rows(
             first_diff_is_reminder: is_rem,
             old_len_bytes: Some(json_byte_len(expected)),
             new_len_bytes: Some(json_byte_len(actual)),
+            call_args_diff: None,
         });
     }
     if prefix.len() != old.len() {
@@ -1085,9 +1087,126 @@ fn compare_prefix_rows(
             first_diff_is_reminder: None,
             old_len_bytes: old.get(index).map(json_byte_len),
             new_len_bytes: prefix.get(index).map(json_byte_len),
+            call_args_diff: None,
         });
     }
     Ok(())
+}
+
+/// 解析原生 V2 工具等待事件随附的冻结工具参数白名单。
+/// 结构无效或旧内核缺省该字段时返回 `None`，自动退回既有严格匹配保障滚动兼容。
+/// @param native 原生 `completed` 事件载荷。@return 工具名到参数白名单的映射或 `None`。
+pub(super) fn parse_tui_call_arg_schemas(native: &Value) -> Option<HashMap<String, ToolArgSchema>> {
+    let entries = native.get("native_tui_tool_arg_schemas")?.as_object()?;
+    let mut parsed = HashMap::with_capacity(entries.len());
+    for (tool_name, entry) in entries {
+        let obj = entry.as_object()?;
+        let properties = match obj.get("properties")? {
+            Value::Null => None,
+            Value::Array(items) => {
+                let mut set = BTreeSet::new();
+                for item in items {
+                    set.insert(item.as_str()?.to_owned());
+                }
+                Some(set)
+            }
+            _ => return None,
+        };
+        let req_items = obj.get("required")?.as_array()?;
+        let mut required = BTreeSet::new();
+        for item in req_items {
+            required.insert(item.as_str()?.to_owned());
+        }
+        parsed.insert(tool_name.clone(), ToolArgSchema { properties, required });
+    }
+    Some(parsed)
+}
+
+/// 核对新 V2 内核在精确调用 ID 下收到的客户端工具参数：允许补齐默认键、剥离非必填的 `null` 键及未在
+/// 原工具轮 `properties` 中声明的额外键，但严格拒绝任何共有业务键值篡改、必填键删除（含可空必填键）及已声明非空键删除。
+/// @param actual 客户端回填的工具实参。@param expected 原工具轮交付的原始实参。
+/// @param schema 原工具轮冻结的该工具参数白名单。@return 匹配返回 `Ok(())`，否则返回脱敏受控差异枚举。
+fn match_tui_client_call_args(
+    actual: &Value,
+    expected: &Value,
+    schema: Option<&ToolArgSchema>,
+) -> Result<(), &'static str> {
+    let (Some(actual_map), Some(expected_map)) = (actual.as_object(), expected.as_object()) else {
+        return if json_matches(actual, expected, true) {
+            Ok(())
+        } else {
+            Err("type_mismatch")
+        };
+    };
+    let mut missing_reason: Option<&'static str> = None;
+    for (key, orig_val) in expected_map {
+        if is_transport_field(key, orig_val) {
+            continue;
+        }
+        match actual_map.get(key) {
+            Some(act_val) => {
+                if is_transport_field(key, act_val) || !json_matches(act_val, orig_val, true) {
+                    return Err("value_changed");
+                }
+            }
+            None => {
+                // 必填键必须优先于空值放行校验：即使模型为必填可空字段输出 null，客户端删除该键也须拒绝。
+                let reason = match schema {
+                    Some(s) if s.required.contains(key) => Some("required_key_removed"),
+                    Some(_) if orig_val.is_null() => None,
+                    Some(s) if s.properties.as_ref().is_some_and(|props| !props.contains(key)) => {
+                        None
+                    }
+                    Some(_) => Some("declared_key_removed"),
+                    None => Some("key_removed"),
+                };
+                if let Some(code) = reason
+                    && missing_reason != Some("required_key_removed")
+                {
+                    missing_reason = Some(code);
+                }
+            }
+        }
+    }
+    if let Some(code) = missing_reason {
+        return Err(code);
+    }
+    Ok(())
+}
+
+/// 为严格 `json_matches` 失配（旧内核或无调用 ID 批次）产出受控脱敏差异分类，严禁暴露键名或实参值。
+/// @param actual 客户端实参。@param expected 原始实参。@param allow_added 是否允许新增默认键。
+/// @return 固定受控差异枚举字符串。
+fn classify_strict_call_args_diff(
+    actual: &Value,
+    expected: &Value,
+    allow_added: bool,
+) -> &'static str {
+    let (Some(actual_map), Some(expected_map)) = (actual.as_object(), expected.as_object()) else {
+        return "type_mismatch";
+    };
+    let mut has_removed = false;
+    for (key, orig_val) in expected_map {
+        if is_transport_field(key, orig_val) {
+            continue;
+        }
+        match actual_map.get(key) {
+            Some(act_val) => {
+                if is_transport_field(key, act_val) || !json_matches(act_val, orig_val, allow_added)
+                {
+                    return "value_changed";
+                }
+            }
+            None => has_removed = true,
+        }
+    }
+    if has_removed {
+        "key_removed"
+    } else if !allow_added {
+        "key_added"
+    } else {
+        "value_changed"
+    }
 }
 
 /// 复用同一套热轮前缀、签名与调用参数规则执行匹配；不匹配时同步产出脱敏首差异诊断，避免维护双套比较器。
@@ -1127,6 +1246,7 @@ pub(super) fn inspect_tool_turn_match(
                             first_diff_is_reminder: is_rem,
                             old_len_bytes: Some(json_byte_len(entry)),
                             new_len_bytes: Some(json_byte_len(actual)),
+                            call_args_diff: None,
                         });
                     }
                 }
@@ -1157,6 +1277,7 @@ pub(super) fn inspect_tool_turn_match(
                         first_diff_is_reminder: None,
                         old_len_bytes: expected_next.map(|(_, (_, e))| json_byte_len(e)),
                         new_len_bytes: actual_next.map(|(_, (_, a))| json_byte_len(a)),
+                        call_args_diff: None,
                     });
                 }
             }
@@ -1201,8 +1322,8 @@ pub(super) fn inspect_tool_turn_match(
                 ..HistoryForkDiagnostic::default()
             });
         }
-        let matched = match call.get("id") {
-            // ID 已确定原调用。客户端补全的默认参数在交付原生侧前还原为原参数。
+        let args_diff = match call.get("id") {
+            // ID 已确定原调用。新 V2 内核冻结下发原轮工具白名单时放行未声明键与可选 null 键剥离，旧内核保持既有严格匹配。
             Some(id) => {
                 if Some(id) != expected.get("id") {
                     return Err(HistoryForkDiagnostic {
@@ -1212,17 +1333,38 @@ pub(super) fn inspect_tool_turn_match(
                         ..HistoryForkDiagnostic::default()
                     });
                 }
-                turn.tui_revision.is_none() || json_matches(args, original, true)
+                if turn.tui_revision.is_none() {
+                    Ok(())
+                } else if id.as_str().is_some_and(|text| !text.is_empty())
+                    && let Some(schemas) = turn.call_arg_schemas.as_ref()
+                {
+                    let schema = expected["name"]
+                        .as_str()
+                        .and_then(|name| schemas.get(name));
+                    match_tui_client_call_args(args, original, schema)
+                } else if json_matches(args, original, true) {
+                    Ok(())
+                } else {
+                    Err(classify_strict_call_args_diff(args, original, true))
+                }
             }
-            None => json_matches(args, original, turn.tui_revision.is_some()),
+            None => {
+                let allow_added = turn.tui_revision.is_some();
+                if json_matches(args, original, allow_added) {
+                    Ok(())
+                } else {
+                    Err(classify_strict_call_args_diff(args, original, allow_added))
+                }
+            }
         };
-        if !matched {
+        if let Err(diff_kind) = args_diff {
             return Err(HistoryForkDiagnostic {
                 trigger: "edited_history".into(),
                 mismatch_kind: Some("call_args".into()),
                 first_diff_index: Some(index),
                 old_len_bytes: Some(json_byte_len(original)),
                 new_len_bytes: Some(json_byte_len(args)),
+                call_args_diff: Some(diff_kind.into()),
                 ..HistoryForkDiagnostic::default()
             });
         }

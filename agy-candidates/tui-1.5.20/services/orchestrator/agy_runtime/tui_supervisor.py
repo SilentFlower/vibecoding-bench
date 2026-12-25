@@ -259,9 +259,140 @@ def _parked_prefix_key(turns, *, messages, seed=''):
     return _history_key(normalized, seed)
 
 
-def _native_model_turn(model, calls):
-    """把客户端补全的工具参数还原为原生参数，并补齐无 ID 中转剥离的调用 ID 及剥离占位签名，仅用于核对。
-    @param model 客户端模型消息。@param calls 原调用。@return 参数与身份按原调用还原后的模型消息。
+def _parked_id_route_key(prefix_key, calls):
+    """为携带完整调用 ID 的停放工具轮构造与实参解耦的隔离路由键，避免客户端剥离未声明参数后恢复丢失隔离工作区。
+    @param prefix_key 停放轮之前的前缀摘要。@param calls 停放工具调用列表。@return 稳定路由摘要或空。
+    """
+    if not isinstance(prefix_key, str) or not prefix_key or not isinstance(calls, list) or not calls:
+        return None
+    identities = []
+    for call in calls:
+        if not isinstance(call, dict):
+            return None
+        ident, name = call.get('id'), call.get('name')
+        if not isinstance(ident, str) or not ident or not isinstance(name, str) or not name:
+            return None
+        identities.append([ident, name])
+    return _digest(['parked-id-v1', prefix_key, identities])
+
+
+def _extract_call_arg_schemas(tool_definitions, calls):
+    """基于原工具轮已归一化的工具定义提取本轮实调工具的精简参数白名单（仅含顶层 properties 与 required 键名）。
+    @param tool_definitions 原工具轮冻结的工具声明列表。@param calls 本轮模型产出的工具调用列表。
+    @return 工具名到 {'properties': list[str] | None, 'required': list[str]} 的映射。
+    """
+    called_names = {
+        call['name']
+        for call in (calls or ())
+        if isinstance(call, dict) and isinstance(call.get('name'), str) and call['name']
+    }
+    if not called_names:
+        return {}
+    by_name = {
+        item['name']: item.get('inputSchema')
+        for item in (tool_definitions or ())
+        if isinstance(item, dict) and item.get('name') in called_names
+    }
+    schemas = {}
+    for name in sorted(called_names):
+        raw = by_name.get(name)
+        if not isinstance(raw, dict):
+            continue
+        # 沿本地 #/ JSON Pointer 同步解析根 $ref，确保目标对象的 additionalProperties 与组合子纳入裁决，
+        # 避免 tool_schema.normalize 仅拷贝 properties/required 后误把指向开放对象的根 $ref 当作闭对象放宽。
+        target, visited = raw, set()
+        unresolved_ref = False
+        while isinstance(target, dict) and isinstance(target.get('$ref'), str):
+            ref = target['$ref']
+            if not ref.startswith('#/') or ref in visited:
+                unresolved_ref = True
+                break
+            visited.add(ref)
+            resolved = raw
+            for token in ref[2:].split('/'):
+                resolved = resolved.get(token.replace('~1', '/').replace('~0', '~')) if isinstance(resolved, dict) else None
+            if not isinstance(resolved, dict):
+                unresolved_ref = True
+                break
+            target = resolved
+        ref_nodes = (raw, target) if visited and isinstance(target, dict) and target is not raw else (raw,)
+        has_combinator = unresolved_ref or any(
+            key in node for node in ref_nodes for key in ('anyOf', 'oneOf', 'allOf')
+        )
+        raw_additional = raw.get('additionalProperties')
+        if raw_additional is False:
+            open_object = False
+        else:
+            open_object = any(
+                node.get('additionalProperties') is True or isinstance(node.get('additionalProperties'), dict)
+                for node in ref_nodes
+            )
+        raw_props = raw.get('properties')
+        props = (
+            sorted(key for key in raw_props if isinstance(key, str))
+            if not has_combinator and not open_object and isinstance(raw_props, dict)
+            else None
+        )
+        req = set()
+        for node in ref_nodes:
+            raw_req = node.get('required')
+            if isinstance(raw_req, list):
+                req.update(key for key in raw_req if isinstance(key, str))
+        if has_combinator:
+            for node in ref_nodes:
+                for comb in ('allOf', 'anyOf', 'oneOf'):
+                    branches = node.get(comb)
+                    if isinstance(branches, list):
+                        for branch in branches:
+                            if isinstance(branch, dict) and isinstance(branch.get('required'), list):
+                                req.update(key for key in branch['required'] if isinstance(key, str))
+        schemas[name] = {'properties': props, 'required': sorted(req)}
+    return schemas
+
+
+def _client_args_match(actual, expected, schema):
+    """按原工具轮冻结的参数白名单核对精确 ID 回填参数：允许补齐默认键、剥离非必填的 null 键及
+    未在 properties 中声明的额外键，但严格拒绝共有键值改写、必填键删除（含可空必填键）与已声明非空键删除。
+    @param actual 客户端回填参数。@param expected 原工具轮参数。@param schema 该工具的参数白名单或空。
+    @return 核对是否通过。
+    """
+    if not isinstance(schema, dict):
+        return tui_caller_tools._match_arguments(actual, expected)
+    left = tui_caller_tools._canonicalize_json(actual)
+    right = tui_caller_tools._canonicalize_json(expected)
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return tui_caller_tools._match_arguments(left, right)
+    raw_required = schema.get('required')
+    if not isinstance(raw_required, list) or not all(isinstance(item, str) for item in raw_required):
+        return tui_caller_tools._match_arguments(left, right)
+    required = set(raw_required)
+    raw_properties = schema.get('properties')
+    if raw_properties is None:
+        properties = None
+    elif isinstance(raw_properties, list) and all(isinstance(item, str) for item in raw_properties):
+        properties = set(raw_properties)
+    else:
+        return tui_caller_tools._match_arguments(left, right)
+    for key, orig_val in right.items():
+        if key in left:
+            if not tui_caller_tools._match_arguments(left[key], orig_val):
+                return False
+            continue
+        # 必填键优先拒绝：即使原值为 None，删除必填键也属于参数篡改。
+        if key in required:
+            return False
+        if orig_val is None:
+            continue
+        if properties is not None and key not in properties:
+            continue
+        return False
+    return True
+
+
+def _native_model_turn(model, calls, *, call_arg_schemas=None):
+    """把客户端补全或按白名单裁剪的工具参数还原为原生参数，并补齐无 ID 中转剥离的调用 ID 及剥离占位签名，仅用于核对。
+    @param model 客户端模型消息。@param calls 原调用。@param call_arg_schemas 可选原工具轮冻结参数白名单。
+    @return 参数与身份按原调用还原后的模型消息。
     """
     if not isinstance(model, dict) or not isinstance(model.get('parts'), list):
         return model
@@ -275,7 +406,10 @@ def _native_model_turn(model, calls):
             if updated_part.get('thoughtSignature') in BYPASS_SIGNATURES:
                 # V2 原生工具调用不携带绕过占位签名，核对 model_key 前先剥离中转注入的占位值。
                 updated_part = {k: v for k, v in updated_part.items() if k != 'thoughtSignature'}
-            original = native.get(call.get('id')) if 'id' in call else (
+            # 必须在无 ID 补齐逻辑之前记录客户端是否真实携带原始调用 ID，避免无 ID 中转回填误入白名单放宽分支。
+            inbound_id = call.get('id')
+            has_inbound_id = isinstance(inbound_id, str) and bool(inbound_id)
+            original = native.get(inbound_id) if 'id' in call else (
                 calls[call_index] if call_index < len(calls) else None
             )
             call_index += 1
@@ -284,14 +418,20 @@ def _native_model_turn(model, calls):
                     and original.get('name') == updated_call.get('name')):
                 # new-api 等中转会剥离 functionCall.id；按顺序且同名核验后还原原生 ID 供 model_key 精确校验。
                 updated_call = {**updated_call, 'id': original['id']}
-            if 'args' in updated_call:
-                args = updated_call['args']
-                # 同 ID 或按序定位的同名调用允许客户端补齐默认参数。已声明键出现真实改动时由原有核对拒绝热续。
-                if (original is not None and original.get('name') == updated_call.get('name') and 'args' in original
-                        and tui_caller_tools._match_arguments(args, original['args'])):
-                    args = original['args']
-                if args is not updated_call['args']:
-                    updated_call = {**updated_call, 'args': args}
+            if original is not None and original.get('name') == updated_call.get('name') and 'args' in original:
+                has_args = 'args' in updated_call
+                args = updated_call['args'] if has_args else {}
+                # 精确匹配原始 ID 且具备原轮白名单时，按网关口径将客户端裁剪后省略的 args 视为 {} 并在核对副本中还原；
+                # 无 ID 中转维持严格补齐核对。
+                if (has_inbound_id and original.get('id') == inbound_id
+                        and isinstance(call_arg_schemas, dict)):
+                    matched = _client_args_match(args, original['args'], call_arg_schemas.get(original['name']))
+                elif has_args:
+                    matched = tui_caller_tools._match_arguments(args, original['args'])
+                else:
+                    matched = False
+                if matched and (not has_args or args is not original['args']):
+                    updated_call = {**updated_call, 'args': original['args']}
             if updated_call is not call:
                 updated_part = {**updated_part, 'functionCall': updated_call}
             parts.append(updated_part)
@@ -300,15 +440,16 @@ def _native_model_turn(model, calls):
     return {**model, 'parts': parts}
 
 
-def _tool_results(body, prefix, calls, model_key, *, text_followup=False):
+def _tool_results(body, prefix, calls, model_key, *, text_followup=False, call_arg_schemas=None):
     """按原生批次校验回填。@param body 入站正文。@param prefix 原提交历史。@param calls 原调用。
     @param model_key 已交付模型消息的摘要。@param text_followup 原终端是否支持追加文本。
+    @param call_arg_schemas 可选原工具轮冻结参数白名单。
     @return 按调用顺序排列的结果及末尾用户文字。
     """
     count = len(prefix)
     tail = body['contents'][count:]
     if tail:
-        tail = [_native_model_turn(tail[0], calls), *tail[1:]]
+        tail = [_native_model_turn(tail[0], calls, call_arg_schemas=call_arg_schemas), *tail[1:]]
     results = continuation_results({'contents': prefix}, calls, {**body, 'contents': [*prefix, *tail]},
                                    same_calls=tui_caller_tools._same_json)
     model, *users = tail
@@ -954,6 +1095,23 @@ def _same_side_query_input(value, previous):
             or value['plain_input_key'] is not None and value['plain_input_key'] == previous.get('plain_input_key'))
 
 
+def _same_history_turn_input(value, previous, history_prefix_key, history_full_key):
+    """判断两笔带历史 Messages 在途作业是否针对同一历史与同一轮输入，防止增删工具声明并行双发。
+    @param value 新提交载荷。@param previous 在途作业载荷。
+    @param history_prefix_key 新提交历史前缀摘要。@param history_full_key 新提交完整入站输入摘要。
+    @return 同文同前缀或完整输入一致时返回 True。
+    """
+    prev_full = previous.get('history_full_key')
+    if prev_full is not None and prev_full == history_full_key:
+        return True
+    if previous.get('prompt_sha256') == history_full_key:
+        return True
+    prev_prefix = previous.get('history_prefix_key')
+    if prev_prefix is not None and prev_prefix != history_prefix_key:
+        return False
+    return _same_side_query_input(value, previous)
+
+
 def _text_timeout_history(folder, previous, history, value):
     """恢复超时前已核对的历史。@param folder 会话目录。@param previous 已关闭的原轮记录。
     @param history 本次客户端前文。@param value 独立的新请求。@return 用于新原生轮的前文。
@@ -1011,6 +1169,7 @@ class TurnJob:
     can_add_tools: bool = False
     page_reader: str | None = None
     pending_tools: list | None = None
+    call_arg_schemas: dict | None = None
 
 
 @dataclass
@@ -1364,9 +1523,43 @@ class TuiSupervisor:
                 raise InputError('agy_tui_session_busy')
             if single_turn_messages and checkpoint_scope == scope:
                 # 反向核对同模型工具隔离工作区的防重回执与崩溃遗留 active 状态。
-                self._guard_cross_workspace_single_turn(
+                self._guard_cross_workspace_turn(
                     tools_scope, value, single_turn_full_key, single_turn_guard_keys,
                 )
+            history_messages_turn = bool(
+                scope and checkpoint_scope and value['messages_history'] and history
+                and not followup and not cold_receipt and not history_fork and original is None
+            )
+            history_prefix_key = None
+            history_full_key = None
+            history_guard_keys = None
+            no_tools_scope = None
+            if history_messages_turn:
+                history_prefix_key = _history_key(history)
+                history_full_key = _history_key(body['contents'])
+                history_guard_keys = (
+                    value['prompt_sha256'],
+                    history_full_key,
+                    *(['recovery-' + value['plain_input_key']] if value['plain_input_key'] is not None else ()),
+                )
+                # 按完整入站输入确定性派生隔离无工具工作区：同文重试（无论带工具或无工具）命中同一路径便于双向防重，
+                # 同一主检查点下的多笔异文无工具侧路互不碰撞，且无工具子流续轮经 history-workspaces 延续热缓存。
+                no_tools_scope = _digest([scope, 'no_tools', value['model'], history_full_key])
+                value['history_prefix_key'] = history_prefix_key
+                value['history_full_key'] = history_full_key
+                if any(
+                        job.scope == scope and job.has_prior_history
+                        and job.value.get('model') == value['model']
+                        and _same_history_turn_input(value, job.value, history_prefix_key, history_full_key)
+                        for job in self.jobs.values()):
+                    # 公开会话下主工作区与隔离无工具工作区对同前缀同文请求保持双向在途互斥，防止增删工具声明并行双发。
+                    raise InputError('agy_tui_session_busy')
+                if value['tool_definitions'] and checkpoint_scope != no_tools_scope:
+                    # 反向核对同输入隔离无工具工作区的防重回执、超时输入与崩溃遗留 active 状态。
+                    self._guard_cross_workspace_turn(
+                        no_tools_scope, value, history_full_key, history_guard_keys,
+                        history_prefix_key=history_prefix_key,
+                    )
             if checkpoint_scope in self.attached:
                 prior = [job for job in self.jobs.values() if job.checkpoint_scope == checkpoint_scope]
                 # 并行的 Messages 网页摘要可以共用模型和系统词，按各笔正文区分独立输入。
@@ -1385,11 +1578,11 @@ class TuiSupervisor:
                                 for job in prior)):
                     # 主作用域仅被先到的无工具单轮侧路占用时，带工具主首轮迁至专属工具工作区并行启动，
                     # 避免首轮连环 409 与后续 mcp_upgrade 污染，第 2 轮起经 history-workspaces 自动回接热进程。
-                    self._guard_cross_workspace_single_turn(
+                    self._guard_cross_workspace_turn(
                         scope, value, single_turn_full_key, single_turn_guard_keys,
                     )
                     # 同步核对同模型专属工作区，防止切模型失败留下的 unresolved/active 被工具工作区绕过。
-                    self._guard_cross_workspace_single_turn(
+                    self._guard_cross_workspace_turn(
                         model_scope, value, single_turn_full_key, single_turn_guard_keys,
                     )
                     if tools_scope in self.attached or model_scope in self.attached:
@@ -1412,6 +1605,8 @@ class TuiSupervisor:
                 if selected_shadow is not None:
                     shadow_fork, chosen = selected_shadow
                     shadow_scope = shadow_fork['scope']
+            initial_prompt_sha256 = value.get('prompt_sha256')
+            initial_history_prompt_key = value['history_prompt_key']
             if shadow_fork is None:
                 try:
                     chosen = self._choose(checkpoint_scope, value, history, verified_history=verified_history,
@@ -1441,19 +1636,69 @@ class TuiSupervisor:
                     and checkpoint_scope == scope and chosen[4] is None
                     and previous.get('phase') == 'ready' and not uncertain_attempt
                     and 'timed_out_input' not in previous
-                    and self._ready_without_mcp(checkpoint_scope, previous)):
+                    and self._ready_mcp_capability(checkpoint_scope, previous) is False):
                 # 主作用域已被先前的无工具单轮写为 ready(inherit_mcp=False)；无历史带工具 Messages 新首轮
                 # 迁至工具专属工作区独立起势，避免经 mcp_upgrade 把无关侧路历史注入主对话。
-                self._guard_cross_workspace_single_turn(
+                self._guard_cross_workspace_turn(
                     scope, value, single_turn_full_key, single_turn_guard_keys,
                 )
-                self._guard_cross_workspace_single_turn(
+                self._guard_cross_workspace_turn(
                     model_scope, value, single_turn_full_key, single_turn_guard_keys,
                 )
                 if tools_scope in self.attached or model_scope in self.attached:
                     raise InputError('agy_tui_session_busy')
                 checkpoint_scope = tools_scope
                 value['history_origin'] = scope
+                chosen = self._choose(checkpoint_scope, value, history, verified_history=verified_history,
+                                      side_candidate=False)
+                previous = chosen[0] or {}
+                uncertain_attempt = previous.pop('uncertain_attempt', None)
+            if shadow_fork is None and single_turn_messages and not uncertain_attempt:
+                # 无历史增量重试（仅携带 [Q]，无论带工具或无工具）命中已有历史的主检查点时，按已确认历史摘要还原完整输入摘要，
+                # 反向核对对应隔离无工具工作区，防止 H+Q 在 no_tools_scope 写入未决/失败后被增量重试绕过防重。
+                known_history = previous.get('history_key') or previous.get('stop_history_key')
+                if isinstance(known_history, str) and SESSION_KEY.fullmatch(known_history):
+                    continued_full_key = _history_key(body['contents'], known_history)
+                    continued_no_tools = _digest([scope, 'no_tools', value['model'], continued_full_key])
+                    if continued_no_tools != checkpoint_scope:
+                        if continued_no_tools in self.attached:
+                            raise InputError('agy_tui_session_busy')
+                        self._guard_cross_workspace_turn(
+                            continued_no_tools,
+                            value,
+                            continued_full_key,
+                            (*single_turn_guard_keys, continued_full_key),
+                            history_prefix_key=known_history,
+                        )
+            if (shadow_fork is None and history_messages_turn and not value['tool_definitions']
+                    and checkpoint_scope != no_tools_scope and chosen[4] is None
+                    and previous.get('phase') == 'ready' and not uncertain_attempt
+                    and 'timed_out_input' not in previous and 'parked_tool' not in previous
+                    and self._ready_mcp_capability(checkpoint_scope, previous) is True):
+                # 主带工具工作区已就绪（inherit_mcp=True）时，无工具带历史侧路迁至隔离无工具工作区，
+                # 防止覆写主会话检查点导致下一主轮 agy_tui_history_mismatch，同时保留无工具子流续轮缓存。
+                # 若原工作区已启用 history_prompt_key 且当前前缀精确衔接已确认检查点，沿用 _choose 收敛后的
+                # 完整输入摘要查重，避免文本超时恢复留下的旧短正文 / recovery- 回执误拦推进后的合法新轮。
+                known_origin_history = previous.get('history_key') or previous.get('stop_history_key')
+                origin_guard_keys = (
+                    (history_full_key,)
+                    if (previous.get('history_prompt_key') is True
+                        and known_origin_history
+                        and _matches_history(previous, value, history_prefix_key))
+                    else history_guard_keys
+                )
+                self._guard_cross_workspace_turn(
+                    checkpoint_scope, value, history_full_key, origin_guard_keys,
+                    history_prefix_key=history_prefix_key,
+                )
+                if no_tools_scope in self.attached:
+                    raise InputError('agy_tui_session_busy')
+                checkpoint_scope = no_tools_scope
+                value['history_origin'] = scope
+                # 还原首次 _choose(主工作区) 可能改写的防重键与标记，确保新隔离工作区按自身状态独立核验。
+                if initial_prompt_sha256 is not None:
+                    value['prompt_sha256'] = initial_prompt_sha256
+                value['history_prompt_key'] = initial_history_prompt_key
                 chosen = self._choose(checkpoint_scope, value, history, verified_history=verified_history,
                                       side_candidate=False)
                 previous = chosen[0] or {}
@@ -1534,7 +1779,18 @@ class TuiSupervisor:
                             break
                 if receipt_contents is None:
                     raise InputError('agy_tui_history_mismatch', field='/body/contents')
-                parked_results, _ = _tool_results({**body, 'contents': receipt_contents}, prefix, parked['calls'], parked['model_key'])
+                parked_schemas = (
+                    parked['call_arg_schemas']
+                    if isinstance(parked.get('call_arg_schemas'), dict)
+                    else _extract_call_arg_schemas(parked.get('tool_definitions'), parked['calls'])
+                )
+                parked_results, _ = _tool_results(
+                    {**body, 'contents': receipt_contents},
+                    prefix,
+                    parked['calls'],
+                    parked['model_key'],
+                    call_arg_schemas=parked_schemas,
+                )
                 if parked_delta:
                     # 仅放行在 Messages 回包中带 tool_reference 发现证据的新增工具，防止无发现入口的新工具被静默隐藏。
                     if (not value['messages_history']
@@ -1558,12 +1814,7 @@ class TuiSupervisor:
             inherit_mcp = previous.get('inherit_mcp')
             value['mcp_upgrade'] = False
             if shadow_fork is None and previous.get('phase') == 'ready' and chosen[4] is None and value['tool_definitions']:
-                if type(inherit_mcp) is not bool and checkpoint_scope not in getattr(self, 'shadow_attached', ()):
-                    folder = self.sessions / checkpoint_scope
-                    workspace = previous.get('workspace')
-                    home = (folder / 'workspaces' / workspace if workspace else folder) / 'home'
-                    inherit_mcp = tui_caller_tools.session_mcp_capability(
-                        home, previous.get('session'), previous.get('step'), interactive.AGENT_NAME)
+                inherit_mcp = self._ready_mcp_capability(checkpoint_scope, previous)
                 # 旧检查点缺少证据时仍保留原会话与缓存，只有已知冻结为关闭时才迁移。
                 value['mcp_upgrade'] = inherit_mcp is False
                 if not value['mcp_upgrade']:
@@ -2174,10 +2425,33 @@ class TuiSupervisor:
         found = resolve(exact_anchors, check_model=True)
         if found is not None:
             return found
-        if fuzzy_anchors:
-            # 进入剥离调用 ID 的 Gemini 归一化路由前，若主工作区自身停放检查点已精确命中调用 ID 与模型，优先保留主工作区。
-            if last_model_index is not None and self._main_parked_matches(base, scope, history, last_model_index, model):
+        if last_model_index is not None:
+            # 进入 ID 路由或无 ID Gemini 归一化路由前统一核对一次主停放精确匹配，既保护主工作区停放又避免重复读盘。
+            if self._main_parked_matches(base, scope, history, last_model_index, model):
                 return scope
+            # 隔离工作区停放工具轮在客户端按 schema 剥离未声明参数后会改变精确摘要；
+            # 仅对携带完整非空调用 ID 的模型轮按 (前文前缀摘要, 有序 call_id/name) 查回原停放工作区，
+            # Gemini 入口与停放落盘统一使用归一化前缀键，查回后仍由 _tool_results 执行完整白名单与签名校验。
+            model_calls = [
+                part['functionCall']
+                for part in history[last_model_index].get('parts', ())
+                if isinstance(part, dict) and isinstance(part.get('functionCall'), dict)
+            ]
+            park_id_prefix = (
+                _history_key(history[:last_model_index])
+                if messages
+                else _parked_prefix_key(history[:last_model_index], messages=False)
+            )
+            parked_id_key = _parked_id_route_key(park_id_prefix, model_calls)
+            if parked_id_key is not None:
+                if model:
+                    found = resolve([_digest(['model', model, parked_id_key])], check_model=False)
+                    if found is not None:
+                        return found
+                found = resolve([parked_id_key], check_model=True)
+                if found is not None:
+                    return found
+        if fuzzy_anchors:
             if model:
                 found = resolve([_digest(['model', model, key]) for key in fuzzy_anchors], check_model=False)
                 if found is not None:
@@ -2198,11 +2472,11 @@ class TuiSupervisor:
             route_key = _digest(['model', model, key]) if isinstance(model, str) and model else key
             atomic_json(routes / (route_key + '.json'), {'scope': scope})
 
-    def _ready_without_mcp(self, target_scope, previous):
-        """判断已就绪检查点是否明确冻结为无工具模式（inherit_mcp=False）。
+    def _ready_mcp_capability(self, target_scope, previous):
+        """探测已就绪检查点的 MCP 工具能力状态（True/False/None），合并单轮与带历史路径的重复探测逻辑。
         @param target_scope 目标工作区散列。
         @param previous 已读取的 session.json 字典。
-        @return 明确确认无 MCP 工具能力时返回 True。
+        @return 已冻结启用返回 True，冻结关闭返回 False，缺少证据返回 None。
         """
         inherit_mcp = previous.get('inherit_mcp')
         if type(inherit_mcp) is not bool and target_scope not in getattr(self, 'shadow_attached', ()):
@@ -2212,14 +2486,15 @@ class TuiSupervisor:
             inherit_mcp = tui_caller_tools.session_mcp_capability(
                 home, previous.get('session'), previous.get('step'), interactive.AGENT_NAME,
             )
-        return inherit_mcp is False
+        return inherit_mcp if type(inherit_mcp) is bool else None
 
-    def _guard_cross_workspace_single_turn(self, target_scope, value, full_key, guard_keys):
-        """核对跨工作区的防重回执、超时输入与崩溃遗留 active 状态，防止切分无工具工作区后经变更工具声明绕过防重。
+    def _guard_cross_workspace_turn(self, target_scope, value, full_key, guard_keys, *, history_prefix_key=None):
+        """核对跨工作区的防重回执、超时输入与崩溃遗留 active 状态，防止切分工具/无工具工作区后经增删工具声明绕过防重。
         @param target_scope 待核对的对向工作区散列。
-        @param value 当前单轮提交载荷。
+        @param value 当前提交载荷。
         @param full_key 本轮完整入站内容摘要。
         @param guard_keys 本轮提示、完整内容及恢复防重键集合。
+        @param history_prefix_key 可选历史前缀摘要；非空时同步按末轮正文与 stop_history_key 核对带历史超时状态。
         @return 无；命中防重回执、档案损坏或同文未决状态时抛出对应 InputError。
         """
         folder = self.sessions / target_scope
@@ -2233,8 +2508,16 @@ class TuiSupervisor:
         if not isinstance(saved, dict):
             raise InputError('agy_tui_session_uncertain')
         timed_out = saved.get('timed_out_input')
-        if isinstance(timed_out, dict) and timed_out.get('key') == full_key:
-            raise InputError('agy_tui_session_uncertain')
+        if isinstance(timed_out, dict):
+            timed_out_key = timed_out.get('key')
+            if timed_out_key == full_key:
+                raise InputError('agy_tui_session_uncertain')
+            if history_prefix_key is not None:
+                last_turn_key = value['plain_input_key']
+                if last_turn_key is None:
+                    last_turn_key = _history_key(value['body']['contents'][-1:])
+                if timed_out_key == last_turn_key and saved.get('stop_history_key') in (None, history_prefix_key):
+                    raise InputError('agy_tui_session_uncertain')
         if saved.get('phase') == 'active':
             # 正在执行的异文作业允许跨工作区并行（同文已由公开 scope 级在途互斥拦截）；
             # 若无在途占用，则属于崩溃遗留的未决 active 状态，匹配同文或无法区分正文时必须阻断。
@@ -2669,7 +2952,11 @@ class TuiSupervisor:
                     # 首轮已经核对过纯文本。续轮允许换分片和行尾，仍将原始模型及工具结果交给既有校验。
                     if prefix_key != _history_key(prefix):
                         raise InputError('gemini_pending_history_mismatch')
-                    results, followup = _tool_results(body, prefix, job.calls, job.model_key, text_followup=job.text_followup)
+                    results, followup = _tool_results(
+                        body, prefix, job.calls, job.model_key,
+                        text_followup=job.text_followup,
+                        call_arg_schemas=getattr(job, 'call_arg_schemas', None),
+                    )
                     if 'tools' in body or 'toolConfig' in body:
                         incoming_tools = interactive.tool_definitions(body)
                         delta = tui_caller_tools.monotonic_tool_delta(job.value['tool_definitions'], incoming_tools)
@@ -3377,9 +3664,9 @@ class TuiSupervisor:
             if type(latest_checkpoint_step) is int:
                 parked_state['checkpoint_step'] = latest_checkpoint_step
             atomic_json(state, parked_state)
-            self._remember_history_workspace(value, folder.name, parked.args[1])
-            if len(parked.args) > 2 and parked.args[2]:
-                self._remember_history_workspace(value, folder.name, parked.args[2])
+            for route_key in parked.args[1:]:
+                if route_key:
+                    self._remember_history_workspace(value, folder.name, route_key)
             with self.condition:
                 self._clear_dialogue_guard(value)
                 self._clear_recovered_dialogue_guard(value, previous, folder.name)
@@ -3657,6 +3944,7 @@ class TuiSupervisor:
                 model_turn = [{'role': 'model', 'parts': model_parts}]
                 original.model_key = _history_key(model_turn)
                 original.calls = calls
+                original.call_arg_schemas = _extract_call_arg_schemas(value['tool_definitions'], calls)
                 original.can_add_tools = getattr(actor, 'can_add_tools', False) is True
                 reader = getattr(actor, 'page_reader', None)
                 original.page_reader = reader if isinstance(reader, str) else None
@@ -3673,6 +3961,12 @@ class TuiSupervisor:
                     if original.parkable and not value['messages_history'] and value.get('gemini_input_prefix')
                     else None
                 )
+                park_id_prefix = (
+                    value['gemini_input_prefix']
+                    if not value['messages_history'] and value.get('gemini_input_prefix')
+                    else prefix_key
+                )
+                park_id_key = _parked_id_route_key(park_id_prefix, calls) if original.parkable else None
                 del model_parts, model_turn, full_text
                 original.text_followup = getattr(chosen[3], 'TOOL_TEXT_FOLLOWUP', False) is True
                 # 有会话作用域的轮次（含不可停放的 WebSearch）在受管刷新启用时跟随网关最新快照延续热等截止与热续轮，
@@ -3701,6 +3995,7 @@ class TuiSupervisor:
                            'native_tui_tool_can_park': original.parkable,
                            'native_tui_tool_text_followup': original.text_followup,
                            'native_tui_tool_client_args': True,
+                           'native_tui_tool_arg_schemas': original.call_arg_schemas,
                            # 与 original.relay_enabled 保持同口径，仅向有会话作用域且启用受管刷新的工具轮声明该能力。
                            **({'native_tui_credential_relay': True} if original.relay_enabled else {}),
                            'tool_wait_expires_at_ms': expires, 'cli_model': value['model'], **observed})
@@ -3736,13 +4031,15 @@ class TuiSupervisor:
                                          else value.get('frozen_tools') or value['tool_definitions'])
                         parked_payload = {'prefix_count': prefix_count, 'prefix_key': prefix_key,
                             'calls': calls, 'model_key': original.model_key,
-                            'tool_definitions': value['tool_definitions'], 'expires_at_ms': park_expires,
+                            'tool_definitions': value['tool_definitions'],
+                            'call_arg_schemas': original.call_arg_schemas,
+                            'expires_at_ms': park_expires,
                             'credential_generation': generation}
                         if parked_frozen:
                             parked_payload['frozen_tool_names'] = [item['name'] for item in parked_frozen]
                         if not value['messages_history'] and value.get('gemini_input_prefix'):
                             parked_payload['gemini_prefix_key'] = value['gemini_input_prefix']
-                        raise ParkToolTurn(parked_payload, park_key, gemini_park_key)
+                        raise ParkToolTurn(parked_payload, park_key, gemini_park_key, park_id_key)
                     # 非停放异常退出（如进程提前退出或取消）同样先在条件锁内封口，防止锁外关进程期间误挂载跟随轮。
                     original.closing = True
                     raise InputError('request_cancelled' if cancelled.is_set() else 'tool_completion_failed')
