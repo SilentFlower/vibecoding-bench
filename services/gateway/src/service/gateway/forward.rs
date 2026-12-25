@@ -213,9 +213,13 @@ impl GatewayService {
     }
 
     pub(super) fn record_passive_usage(&self, account_id: i64, usage: JsonValue, kind: UsageObservationKind) {
+        let observed_at = chrono::Utc::now();
         let service = self.account_svc.clone();
         tokio::spawn(async move {
-            if let Err(error) = service.update_passive_usage(account_id, usage, kind).await {
+            if let Err(error) = service
+                .update_passive_usage_observed_at(account_id, usage, kind, observed_at)
+                .await
+            {
                 debug!(account_id, %error, "被动额度更新失败");
             }
         });

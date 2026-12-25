@@ -2,13 +2,16 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use serde_json::Value;
 use sqlx::{AnyPool, Row};
 
 use crate::error::AppError;
 use crate::model::account::{Account, AgyGroupWindowReading, AgyQuotaGroup};
 use crate::model::request_usage::{
     AgyGroupRequestUsage, AgyGroupWindowSet, RequestUsage, WindowUsage,
+};
+use crate::model::window_anchor::{
+    MIN_ANCHOR_DELTA_PCT, PCT_EPSILON, UsageAnchorWindow, WindowCycleTrack, ZERO_PCT_TOLERANCE,
+    active_anchor, read_window_track,
 };
 use crate::service::usage::MessageUsage;
 use crate::service::usage_pricing::{cache_write_tokens, price_version};
@@ -148,15 +151,13 @@ impl UsageStore {
                 account_id: account.id,
                 group: None,
                 five_hour: cc_window_bounds(
-                    &account.usage_data,
-                    "five_hour",
-                    Duration::hours(5),
+                    account,
+                    UsageAnchorWindow::FiveHour,
                     now,
                 ),
                 seven_day: cc_window_bounds(
-                    &account.usage_data,
-                    "seven_day",
-                    Duration::days(7),
+                    account,
+                    UsageAnchorWindow::SevenDay,
                     now,
                 ),
             })
@@ -198,8 +199,18 @@ impl UsageStore {
                     AccountWindowBounds {
                         account_id: account.id,
                         group: Some(group),
-                        five_hour: agy_window_bounds(windows.five_hour, Duration::hours(5), now),
-                        seven_day: agy_window_bounds(windows.weekly, Duration::days(7), now),
+                        five_hour: agy_window_bounds(
+                            account,
+                            windows.five_hour,
+                            UsageAnchorWindow::for_agy(group, false),
+                            now,
+                        ),
+                        seven_day: agy_window_bounds(
+                            account,
+                            windows.weekly,
+                            UsageAnchorWindow::for_agy(group, true),
+                            now,
+                        ),
                     }
                 })
             })
@@ -248,23 +259,26 @@ impl UsageStore {
         let gap_ms = self.last_gap_ms.load(Ordering::Relaxed);
         let placeholders: Vec<_> = (0..bounds.len() * 2)
             .map(|index| {
-                let n = index * 4;
+                let n = index * 5;
                 format!(
-                    "({index},CAST(${} AS BIGINT),CAST(${} AS TEXT),${},${})",
+                    "({index},CAST(${} AS BIGINT),CAST(${} AS TEXT),${},${},${})",
                     n + 1,
                     n + 2,
                     n + 3,
-                    n + 4
+                    n + 4,
+                    n + 5
                 )
             })
             .collect();
         // 在数据库内聚合，分页轮询不把整周原始记录拉回进程，也不逐账号查询。
         // SQLite 的 SQLx Any 会按 32 位解码整数聚合结果，改用文本传回完整精度。
         // 组键为空时为 CC 的账号整体窗口。反重力只汇总同组目录型号。
-        let sql = format!("WITH windows(window_index,account_id,model_group,starts_at,ends_at) AS (VALUES {})
+        // estimate_cost 将预计总费用分子严格对齐到官方快照观测时刻，消除刷新滞后期间的虚高漂移。
+        let sql = format!("WITH windows(window_index,account_id,model_group,starts_at,ends_at,estimate_ends_at) AS (VALUES {})
             SELECT w.window_index,COUNT(r.record_id) AS requests,
                 CAST(COALESCE(SUM(r.input_tokens+r.output_tokens+r.cache_read_tokens+r.cache_write_tokens),0) AS TEXT) AS tokens,
                 COALESCE(SUM(r.cost_usd),CAST(0 AS DOUBLE PRECISION)) AS cost,
+                COALESCE(SUM(CASE WHEN r.started_at<=w.estimate_ends_at THEN r.cost_usd ELSE NULL END),CAST(0 AS DOUBLE PRECISION)) AS estimate_cost,
                 CAST(SUM(CASE WHEN r.record_id IS NOT NULL AND r.cost_usd IS NULL THEN 1 ELSE 0 END) AS BIGINT) AS unpriced,
                 CAST(COALESCE(SUM(r.partial),0) AS BIGINT) AS partial
             FROM windows w LEFT JOIN usage_records r ON r.account_id=w.account_id
@@ -277,11 +291,14 @@ impl UsageStore {
         let mut query = sqlx::query(&sql);
         for entry in bounds {
             for bound in [&entry.five_hour, &entry.seven_day] {
+                let effective_end = bound.ends_at.min(now);
+                let effective_estimate_end = bound.estimate_ends_at.min(effective_end);
                 query = query
                     .bind(entry.account_id)
                     .bind(entry.group.map_or("", AgyQuotaGroup::as_str))
                     .bind(timestamp(bound.starts_at))
-                    .bind(timestamp(bound.ends_at.min(now)));
+                    .bind(timestamp(effective_end))
+                    .bind(timestamp(effective_estimate_end));
             }
         }
         let mut rows = query
@@ -298,20 +315,35 @@ impl UsageStore {
                 .parse()
                 .map_err(|_| AppError::Internal("窗口 Token 总数超出范围".into()))?;
             let cost_usd: f64 = row.try_get("cost").map_err(storage_error)?;
+            let estimate_cost_usd: f64 = row.try_get("estimate_cost").map_err(storage_error)?;
             let unpriced_requests: i64 = row.try_get("unpriced").map_err(storage_error)?;
             let partial_requests: i64 = row.try_get("partial").map_err(storage_error)?;
-            if !cost_usd.is_finite() {
+            if !cost_usd.is_finite() || !estimate_cost_usd.is_finite() {
                 return Err(AppError::Internal("窗口费用超出范围".into()));
             }
+            let has_nonzero_anchor_base = bound
+                .anchor_base_used_pct
+                .is_some_and(|base| base > ZERO_PCT_TOLERANCE);
             let coverage_complete = coverage_since <= bound.starts_at
                 && gap_ms < bound.starts_at.timestamp_millis()
                 && unpriced_requests == 0
-                && partial_requests == 0;
+                && partial_requests == 0
+                && !has_nonzero_anchor_base;
             let estimated_total_cost_usd = bound
                 .utilization
-                // 与 sub2api 一致，按已有费用和官方比例预估，不以完整周期采集作为门槛。
-                .filter(|pct| *pct > 0.0 && cost_usd > 0.0)
-                .map(|pct| cost_usd * 100.0 / pct)
+                .and_then(|pct| {
+                    if has_nonzero_anchor_base {
+                        let base = bound.anchor_base_used_pct.unwrap_or(0.0);
+                        let delta = pct - base;
+                        // 带非零基线重锚后须等待官方占比增长至少 1 个百分点再外推，防止小分母噪声放大。
+                        (delta + PCT_EPSILON >= MIN_ANCHOR_DELTA_PCT && estimate_cost_usd > 0.0)
+                            .then(|| estimate_cost_usd * 100.0 / delta)
+                    } else {
+                        // 常规周期或 0% 锚点按官方快照观测时刻对齐的费用与官方比例估算。
+                        (pct > 0.0 && estimate_cost_usd > 0.0)
+                            .then(|| estimate_cost_usd * 100.0 / pct)
+                    }
+                })
                 .filter(|cost| cost.is_finite());
             Ok(WindowUsage {
                 requests,
@@ -324,6 +356,9 @@ impl UsageStore {
                 basis: bound.basis,
                 coverage_complete,
                 estimated_total_cost_usd,
+                anchor_started_at: bound.anchor_started_at,
+                anchor_base_used_pct: bound.anchor_base_used_pct,
+                anchor_reason: bound.anchor_reason.clone(),
             })
         };
         let windows = bounds
@@ -347,21 +382,25 @@ struct AccountWindowBounds {
     seven_day: WindowBounds,
 }
 
-/// 后端选定的窗口范围及可用于外推的官方占用率。
+/// 后端选定的窗口范围、观测截止时刻及可用于外推的官方占用率与锚点信息。
 struct WindowBounds {
     starts_at: DateTime<Utc>,
     ends_at: DateTime<Utc>,
+    estimate_ends_at: DateTime<Utc>,
     basis: &'static str,
     utilization: Option<f64>,
+    anchor_started_at: Option<DateTime<Utc>>,
+    anchor_base_used_pct: Option<f64>,
+    anchor_reason: Option<String>,
 }
 
 fn cc_window_bounds(
-    data: &Value,
-    key: &str,
-    duration: Duration,
+    account: &Account,
+    window_kind: UsageAnchorWindow,
     now: DateTime<Utc>,
 ) -> WindowBounds {
-    let window = &data[key];
+    let key = window_kind.as_str();
+    let window = &account.usage_data[key];
     let reset = window["resets_at"]
         .as_str()
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
@@ -369,40 +408,79 @@ fn cc_window_bounds(
     let utilization = window["utilization"]
         .as_f64()
         .filter(|pct| pct.is_finite() && *pct >= 0.0);
-    window_bounds(reset, utilization, duration, now)
+    let track = read_window_track(&account.usage_data, key);
+    let observed_at = track
+        .as_ref()
+        .map(|t| t.last_observed_at)
+        .filter(|ts| *ts <= now)
+        .or_else(|| account.usage_fetched_at.filter(|ts| *ts <= now));
+    window_bounds(
+        reset,
+        utilization,
+        observed_at,
+        track.as_ref(),
+        window_kind.duration(),
+        now,
+    )
 }
 
 fn agy_window_bounds(
+    account: &Account,
     window: Option<AgyGroupWindowReading>,
-    duration: Duration,
+    window_kind: UsageAnchorWindow,
     now: DateTime<Utc>,
 ) -> WindowBounds {
     let reset = window.and_then(|value| value.reset_at);
     let utilization = window
         .and_then(|value| value.effective_remaining_fraction())
         .map(|remaining| (1.0 - remaining) * 100.0);
-    window_bounds(reset, utilization, duration, now)
+    let track = read_window_track(&account.usage_data, window_kind.as_str());
+    let observed_at = account
+        .agy_groups_observed_at_ms()
+        .and_then(DateTime::from_timestamp_millis)
+        .filter(|ts| *ts <= now);
+    window_bounds(
+        reset,
+        utilization,
+        observed_at,
+        track.as_ref(),
+        window_kind.duration(),
+        now,
+    )
 }
 
 fn window_bounds(
     reset: Option<DateTime<Utc>>,
     utilization: Option<f64>,
+    observed_at: Option<DateTime<Utc>>,
+    track: Option<&WindowCycleTrack>,
     duration: Duration,
     now: DateTime<Utc>,
 ) -> WindowBounds {
     if let Some(reset) = reset.filter(|reset| *reset > now && *reset <= now + duration) {
+        let natural_start = reset - duration;
+        let anchor = active_anchor(track, natural_start, now);
+        let starts_at = anchor.map_or(natural_start, |a| a.started_at);
         WindowBounds {
-            starts_at: reset - duration,
+            starts_at,
             ends_at: reset,
+            estimate_ends_at: observed_at.unwrap_or(now),
             basis: "quota",
             utilization,
+            anchor_started_at: anchor.map(|a| a.started_at),
+            anchor_base_used_pct: anchor.map(|a| a.base_used_pct),
+            anchor_reason: anchor.map(|a| a.reason.clone()),
         }
     } else {
         WindowBounds {
             starts_at: now - duration,
             ends_at: now,
+            estimate_ends_at: now,
             basis: "rolling",
             utilization: None,
+            anchor_started_at: None,
+            anchor_base_used_pct: None,
+            anchor_reason: None,
         }
     }
 }
@@ -424,7 +502,7 @@ mod tests {
     use super::*;
     use crate::store::account_store::AccountStore;
     use crate::store::db;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use sqlx::any::{AnyPoolOptions, install_default_drivers};
     use uuid::Uuid;
 
@@ -865,5 +943,271 @@ mod tests {
         drop(store);
         reopened.close().await;
         let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn agy_mid_cycle_reset_excludes_prior_cost_and_estimates_from_delta() {
+        use crate::model::window_anchor::sync_agy_window_anchors;
+
+        let (_, store, mut account) = fixture().await;
+        let now = Utc::now();
+        let week_reset = now + Duration::days(4);
+        account.platform = "antigravity".into();
+        // 还原截图场景：重置前 3 天累积 $1538.52（周窗口原水位 92%），随后官方中途重置到已用 8.4%。
+        for (elapsed, cost) in [
+            (Duration::days(2), 600.0),
+            (Duration::days(1), 500.0),
+            (Duration::hours(3), 438.52),
+        ] {
+            let mut item = record(account.id, now - elapsed, Some(cost), false);
+            item.model = "gemini-4-neon".into();
+            store.record(&item).await.unwrap();
+        }
+        let t_before = now - Duration::hours(2);
+        let t_reset_obs = now - Duration::hours(1);
+        let prev_usage = json!({"platform_quota": {"groups": {
+            "observed_at_ms": t_before.timestamp_millis(),
+            "items": [{
+                "name": "Gemini Models",
+                "windows": [{
+                    "id": "gemini-weekly",
+                    "period": "weekly",
+                    "remaining_fraction": 0.08,
+                    "reset_at": timestamp(week_reset)
+                }]
+            }]
+        }}});
+        account.usage_data = json!({"platform_quota": {"groups": {
+            "observed_at_ms": t_reset_obs.timestamp_millis(),
+            "items": [{
+                "name": "Gemini Models",
+                "windows": [{
+                    "id": "gemini-weekly",
+                    "period": "weekly",
+                    "remaining_fraction": 0.916,
+                    "reset_at": timestamp(week_reset)
+                }]
+            }]
+        }}});
+        let next_groups = account.usage_data["platform_quota"]["groups"].clone();
+        // 升级首拍尚无 window_anchors，直接从 prev_usage 引导并检出 92% -> 8.4% 中途重置。
+        sync_agy_window_anchors(&mut account.usage_data, &prev_usage, &next_groups);
+
+        let stats = store
+            .agy_summaries(std::slice::from_ref(&account), now)
+            .await
+            .unwrap()
+            .remove(&account.id)
+            .unwrap();
+        let weekly = &stats.gemini.seven_day;
+        assert_eq!(weekly.basis, "quota");
+        assert_eq!(weekly.requests, 0, "重置前历史请求必须被立即排除");
+        assert_eq!(weekly.cost_usd, 0.0, "重置前 $1538.52 必须被立即排除");
+        assert_eq!(weekly.estimated_total_cost_usd, None, "刚重锚 delta=0 不得输出离谱预估");
+        assert!(!weekly.coverage_complete);
+        assert_eq!(weekly.anchor_reason.as_deref(), Some("mid_cycle_reset"));
+        assert!((weekly.anchor_base_used_pct.unwrap() - 8.4).abs() < 1e-6);
+
+        // 锚点后花费 $25，但官方占比仅增长 0.5%（< 1%）：仍暂不输出预估。
+        let mut small = record(account.id, now - Duration::minutes(40), Some(25.0), false);
+        small.model = "gemini-4-neon".into();
+        store.record(&small).await.unwrap();
+        let prev_after_reset = account.usage_data.clone();
+        account.usage_data["platform_quota"]["groups"]["observed_at_ms"] =
+            json!((now - Duration::minutes(30)).timestamp_millis());
+        account.usage_data["platform_quota"]["groups"]["items"][0]["windows"][0]
+            ["remaining_fraction"] = json!(0.911);
+        let groups_small = account.usage_data["platform_quota"]["groups"].clone();
+        sync_agy_window_anchors(&mut account.usage_data, &prev_after_reset, &groups_small);
+        let stats_small = store
+            .agy_summaries(std::slice::from_ref(&account), now)
+            .await
+            .unwrap()
+            .remove(&account.id)
+            .unwrap();
+        assert_eq!(stats_small.gemini.seven_day.requests, 1);
+        assert_eq!(stats_small.gemini.seven_day.cost_usd, 25.0);
+        assert_eq!(stats_small.gemini.seven_day.estimated_total_cost_usd, None);
+
+        // 官方占比恰好增长 1.0%（原始 remaining_fraction 0.916 -> 0.906）：在浮点容差下立即恢复估算。
+        let prev_before_one = account.usage_data.clone();
+        account.usage_data["platform_quota"]["groups"]["observed_at_ms"] =
+            json!((now - Duration::minutes(20)).timestamp_millis());
+        account.usage_data["platform_quota"]["groups"]["items"][0]["windows"][0]
+            ["remaining_fraction"] = json!(0.906);
+        let groups_one = account.usage_data["platform_quota"]["groups"].clone();
+        sync_agy_window_anchors(&mut account.usage_data, &prev_before_one, &groups_one);
+        let stats_one = store
+            .agy_summaries(std::slice::from_ref(&account), now)
+            .await
+            .unwrap()
+            .remove(&account.id)
+            .unwrap();
+        assert!(
+            (stats_one.gemini.seven_day.estimated_total_cost_usd.unwrap() - 2500.0).abs() < 1e-6,
+            "恰好增长 1.0% 时应恢复无偏估算"
+        );
+
+        // 再花费 $155（总计 $180），占比推进至 18.4%（Δu = 10.0%）-> 精准外推 $1800.0。
+        let mut more = record(account.id, now - Duration::minutes(15), Some(155.0), false);
+        more.model = "gemini-4-neon".into();
+        store.record(&more).await.unwrap();
+        let prev_before_ten = account.usage_data.clone();
+        account.usage_data["platform_quota"]["groups"]["observed_at_ms"] =
+            json!((now - Duration::minutes(5)).timestamp_millis());
+        account.usage_data["platform_quota"]["groups"]["items"][0]["windows"][0]
+            ["remaining_fraction"] = json!(0.816);
+        let groups_ten = account.usage_data["platform_quota"]["groups"].clone();
+        sync_agy_window_anchors(&mut account.usage_data, &prev_before_ten, &groups_ten);
+        let stats_ten = store
+            .agy_summaries(std::slice::from_ref(&account), now)
+            .await
+            .unwrap()
+            .remove(&account.id)
+            .unwrap();
+        assert_eq!(stats_ten.gemini.seven_day.requests, 2);
+        assert_eq!(stats_ten.gemini.seven_day.cost_usd, 180.0);
+        assert!(
+            (stats_ten.gemini.seven_day.estimated_total_cost_usd.unwrap() - 1800.0).abs() < 1e-6
+        );
+
+        // 自然到期进入下一周周期后自动清空旧锚点。
+        let next_now = week_reset + Duration::hours(1);
+        let next_reset = week_reset + Duration::days(7);
+        let prev_before_roll = account.usage_data.clone();
+        account.usage_data["platform_quota"]["groups"]["observed_at_ms"] =
+            json!(next_now.timestamp_millis());
+        account.usage_data["platform_quota"]["groups"]["items"][0]["windows"][0]["reset_at"] =
+            json!(timestamp(next_reset));
+        account.usage_data["platform_quota"]["groups"]["items"][0]["windows"][0]
+            ["remaining_fraction"] = json!(0.95);
+        let groups_roll = account.usage_data["platform_quota"]["groups"].clone();
+        sync_agy_window_anchors(&mut account.usage_data, &prev_before_roll, &groups_roll);
+        let stats_roll = store
+            .agy_summaries(std::slice::from_ref(&account), next_now)
+            .await
+            .unwrap()
+            .remove(&account.id)
+            .unwrap();
+        assert!(stats_roll.gemini.seven_day.anchor_started_at.is_none());
+        assert!(stats_roll.gemini.seven_day.anchor_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn agy_and_cc_estimates_align_numerator_to_observed_at_while_display_stays_live() {
+        let (_, store, mut agy) = fixture().await;
+        let now = Utc::now();
+        let agy_obs = now - Duration::minutes(40);
+        agy.platform = "antigravity".into();
+        agy.usage_data = json!({"platform_quota": {"groups": {
+            "observed_at_ms": agy_obs.timestamp_millis(),
+            "items": [{
+                "name": "Gemini Models",
+                "windows": [{
+                    "id": "gemini-5h",
+                    "period": "5h",
+                    "remaining_fraction": 0.9,
+                    "reset_at": timestamp(now + Duration::hours(3))
+                }]
+            }]
+        }}});
+        for (at, cost) in [
+            (now - Duration::minutes(50), 10.0),
+            (now - Duration::minutes(10), 20.0),
+        ] {
+            let mut item = record(agy.id, at, Some(cost), false);
+            item.model = "gemini-4-neon".into();
+            store.record(&item).await.unwrap();
+        }
+        let agy_stats = store
+            .agy_summaries(std::slice::from_ref(&agy), now)
+            .await
+            .unwrap()
+            .remove(&agy.id)
+            .unwrap();
+        assert_eq!(agy_stats.gemini.five_hour.requests, 2);
+        assert_eq!(agy_stats.gemini.five_hour.cost_usd, 30.0);
+        assert!(
+            (agy_stats.gemini.five_hour.estimated_total_cost_usd.unwrap() - 100.0).abs() < 1e-6,
+            "AGY 刷新滞后期间新进 $20 不得抬高预计总费用"
+        );
+
+        // CC 账号同样按窗口观测时刻对齐预估分子。
+        let (_, cc_store, mut cc) = fixture().await;
+        let cc_obs = now - Duration::minutes(20);
+        cc.usage_data = json!({
+            "five_hour": {
+                "utilization": 20.0,
+                "resets_at": timestamp(now + Duration::hours(3))
+            },
+            "window_anchors": {
+                "five_hour": {
+                    "last_observed_at": timestamp(cc_obs),
+                    "last_used_pct": 20.0,
+                    "last_reset_at": timestamp(now + Duration::hours(3))
+                }
+            }
+        });
+        cc_store
+            .record(&record(cc.id, now - Duration::minutes(30), Some(10.0), false))
+            .await
+            .unwrap();
+        cc_store
+            .record(&record(cc.id, now - Duration::minutes(5), Some(30.0), false))
+            .await
+            .unwrap();
+        let cc_stats = cc_store
+            .summaries(std::slice::from_ref(&cc), now)
+            .await
+            .unwrap()
+            .remove(&cc.id)
+            .unwrap();
+        assert_eq!(cc_stats.five_hour.cost_usd, 40.0);
+        assert!((cc_stats.five_hour.estimated_total_cost_usd.unwrap() - 50.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn zero_base_mid_cycle_reset_estimates_immediately_on_first_spend() {
+        let (_, store, mut cc) = fixture().await;
+        let now = Utc::now();
+        let anchor_at = now - Duration::minutes(30);
+        let reset = now + Duration::hours(3);
+        cc.usage_data = json!({
+            "five_hour": {
+                "utilization": 2.0,
+                "resets_at": timestamp(reset)
+            },
+            "window_anchors": {
+                "five_hour": {
+                    "last_observed_at": timestamp(now),
+                    "last_used_pct": 2.0,
+                    "last_reset_at": timestamp(reset),
+                    "anchor": {
+                        "started_at": timestamp(anchor_at),
+                        "base_used_pct": 0.0,
+                        "reason": "mid_cycle_reset"
+                    }
+                }
+            }
+        });
+        // 重置前 $500 必须被排除，重置后 $10 对应 2.0% 立即按 $500 估算。
+        store
+            .record(&record(cc.id, now - Duration::hours(1), Some(500.0), false))
+            .await
+            .unwrap();
+        store
+            .record(&record(cc.id, now - Duration::minutes(10), Some(10.0), false))
+            .await
+            .unwrap();
+        let stats = store
+            .summaries(std::slice::from_ref(&cc), now)
+            .await
+            .unwrap()
+            .remove(&cc.id)
+            .unwrap();
+        assert_eq!(stats.five_hour.requests, 1);
+        assert_eq!(stats.five_hour.cost_usd, 10.0);
+        assert!(stats.five_hour.coverage_complete);
+        assert!((stats.five_hour.estimated_total_cost_usd.unwrap() - 500.0).abs() < 1e-6);
     }
 }

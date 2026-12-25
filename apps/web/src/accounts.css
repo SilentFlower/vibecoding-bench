@@ -127,8 +127,13 @@
   .usage-window-bar > i { display: block; height: 100%; border-radius: inherit; background: var(--ui-color-success); }
   .usage-window-bar > i[data-tone=warning] { background: var(--ui-color-warning); }
   .usage-window-bar > i[data-tone=danger] { background: var(--ui-color-danger); }
-  .usage-window-reset { display: flex; justify-content: space-between; gap: calc(var(--ui-space-unit) * 2); margin: 0; color: var(--ui-color-text-4); font-size: var(--ui-font-size-sm); font-weight: 550; line-height: 1.55; }
+  .usage-window-reset { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--ui-space-unit) calc(var(--ui-space-unit) * 2); margin: 0; color: var(--ui-color-text-4); font-size: var(--ui-font-size-sm); font-weight: 550; line-height: 1.55; }
   .usage-window-reset > span:last-child { font-variant-numeric: tabular-nums; }
+  .usage-window-reset-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: calc(var(--ui-space-unit) * 2); margin-left: auto; font-variant-numeric: tabular-nums; }
+  .usage-reanchor-btn { display: inline-flex; align-items: center; gap: 3px; padding: 0; border: 0; background: transparent; color: var(--ui-color-text-3); font: 600 var(--ui-font-size-xs)/1.5 var(--ui-font-family); white-space: nowrap; cursor: pointer; transition: color .15s; }
+  .usage-reanchor-btn:hover:not(:disabled), .usage-reanchor-btn:focus-visible { color: var(--ui-color-primary-text); }
+  .usage-reanchor-btn:focus-visible { outline: 2px solid var(--ui-color-primary); outline-offset: 2px; border-radius: calc(var(--ui-radius-control) - 4px); }
+  .usage-reanchor-btn:disabled { opacity: .45; cursor: not-allowed; }
 
   /* 费用气泡（UsageWindowStats 的 InfoTooltip 内容） */
   .usage-cost-bubble > header { display: flex; justify-content: space-between; gap: calc(var(--ui-space-unit) * 3); margin-bottom: calc(var(--ui-space-unit) * 3); color: var(--ui-color-text); font-size: var(--ui-font-size-md); font-weight: 700; }
@@ -195,7 +200,8 @@
   .agy-quota-limit { color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); font-weight: 550; }
   .agy-quota-value { font-variant-numeric: tabular-nums; white-space: nowrap; }
   .agy-quota-value strong, strong.agy-quota-value { color: var(--ui-color-text); font-weight: 800; }
-  .agy-quota-reset { grid-column: 1 / -1; color: var(--ui-color-text-4); font-size: var(--ui-font-size-sm); font-weight: 550; font-variant-numeric: tabular-nums; }
+  .agy-quota-reset-row { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--ui-space-unit) calc(var(--ui-space-unit) * 2); min-width: 0; }
+  .agy-quota-reset { color: var(--ui-color-text-4); font-size: var(--ui-font-size-sm); font-weight: 550; font-variant-numeric: tabular-nums; }
   .agy-quota-window > :is(.usage-window-bar, .usage-stats) { grid-column: 1 / -1; }
   .agy-quota-window > .usage-window-bar { border-radius: var(--ui-radius-control); }
   .agy-quota-window .usage-stats .fui-info-trigger:is(:hover, :focus-visible) {

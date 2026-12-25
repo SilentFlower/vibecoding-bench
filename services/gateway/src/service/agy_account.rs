@@ -23,6 +23,7 @@ use crate::model::account::{
 use crate::model::api_token::ApiToken;
 use crate::model::proxy::ProxyConnection;
 use crate::model::request_diagnostics::DiagnosticParameters;
+use crate::model::window_anchor::{WINDOW_ANCHORS_KEY, sync_agy_window_anchors};
 use crate::service::agy_contract::{AGY_ACCESS_VALIDITY_SECONDS, AgyAccessSnapshot, AgyModelId};
 use crate::service::runtime_bridge::{
     AGY_MANAGEMENT_TIMEOUT, agy_capacity, agy_request, config as runtime_bridge_config,
@@ -591,9 +592,14 @@ fn apply_capabilities(account: &mut Account, capabilities: &Value) {
     {
         return;
     }
-    // 原生凭据续期不查询平台额度，保留最近一次管理侧读数以及 Unified OAuth / 初始内核预设标记。
+    // 原生凭据续期不查询平台额度，保留最近一次管理侧读数、周期重锚状态以及 Unified OAuth / 初始内核预设标记。
     let mut usage = json!({"platform":"antigravity","capabilities":capabilities});
-    for key in ["platform_quota", "oauth_unified", "initial_kernel_preset"] {
+    for key in [
+        "platform_quota",
+        "oauth_unified",
+        "initial_kernel_preset",
+        WINDOW_ANCHORS_KEY,
+    ] {
         if let Some(value) = account.usage_data.get(key) {
             usage[key] = value.clone();
         }
@@ -1944,9 +1950,10 @@ impl AccountService {
         };
         let (key, owner) = self.acquire_oauth_credential_lock(id).await?;
         let result = async {
-            // 网络等待留在锁外，提交前复核原代次和出口，避免迟到观测覆盖后来的刷新。
+            // 网络等待留在锁外，提交前在单次查询内同时获取权威账号与原始 usage_data 文本，
+            // 避免两次读取间隙被其他网关写入手动重锚后发生误覆盖。
             let state_now = self.store.agy_credential_state(id).await?;
-            let current = self.store.get_by_id(id).await?;
+            let (current, current_raw_usage) = self.store.get_by_id_with_raw_usage(id).await?;
             if state_now.phase != "ready"
                 || state_now.generation != state.generation
                 || current.access_token != account.access_token
@@ -1961,21 +1968,53 @@ impl AccountService {
                 validation_url,
             } = outcome
             {
-                // 若在本次探测开始之后已有并发成功刷新写入更新的额度读数，则不以迟到失败覆盖。
-                let current_checked = current.usage_data["platform_quota"]["checked_at_ms"]
-                    .as_i64()
-                    .unwrap_or(0);
-                if current_checked <= probe_started_at_ms {
-                    let mut updated_usage = current.usage_data.clone();
+                // 若在本次探测开始之后已有并发成功刷新写入更新的额度读数，则不以迟到失败覆盖；
+                // 使用带 ready 代次校验的 CAS 写入，避免双网关并发手动重锚被全量写回抹除。
+                let mut cur_account = current;
+                let mut cur_raw = current_raw_usage;
+                let mut cur_gen = state_now.generation;
+                for attempt in 0..3 {
+                    let current_checked = cur_account.usage_data["platform_quota"]["checked_at_ms"]
+                        .as_i64()
+                        .unwrap_or(0);
+                    if current_checked > probe_started_at_ms {
+                        break;
+                    }
+                    let mut updated_usage = cur_account.usage_data.clone();
                     apply_agy_eligibility_failure(
                         &mut updated_usage,
                         &message,
                         validation_url.as_deref(),
                         Utc::now().timestamp_millis(),
                     );
-                    self.store
-                        .update_usage(id, &updated_usage.to_string())
-                        .await?;
+                    if self
+                        .store
+                        .compare_and_swap_usage(
+                            id,
+                            &cur_raw,
+                            &updated_usage.to_string(),
+                            Some(Utc::now()),
+                            Some(cur_gen),
+                        )
+                        .await?
+                    {
+                        break;
+                    }
+                    if attempt == 2 {
+                        break;
+                    }
+                    let refreshed_state = self.store.agy_credential_state(id).await?;
+                    let (reloaded, reloaded_raw) = self.store.get_by_id_with_raw_usage(id).await?;
+                    if refreshed_state.phase != "ready"
+                        || refreshed_state.generation != state.generation
+                        || reloaded.access_token != account.access_token
+                        || reloaded.proxy_url != original_proxy
+                    {
+                        break;
+                    }
+                    cur_account = reloaded;
+                    cur_raw = reloaded_raw;
+                    cur_gen = refreshed_state.generation;
                 }
                 return Err(AppError::ServiceUnavailable(message));
             }
@@ -2057,10 +2096,19 @@ impl AccountService {
                     obj.remove("models");
                 }
             }
+            let groups_advanced = next_quota["groups"]["observed_at_ms"]
+                .as_i64()
+                .is_some_and(|next_ms| {
+                    next_ms > 0
+                        && next_ms
+                            > current_quota["groups"]["observed_at_ms"]
+                                .as_i64()
+                                .unwrap_or(0)
+                });
             account.usage_data["platform_quota"] = merged_quota;
-            // 保留最新权威账号上的凭据与初始预设标记，避免并发重授或清标后被旧快照回写覆盖。
+            // 保留最新权威账号上的凭据标记与周期重锚状态，避免并发重授、清标或手动重锚被旧快照回写覆盖。
             if let Some(obj) = account.usage_data.as_object_mut() {
-                for key in ["oauth_unified", "initial_kernel_preset"] {
+                for key in ["oauth_unified", "initial_kernel_preset", WINDOW_ANCHORS_KEY] {
                     match current.usage_data.get(key) {
                         Some(val) => {
                             obj.insert(key.to_owned(), val.clone());
@@ -2071,12 +2119,32 @@ impl AccountService {
                     }
                 }
             }
+            if groups_advanced {
+                let merged_groups = account.usage_data["platform_quota"]["groups"].clone();
+                sync_agy_window_anchors(
+                    &mut account.usage_data,
+                    &current.usage_data,
+                    &merged_groups,
+                );
+            }
             if account.usage_data == current.usage_data {
                 return Ok(current.usage_data);
             }
-            self.store
-                .update_usage(id, &account.usage_data.to_string())
+            let updated = self
+                .store
+                .compare_and_swap_usage(
+                    id,
+                    &current_raw_usage,
+                    &account.usage_data.to_string(),
+                    Some(Utc::now()),
+                    Some(state_now.generation),
+                )
                 .await?;
+            if !updated {
+                return Err(AppError::ServiceUnavailable(
+                    "账号凭据或出口已更新，请重新刷新".into(),
+                ));
+            }
             Ok(account.usage_data)
         }
         .await;

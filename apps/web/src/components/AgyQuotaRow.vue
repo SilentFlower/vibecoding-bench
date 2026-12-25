@@ -17,6 +17,7 @@ function parseResetMs(resetAt?: string | null): number | null {
 
 <script setup lang="ts">
 import { computed } from 'vue';
+import { RotateCcw } from '@/components/ui/icon';
 import { usageBarTone } from '../lib/subscription';
 import UsageWindowStats from './UsageWindowStats.vue';
 
@@ -27,7 +28,11 @@ const props = defineProps<{
   statsLabel?: string;
   statsTitlePrefix?: string;
   limitPercent?: number;
+  canReanchor?: boolean;
+  reanchoring?: boolean;
+  reanchorDisabled?: boolean;
 }>();
+const emit = defineEmits<{ (e: 'reanchor'): void }>();
 const resetMs = computed(() => parseResetMs(props.reading?.reset_at));
 const expired = computed(() => resetMs.value != null && resetMs.value <= Date.now());
 const used = computed(() => {
@@ -54,6 +59,16 @@ const reset = computed(() => {
     </div>
     <UsageWindowStats v-if="stats !== undefined" :stats="stats" :label="statsLabel || label"
       :title-prefix="statsTitlePrefix" hide-empty-placeholder />
-    <small v-if="reset" class="agy-quota-reset">{{ reset }}</small>
+    <div v-if="reset || canReanchor" class="agy-quota-reset-row">
+      <small v-if="reset" class="agy-quota-reset">{{ reset }}</small>
+      <button
+        v-if="canReanchor"
+        type="button"
+        class="usage-reanchor-btn"
+        :disabled="reanchoring || reanchorDisabled"
+        title="官方中途重置过额度？点此从当前快照重新起算本周期统计（不删除历史记录）"
+        @click="emit('reanchor')"
+      ><RotateCcw :size="12" />{{ reanchoring ? '处理中' : '重新起算' }}</button>
+    </div>
   </li>
 </template>

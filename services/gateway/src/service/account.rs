@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -21,6 +21,11 @@ use crate::model::account::{
     UsageQuotaState,
 };
 use crate::model::credential_ownership::CredentialOwnershipInput;
+use crate::model::window_anchor::{
+    CC_DROP_THRESHOLD_PCT, CC_ZERO_FROM_PCT, UsageAnchorWindow, apply_manual_anchor,
+    bootstrap_cc_track, find_agy_group_window_in_groups, observe_window_cycle, read_window_track,
+    write_window_track,
+};
 use crate::service::account_work::{AccountWorkAdmission, AccountWorkControls};
 use crate::service::rewriter::ClientType;
 use crate::service::runtime_bridge::agy_environment;
@@ -2447,7 +2452,8 @@ impl AccountService {
         }
         let token = self.resolve_upstream_token(id).await?;
         let usage = crate::service::oauth::fetch_account_usage(&account, &token).await?;
-        self.persist_usage_observation(id, usage, UsageObservationKind::Allowed)
+        let observed_at = Utc::now();
+        self.persist_usage_observation(id, usage, UsageObservationKind::Allowed, observed_at)
             .await
     }
 
@@ -2464,7 +2470,25 @@ impl AccountService {
         partial: serde_json::Value,
         kind: UsageObservationKind,
     ) -> Result<(), AppError> {
-        self.persist_usage_observation(id, partial, kind)
+        self.update_passive_usage_observed_at(id, partial, kind, Utc::now())
+            .await
+    }
+
+    /// 使用收到上游响应头当下冻结的观测时刻持久化被动用量，避免流式排空或异步调度延迟造成旧快照倒灌。
+    ///
+    /// @param id 账号 ID。
+    /// @param partial 响应头归一化后的完整窗口集合。
+    /// @param kind 本次观察是允许响应还是 429 拒绝响应。
+    /// @param observed_at 收到响应头时冻结的 UTC 观测时刻。
+    /// @return 写入成功时返回空值。
+    pub async fn update_passive_usage_observed_at(
+        &self,
+        id: i64,
+        partial: Value,
+        kind: UsageObservationKind,
+        observed_at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        self.persist_usage_observation(id, partial, kind, observed_at)
             .await
             .map(|_| ())
     }
@@ -2472,14 +2496,205 @@ impl AccountService {
     async fn persist_usage_observation(
         &self,
         id: i64,
-        incoming: serde_json::Value,
+        incoming: Value,
         kind: UsageObservationKind,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Value, AppError> {
+        const MAX_USAGE_CAS_ATTEMPTS: usize = 8;
+        for _ in 0..MAX_USAGE_CAS_ATTEMPTS {
+            let snapshot = self.store.get_usage_snapshot(id).await?;
+            let merged = merge_usage_observation_with_fetched_at(
+                snapshot.usage_data,
+                incoming.clone(),
+                kind.clone(),
+                observed_at,
+                snapshot.usage_fetched_at,
+            );
+            let merged_str = serde_json::to_string(&merged).unwrap_or_else(|_| "{}".into());
+            let next_fetched = snapshot
+                .usage_fetched_at
+                .map_or(observed_at, |prev| prev.max(observed_at));
+            if merged_str == snapshot.raw_usage_data
+                && snapshot.usage_fetched_at.is_some_and(|prev| prev >= observed_at)
+            {
+                return Ok(merged);
+            }
+            if self
+                .store
+                .compare_and_swap_usage(
+                    id,
+                    &snapshot.raw_usage_data,
+                    &merged_str,
+                    Some(next_fetched),
+                    None,
+                )
+                .await?
+            {
+                return Ok(merged);
+            }
+        }
+        Err(AppError::ServiceUnavailable(
+            "账号用量并发更新冲突，请稍后重试".into(),
+        ))
+    }
+
+    /// 手动为指定有效官方周期窗口写入重新起算锚点（不删除 `usage_records`，不推进 `usage_fetched_at`）。
+    ///
+    /// @param id 账号 ID。
+    /// @param window_raw 规范窗口标识（CC：`five_hour`/`seven_day`；AGY：`gemini-5h`/`gemini-weekly`/`3p-5h`/`3p-weekly`）。
+    /// @return 更新后的完整 `usage_data` JSON。
+    pub async fn reanchor_usage_window(
+        &self,
+        id: i64,
+        window_raw: &str,
     ) -> Result<serde_json::Value, AppError> {
-        let account = self.store.get_by_id(id).await?;
-        let merged = merge_usage_observation(account.usage_data, incoming, kind, Utc::now());
-        let merged_str = serde_json::to_string(&merged).unwrap_or_else(|_| "{}".into());
-        self.store.update_usage(id, &merged_str).await?;
-        Ok(merged)
+        let window = UsageAnchorWindow::parse(window_raw)
+            .ok_or_else(|| AppError::BadRequest("无效的额度窗口标识".into()))?;
+        let initial = self.store.get_usage_snapshot(id).await?;
+        match initial.platform.as_str() {
+            "antigravity" => {
+                if !window.is_antigravity() {
+                    return Err(AppError::BadRequest(
+                        "反重力账号仅支持模型组额度窗口".into(),
+                    ));
+                }
+                let (lock_key, owner) = self.acquire_oauth_credential_lock(id).await?;
+                let result = async {
+                    let state = self.store.agy_credential_state(id).await?;
+                    if state.phase != "ready" {
+                        return Err(AppError::ServiceUnavailable(
+                            "账号凭据正在变更，请稍后重试".into(),
+                        ));
+                    }
+                    let mut snapshot = self.store.get_usage_snapshot(id).await?;
+                    let now = Utc::now();
+                    let now_ms = now.timestamp_millis();
+                    let groups = &snapshot.usage_data["platform_quota"]["groups"];
+                    let observed_ms = groups["observed_at_ms"]
+                        .as_i64()
+                        .filter(|ms| *ms > 0 && *ms <= now_ms)
+                        .ok_or_else(|| {
+                            AppError::BadRequest(
+                                "该窗口暂无有效的官方额度周期，无法重新起算".into(),
+                            )
+                        })?;
+                    let (group, period) = window
+                        .agy_group_and_period()
+                        .ok_or_else(|| AppError::BadRequest("无效的额度窗口标识".into()))?;
+                    let reading = find_agy_group_window_in_groups(groups, group, period)
+                        .ok_or_else(|| {
+                            AppError::BadRequest(
+                                "该窗口暂无有效的官方额度周期，无法重新起算".into(),
+                            )
+                        })?;
+                    let reset_at = reading
+                        .reset_at
+                        .filter(|r| *r > now && *r <= now + window.duration())
+                        .ok_or_else(|| {
+                            AppError::BadRequest(
+                                "该窗口暂无有效的官方额度周期，无法重新起算".into(),
+                            )
+                        })?;
+                    let remaining = reading.effective_remaining_fraction().ok_or_else(|| {
+                        AppError::BadRequest("该窗口缺少有效官方占用率，无法重新起算".into())
+                    })?;
+                    let used_pct = (1.0 - remaining) * 100.0;
+                    let natural_start = reset_at - window.duration();
+                    let anchor_started_at = chrono::DateTime::from_timestamp_millis(observed_ms)
+                        .filter(|ts| *ts > natural_start && *ts <= now)
+                        .unwrap_or(now);
+                    apply_manual_anchor(
+                        &mut snapshot.usage_data,
+                        window,
+                        anchor_started_at,
+                        used_pct,
+                        reset_at,
+                    );
+                    let next_raw =
+                        serde_json::to_string(&snapshot.usage_data).unwrap_or_else(|_| "{}".into());
+                    let updated = self
+                        .store
+                        .compare_and_swap_usage(
+                            id,
+                            &snapshot.raw_usage_data,
+                            &next_raw,
+                            None,
+                            Some(state.generation),
+                        )
+                        .await?;
+                    if !updated {
+                        return Err(AppError::ServiceUnavailable(
+                            "账号凭据正在变更或额度快照已更新，请稍后重试".into(),
+                        ));
+                    }
+                    Ok(snapshot.usage_data)
+                }
+                .await;
+                self.cache.release_lock(&lock_key, &owner).await;
+                result
+            }
+            "claude_code" => {
+                if !window.is_claude_code() {
+                    return Err(AppError::BadRequest(
+                        "Claude Code 账号仅支持 5 小时或 7 天窗口".into(),
+                    ));
+                }
+                const MAX_USAGE_CAS_ATTEMPTS: usize = 8;
+                for _ in 0..MAX_USAGE_CAS_ATTEMPTS {
+                    let mut snapshot = self.store.get_usage_snapshot(id).await?;
+                    let now = Utc::now();
+                    let key = window.as_str();
+                    let raw_window = &snapshot.usage_data[key];
+                    let reset_at = raw_window["resets_at"]
+                        .as_str()
+                        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                        .map(|value| value.with_timezone(&Utc))
+                        .filter(|r| *r > now && *r <= now + window.duration())
+                        .ok_or_else(|| {
+                            AppError::BadRequest(
+                                "该窗口暂无有效的官方额度周期，无法重新起算".into(),
+                            )
+                        })?;
+                    let used_pct = raw_window["utilization"]
+                        .as_f64()
+                        .filter(|pct| pct.is_finite() && *pct >= 0.0)
+                        .ok_or_else(|| {
+                            AppError::BadRequest("该窗口缺少有效官方占用率，无法重新起算".into())
+                        })?;
+                    let natural_start = reset_at - window.duration();
+                    let observed_at = read_window_track(&snapshot.usage_data, key)
+                        .map(|t| t.last_observed_at)
+                        .filter(|ts| *ts <= now)
+                        .or_else(|| snapshot.usage_fetched_at.filter(|ts| *ts <= now));
+                    let anchor_started_at = observed_at
+                        .filter(|ts| *ts > natural_start && *ts <= now)
+                        .unwrap_or(now);
+                    apply_manual_anchor(
+                        &mut snapshot.usage_data,
+                        window,
+                        anchor_started_at,
+                        used_pct,
+                        reset_at,
+                    );
+                    let next_raw =
+                        serde_json::to_string(&snapshot.usage_data).unwrap_or_else(|_| "{}".into());
+                    if next_raw == snapshot.raw_usage_data {
+                        return Ok(snapshot.usage_data);
+                    }
+                    if self
+                        .store
+                        .compare_and_swap_usage(id, &snapshot.raw_usage_data, &next_raw, None, None)
+                        .await?
+                    {
+                        return Ok(snapshot.usage_data);
+                    }
+                }
+                Err(AppError::ServiceUnavailable(
+                    "账号用量并发更新冲突，请稍后重试".into(),
+                ))
+            }
+            _ => Err(AppError::BadRequest("未知账号平台".into())),
+        }
     }
 
     pub async fn resolve_upstream_token(&self, id: i64) -> Result<String, AppError> {
@@ -3530,18 +3745,41 @@ fn merge_usage_observation(
     kind: UsageObservationKind,
     now: chrono::DateTime<Utc>,
 ) -> serde_json::Value {
+    merge_usage_observation_with_fetched_at(existing, incoming, kind, now, None)
+}
+
+fn merge_usage_observation_with_fetched_at(
+    existing: serde_json::Value,
+    incoming: serde_json::Value,
+    kind: UsageObservationKind,
+    observed_at: chrono::DateTime<Utc>,
+    existing_fetched_at: Option<chrono::DateTime<Utc>>,
+) -> serde_json::Value {
     let mut merged = if existing.is_object() {
         existing
     } else {
         serde_json::json!({})
     };
-    let (Some(target), Some(source)) = (merged.as_object_mut(), incoming.as_object()) else {
+    let Some(source) = incoming.as_object() else {
         return merged;
     };
 
+    // 升级存量 CC 账号首次仅更新单个窗口（如仅 5h）时，先用旧 usage_fetched_at 为两个已有窗口固化追踪记录，
+    // 防止账号级 usage_fetched_at 推进后导致未更新的另一窗口借用新观测时刻。
+    if existing_fetched_at.is_some() {
+        for key in ["five_hour", "seven_day"] {
+            if read_window_track(&merged, key).is_none()
+                && let Some(bootstrapped) =
+                    bootstrap_cc_track(&merged, key, existing_fetched_at, observed_at)
+            {
+                write_window_track(&mut merged, key, &bootstrapped);
+            }
+        }
+    }
+
     for (key, value) in source {
-        let value = if ROLLOVER_USAGE_WINDOWS.contains(&key.as_str())
-            && should_zero_stale_rollover_window(target.get(key), value, key, &kind, now)
+        let normalized = if ROLLOVER_USAGE_WINDOWS.contains(&key.as_str())
+            && should_zero_stale_rollover_window(merged.get(key), value, key, &kind, observed_at)
         {
             let mut normalized = value.clone();
             if let Some(window) = normalized.as_object_mut() {
@@ -3552,7 +3790,61 @@ fn merge_usage_observation(
         } else {
             value.clone()
         };
-        target.insert(key.clone(), value);
+
+        if let Some(anchor_window) =
+            UsageAnchorWindow::parse(key).filter(|window| window.is_claude_code())
+        {
+            let prev = read_window_track(&merged, key)
+                .or_else(|| bootstrap_cc_track(&merged, key, existing_fetched_at, observed_at));
+            let parsed_used = normalized
+                .get("utilization")
+                .and_then(Value::as_f64)
+                .filter(|pct| pct.is_finite() && *pct >= 0.0);
+            let parsed_reset = normalized
+                .get("resets_at")
+                .and_then(Value::as_str)
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+
+            if let Some(used_pct) = parsed_used {
+                let update = observe_window_cycle(
+                    prev,
+                    observed_at,
+                    used_pct,
+                    parsed_reset,
+                    anchor_window.duration(),
+                    CC_DROP_THRESHOLD_PCT,
+                    CC_ZERO_FROM_PCT,
+                    !kind.rejects_window(key),
+                );
+                if !update.accepted {
+                    // 乱序旧观测同时拒绝覆写官方窗口和追踪状态，保证两者绝不脱节。
+                    continue;
+                }
+                if let Some(target) = merged.as_object_mut() {
+                    target.insert(key.clone(), normalized);
+                }
+                write_window_track(&mut merged, key, &update.track);
+                continue;
+            }
+            if prev
+                .as_ref()
+                .is_some_and(|track| observed_at < track.last_observed_at)
+            {
+                continue;
+            }
+            if let Some(mut previous) = prev
+                && previous.last_reset_at.is_some_and(|r| r <= observed_at)
+                && previous.anchor.is_some()
+            {
+                previous.anchor = None;
+                write_window_track(&mut merged, key, &previous);
+            }
+        }
+
+        if let Some(target) = merged.as_object_mut() {
+            target.insert(key.clone(), normalized);
+        }
     }
 
     merged
@@ -5587,6 +5879,359 @@ mod tests {
             RateLimitWindowDecision::RetryOtherAccount("Fable 模型级 429", Some(_)) => {}
             _ => panic!("expected fable model-level retry"),
         }
+    }
+
+    #[tokio::test]
+    async fn cc_cas_preserves_manual_anchor_across_dual_services_and_rejects_stale_prime_observation()
+    {
+        let (store, settings_store, svc_a) = setup_account_service_with_settings().await;
+        // 第二个独立 AccountService 共享同一数据库，模拟蓝绿切换期双网关并发写入。
+        let svc_b = Arc::new(AccountService::new(
+            store.clone(),
+            Arc::new(MemoryStore::new()),
+            settings_store,
+        ));
+        let mut account = test_account_with_usage(json!({}));
+        account.device_id = "c".repeat(64);
+        store.create(&mut account).await.unwrap();
+
+        let t0 = Utc::now() - ChronoDuration::minutes(20);
+        let reset = Utc::now() + ChronoDuration::hours(4);
+        svc_a
+            .update_passive_usage_observed_at(
+                account.id,
+                json!({ "five_hour": make_window(json!(80.0), &reset.to_rfc3339()) }),
+                UsageObservationKind::Allowed,
+                t0,
+            )
+            .await
+            .unwrap();
+
+        // 429 拒绝样本把 80% 推至 100%：须推进观测时刻且不产生回落锚点。
+        let t1 = t0 + ChronoDuration::minutes(5);
+        svc_a
+            .update_passive_usage_observed_at(
+                account.id,
+                json!({ "five_hour": make_window(json!(100.0), &reset.to_rfc3339()) }),
+                UsageObservationKind::RejectedWindows(vec!["five_hour".into()]),
+                t1,
+            )
+            .await
+            .unwrap();
+        let after_429 = store.get_by_id(account.id).await.unwrap();
+        assert_eq!(after_429.usage_data["five_hour"]["utilization"], json!(100.0));
+        let track_after_429 = read_window_track(&after_429.usage_data, "five_hour").unwrap();
+        assert_eq!(track_after_429.last_observed_at, t1);
+        assert_eq!(track_after_429.last_used_pct, 100.0);
+        assert!(track_after_429.anchor.is_none());
+
+        // 延迟 60 秒后入库的旧预热读数（冻结时刻 t0 + 1m < t1，值 10%）：不得覆写 100% 或伪造锚点。
+        let stale_prime_t = t0 + ChronoDuration::minutes(1);
+        svc_b
+            .update_passive_usage_observed_at(
+                account.id,
+                json!({ "five_hour": make_window(json!(10.0), &reset.to_rfc3339()) }),
+                UsageObservationKind::Allowed,
+                stale_prime_t,
+            )
+            .await
+            .unwrap();
+        let after_stale = store.get_by_id(account.id).await.unwrap();
+        assert_eq!(after_stale.usage_data["five_hour"]["utilization"], json!(100.0));
+        assert!(
+            read_window_track(&after_stale.usage_data, "five_hour")
+                .unwrap()
+                .anchor
+                .is_none()
+        );
+        assert_eq!(after_stale.usage_fetched_at, after_429.usage_fetched_at);
+
+        // 验证存量 CC 账号升级首拍仅收到 5h 响应头时，7d 仍保留原历史观测时刻而非借用 5h 新时刻（P1-3）。
+        let mut legacy = test_account_with_usage(json!({
+            "five_hour": make_window(json!(20.0), &reset.to_rfc3339()),
+            "seven_day": make_window(json!(30.0), &(Utc::now() + ChronoDuration::days(4)).to_rfc3339()),
+        }));
+        legacy.email = "legacy-cc@example.invalid".into();
+        legacy.device_id = "d".repeat(64);
+        store.create(&mut legacy).await.unwrap();
+        let legacy_t = Utc::now() - ChronoDuration::hours(2);
+        sqlx::query("UPDATE accounts SET usage_data=$1, usage_fetched_at=$2 WHERE id=$3")
+            .bind(legacy.usage_data.to_string())
+            .bind(legacy_t.to_rfc3339())
+            .bind(legacy.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let partial_t = legacy_t + ChronoDuration::hours(1);
+        svc_a
+            .update_passive_usage_observed_at(
+                legacy.id,
+                json!({ "five_hour": make_window(json!(25.0), &reset.to_rfc3339()) }),
+                UsageObservationKind::Allowed,
+                partial_t,
+            )
+            .await
+            .unwrap();
+        let after_partial = store.get_by_id(legacy.id).await.unwrap();
+        let seven_day_track = read_window_track(&after_partial.usage_data, "seven_day")
+            .expect("升级首拍必须为未更新的 7d 窗口固化原观测时刻");
+        assert_eq!(
+            seven_day_track.last_observed_at.timestamp(),
+            legacy_t.timestamp()
+        );
+        assert_eq!(
+            read_window_track(&after_partial.usage_data, "five_hour")
+                .unwrap()
+                .last_observed_at,
+            partial_t
+        );
+
+        // 验证升级首拍收到早于历史 usage_fetched_at 的乱序旧观测（T0 < T1）：
+        // 不得覆盖 5h 较新读数，也不得将 7d 观测时刻倒退为 T0 - 1ms。
+        let stale_first_t = legacy_t - ChronoDuration::minutes(10);
+        let mut legacy_stale = test_account_with_usage(json!({
+            "five_hour": make_window(json!(60.0), &reset.to_rfc3339()),
+            "seven_day": make_window(json!(30.0), &(Utc::now() + ChronoDuration::days(4)).to_rfc3339()),
+        }));
+        legacy_stale.email = "legacy-stale-cc@example.invalid".into();
+        legacy_stale.device_id = "f".repeat(64);
+        store.create(&mut legacy_stale).await.unwrap();
+        sqlx::query("UPDATE accounts SET usage_data=$1, usage_fetched_at=$2 WHERE id=$3")
+            .bind(legacy_stale.usage_data.to_string())
+            .bind(legacy_t.to_rfc3339())
+            .bind(legacy_stale.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        svc_a
+            .update_passive_usage_observed_at(
+                legacy_stale.id,
+                json!({ "five_hour": make_window(json!(10.0), &reset.to_rfc3339()) }),
+                UsageObservationKind::Allowed,
+                stale_first_t,
+            )
+            .await
+            .unwrap();
+        let after_stale_first = store.get_by_id(legacy_stale.id).await.unwrap();
+        assert_eq!(
+            after_stale_first.usage_data["five_hour"]["utilization"],
+            json!(60.0),
+            "乱序升级首拍不得覆盖已有较新官方读数"
+        );
+        assert!(
+            read_window_track(&after_stale_first.usage_data, "five_hour")
+                .unwrap()
+                .anchor
+                .is_none()
+        );
+        assert_eq!(
+            read_window_track(&after_stale_first.usage_data, "seven_day")
+                .unwrap()
+                .last_observed_at
+                .timestamp(),
+            legacy_t.timestamp()
+        );
+
+        // 双实例从干净无锚点状态并发竞争：先做确定性交错 CAS 冲突断言，再运行并发 Barrier 竞态。
+        let mut clean = test_account_with_usage(json!({}));
+        clean.email = "clean-cc@example.invalid".into();
+        clean.device_id = "e".repeat(64);
+        store.create(&mut clean).await.unwrap();
+        let t2 = Utc::now() - ChronoDuration::minutes(10);
+        svc_a
+            .update_passive_usage_observed_at(
+                clean.id,
+                json!({ "five_hour": make_window(json!(12.0), &reset.to_rfc3339()) }),
+                UsageObservationKind::Allowed,
+                t2,
+            )
+            .await
+            .unwrap();
+        let before_race = store.get_by_id(clean.id).await.unwrap();
+        assert!(
+            read_window_track(&before_race.usage_data, "five_hour")
+                .unwrap()
+                .anchor
+                .is_none(),
+            "并发竞态前不得存在已有自动锚点"
+        );
+        // 确定性交错：A 与 B 读到同一旧原文快照，B 先提交手动重锚，A 拿旧原文直接 CAS 必须失败，
+        // 随后 A 经重读合并成功提交更新且完整保留 B 的手动锚点。
+        let stale_snap = store.get_usage_snapshot(clean.id).await.unwrap();
+        svc_b
+            .reanchor_usage_window(clean.id, "five_hour")
+            .await
+            .unwrap();
+        let t_mid = t2 + ChronoDuration::minutes(1);
+        let stale_merged = merge_usage_observation_with_fetched_at(
+            stale_snap.usage_data,
+            json!({ "five_hour": make_window(json!(15.0), &reset.to_rfc3339()) }),
+            UsageObservationKind::Allowed,
+            t_mid,
+            stale_snap.usage_fetched_at,
+        );
+        let stale_cas = store
+            .compare_and_swap_usage(
+                clean.id,
+                &stale_snap.raw_usage_data,
+                &stale_merged.to_string(),
+                Some(t_mid),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!stale_cas, "旧快照原文 CAS 必须冲突失败而不得覆盖手动重锚");
+        svc_a
+            .update_passive_usage_observed_at(
+                clean.id,
+                json!({ "five_hour": make_window(json!(15.0), &reset.to_rfc3339()) }),
+                UsageObservationKind::Allowed,
+                t_mid,
+            )
+            .await
+            .unwrap();
+        let after_retry = store.get_by_id(clean.id).await.unwrap();
+        assert_eq!(
+            read_window_track(&after_retry.usage_data, "five_hour")
+                .unwrap()
+                .anchor
+                .unwrap()
+                .reason,
+            "manual"
+        );
+        assert_eq!(after_retry.usage_data["five_hour"]["utilization"], json!(15.0));
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let t3 = t2 + ChronoDuration::minutes(2);
+        let reanchor_handle = {
+            let svc_b = svc_b.clone();
+            let barrier = barrier.clone();
+            let id = clean.id;
+            tokio::spawn(async move {
+                barrier.wait().await;
+                svc_b.reanchor_usage_window(id, "five_hour").await
+            })
+        };
+        let passive_handle = {
+            let svc_a = svc_a.clone();
+            let barrier = barrier.clone();
+            let id = clean.id;
+            let reset_str = reset.to_rfc3339();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                svc_a
+                    .update_passive_usage_observed_at(
+                        id,
+                        json!({ "five_hour": make_window(json!(18.0), &reset_str) }),
+                        UsageObservationKind::Allowed,
+                        t3,
+                    )
+                    .await
+            })
+        };
+        reanchor_handle.await.unwrap().unwrap();
+        passive_handle.await.unwrap().unwrap();
+        let final_acc = store.get_by_id(clean.id).await.unwrap();
+        let final_track = read_window_track(&final_acc.usage_data, "five_hour").unwrap();
+        let final_anchor = final_track
+            .anchor
+            .expect("双实例并发 CAS 不得丢失手动重锚");
+        assert_eq!(final_anchor.reason, "manual");
+        assert_eq!(final_acc.usage_data["five_hour"]["utilization"], json!(18.0));
+        assert_eq!(final_track.last_observed_at, t3);
+
+        // 单独验证手动重锚不推进 usage_fetched_at。
+        let before_manual = final_acc.usage_fetched_at;
+        svc_b
+            .reanchor_usage_window(clean.id, "five_hour")
+            .await
+            .unwrap();
+        let after_manual = store.get_by_id(clean.id).await.unwrap();
+        assert_eq!(after_manual.usage_fetched_at, before_manual);
+    }
+
+    #[tokio::test]
+    async fn agy_reanchor_enforces_ready_credential_phase_and_preserves_fetched_at() {
+        let (store, _, svc) = setup_account_service_with_settings().await;
+        let now = Utc::now();
+        let obs = now - ChronoDuration::minutes(15);
+        let reset = now + ChronoDuration::days(4);
+        let mut account = test_account_with_usage(json!({
+            "platform": "antigravity",
+            "platform_quota": {
+                "checked_at_ms": obs.timestamp_millis(),
+                "status": "ok",
+                "groups": {
+                    "observed_at_ms": obs.timestamp_millis(),
+                    "items": [{
+                        "name": "Gemini Models",
+                        "windows": [{
+                            "id": "gemini-weekly",
+                            "period": "weekly",
+                            "remaining_fraction": 0.916,
+                            "reset_at": reset.to_rfc3339()
+                        }]
+                    }]
+                }
+            }
+        }));
+        account.platform = "antigravity".into();
+        account.auth_type = AccountAuthType::Oauth;
+        account.device_id = "a".repeat(64);
+        store.create(&mut account).await.unwrap();
+
+        let fixed_fetched = "2026-01-01T00:00:00Z";
+        sqlx::query("UPDATE accounts SET usage_fetched_at=$1 WHERE id=$2")
+            .bind(fixed_fetched)
+            .bind(account.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        // 凭据进入 refresh_pending 阶段时，手动重锚必须被拒绝，杜绝与候选快照提交竞态覆盖。
+        sqlx::query("UPDATE account_credential_states SET phase='refresh_pending' WHERE account_id=$1")
+            .bind(account.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            svc.reanchor_usage_window(account.id, "gemini-weekly").await,
+            Err(AppError::ServiceUnavailable(_))
+        ));
+
+        // 恢复 ready 后，模拟双网关交错写入（P1-1）：
+        // 网关 A 先经单次查询读出旧快照与原文，期间网关 B 提交手动重锚，A 用旧原文执行 CAS 必须失败且不得覆盖锚点。
+        sqlx::query("UPDATE account_credential_states SET phase='ready' WHERE account_id=$1")
+            .bind(account.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let (stale_account, stale_raw) = store.get_by_id_with_raw_usage(account.id).await.unwrap();
+        svc.reanchor_usage_window(account.id, "gemini-weekly")
+            .await
+            .unwrap();
+        let stale_cas_applied = store
+            .compare_and_swap_usage(
+                account.id,
+                &stale_raw,
+                &stale_account.usage_data.to_string(),
+                Some(Utc::now()),
+                Some(1),
+            )
+            .await
+            .unwrap();
+        assert!(!stale_cas_applied, "交错写入后旧快照原文 CAS 必须拒绝覆盖手动锚点");
+
+        let saved = store.get_by_id(account.id).await.unwrap();
+        assert_eq!(
+            saved.usage_fetched_at.map(|dt| dt.to_rfc3339()),
+            Some("2026-01-01T00:00:00+00:00".into())
+        );
+        let track = read_window_track(&saved.usage_data, "gemini-weekly").unwrap();
+        let anchor = track.anchor.unwrap();
+        assert_eq!(anchor.reason, "manual");
+        assert_eq!(anchor.started_at.timestamp_millis(), obs.timestamp_millis());
+        assert!((anchor.base_used_pct - 8.4).abs() < 1e-6);
     }
 
     #[test]

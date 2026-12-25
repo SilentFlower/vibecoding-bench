@@ -207,6 +207,7 @@ pub fn build_router(
         )
         .route("/admin/accounts/:id/test", post(test_account))
         .route("/admin/accounts/:id/usage", post(refresh_usage))
+        .route("/admin/accounts/:id/usage-anchor", post(reanchor_usage_window))
         .route("/admin/accounts/:id/scheduling", get(account_scheduling))
         .route(
             "/admin/accounts/:id/native-preparation",
@@ -1489,6 +1490,8 @@ async fn get_account(
         value["agy_group_request_usage"] = json!(usage.get(&id));
         let counts = account_binding_counts(&state.account_svc, &[id]).await;
         append_agy_account_metrics(&state.account_svc, &account, counts.as_ref(), &mut value).await;
+    } else if account.is_claude_code() {
+        value["request_usage"] = cc_account_request_usage(&state, &account).await;
     }
     value["work_control"] =
         serde_json::to_value(state.account_svc.work_controls.snapshot(id).await?)
@@ -2650,6 +2653,49 @@ async fn test_account(
     }
 }
 
+#[derive(Deserialize)]
+struct ReanchorUsageWindowRequest {
+    window: String,
+}
+
+/// 读取单个 CC 账号的网关请求窗口统计；数据库异常时记录日志并返回空值而不阻断管理页。
+/// @param state 网关应用状态。
+/// @param account 目标 CC 账号。
+/// @return 序列化后的 `RequestUsage` 或 `Value::Null`。
+async fn cc_account_request_usage(state: &AppState, account: &Account) -> Value {
+    match state
+        .gateway_svc
+        .request_usage(std::slice::from_ref(account))
+        .await
+    {
+        Ok(stats) => stats
+            .get(&account.id)
+            .and_then(|item| serde_json::to_value(item).ok())
+            .unwrap_or(Value::Null),
+        Err(error) => {
+            warn!("账号用量统计读取失败: {}", error);
+            Value::Null
+        }
+    }
+}
+
+/// 手动为账号的指定有效官方额度周期写入重新起算锚点（不删账本，不推进上次刷新时间）。
+/// @param state 网关应用状态。
+/// @param id 账号 ID。
+/// @param req 目标规范窗口标识。
+/// @return 更新后的 `usage_data` JSON。
+async fn reanchor_usage_window(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<ReanchorUsageWindowRequest>,
+) -> Result<Json<Value>, AppError> {
+    let usage = state
+        .account_svc
+        .reanchor_usage_window(id, &req.window)
+        .await?;
+    Ok(Json(json!({ "status": "ok", "usage": usage })))
+}
+
 async fn refresh_usage(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -3110,6 +3156,8 @@ async fn account_scheduling(
     if account.is_antigravity() {
         let usage = agy_account_group_usage(&state, std::slice::from_ref(&account)).await;
         value["agy_group_request_usage"] = json!(usage.get(&id));
+    } else if account.is_claude_code() {
+        value["request_usage"] = cc_account_request_usage(&state, &account).await;
     }
     Ok(Json(value))
 }
@@ -4944,6 +4992,195 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(listed["data"][0]["agy_group_request_usage"].is_null());
         assert_eq!(listed["data"][0]["v3_scheduling"]["bound_sessions"], 1);
+    }
+
+    /// 端到端验证 POST /admin/accounts/:id/usage-anchor 校验边界，以及列表/详情/调度三处 GET 对 CC 与 AGY 均返回重锚统计。@return 无。
+    #[tokio::test]
+    async fn usage_anchor_endpoint_and_three_get_routes_expose_cc_and_agy_anchors() {
+        let (app, gateway, _, pool, _) = test_router_with_scheduling(true).await;
+
+        // 1. 创建 CC 账号与 AGY 账号。
+        let (status, cc_created) = account_admin_json(
+            &app,
+            Method::POST,
+            "/admin/accounts",
+            json!({"email":"cc-anchor@example.invalid","setup_token":"synthetic"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let cc_id = cc_created["id"].as_i64().unwrap();
+
+        let (status, agy_created) = account_admin_json(
+            &app,
+            Method::POST,
+            "/admin/accounts",
+            json!({"email":"agy-anchor@example.invalid","setup_token":"synthetic"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let agy_id = agy_created["id"].as_i64().unwrap();
+        sqlx::query("UPDATE accounts SET platform='antigravity',auth_type='oauth' WHERE id=$1")
+            .bind(agy_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO account_credential_states(account_id,generation,phase,updated_at_ms) VALUES($1,1,'ready',0)")
+            .bind(agy_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let obs = now - ChronoDuration::minutes(10);
+        let week_reset = now + ChronoDuration::days(4);
+        let cc_usage = json!({
+            "seven_day": {
+                "utilization": 8.4,
+                "resets_at": week_reset.to_rfc3339()
+            },
+            "five_hour": {
+                "utilization": 10.0,
+                "resets_at": (now - ChronoDuration::minutes(5)).to_rfc3339()
+            }
+        });
+        let fixed_fetched = obs.to_rfc3339();
+        sqlx::query("UPDATE accounts SET usage_data=$1, usage_fetched_at=$2 WHERE id=$3")
+            .bind(cc_usage.to_string())
+            .bind(&fixed_fetched)
+            .bind(cc_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let agy_usage = json!({
+            "platform": "antigravity",
+            "platform_quota": {
+                "checked_at_ms": obs.timestamp_millis(),
+                "status": "ok",
+                "groups": {
+                    "observed_at_ms": obs.timestamp_millis(),
+                    "items": [
+                        {
+                            "name": "Gemini Models",
+                            "windows": [
+                                {"id": "gemini-weekly", "period": "weekly", "remaining_fraction": 0.916, "reset_at": week_reset.to_rfc3339()},
+                                {"id": "gemini-5h", "period": "5h", "reset_at": (now + ChronoDuration::hours(2)).to_rfc3339()}
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        sqlx::query("UPDATE accounts SET usage_data=$1, usage_fetched_at=$2 WHERE id=$3")
+            .bind(agy_usage.to_string())
+            .bind(&fixed_fetched)
+            .bind(agy_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 写入重置前的历史账本，验证重锚不删除记录且立即排除旧费用。
+        for (aid, model) in [(cc_id, "claude-sonnet-5"), (agy_id, "gemini-4-neon")] {
+            gateway
+                .usage_store()
+                .record(&UsageRecord {
+                    record_id: format!("pre-reset-{aid}"),
+                    account_id: aid,
+                    started_at: now - ChronoDuration::days(2),
+                    model: model.into(),
+                    usage: MessageUsage {
+                        input_tokens: 1000,
+                        ..MessageUsage::default()
+                    },
+                    cost_usd: Some(500.0),
+                    partial: false,
+                })
+                .await
+                .unwrap();
+        }
+
+        // 2. 校验错误边界：无效窗口 / 平台不匹配 / 过期窗口 / 缺占用率 / 不存在账号。
+        assert_eq!(
+            account_admin_json(&app, Method::POST, "/admin/accounts/999999/usage-anchor", json!({"window":"seven_day"})).await.0,
+            StatusCode::NOT_FOUND
+        );
+        for (aid, win) in [
+            (cc_id, "invalid"),
+            (cc_id, "gemini-weekly"),
+            (cc_id, "five_hour"), // 已过期
+            (agy_id, "seven_day"),
+            (agy_id, "gemini-5h"), // 缺 remaining_fraction 与 remaining_amount
+        ] {
+            let (code, _) = account_admin_json(
+                &app,
+                Method::POST,
+                &format!("/admin/accounts/{aid}/usage-anchor"),
+                json!({"window": win}),
+            )
+            .await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "aid={aid}, win={win}");
+        }
+
+        // 3. 合法重锚 + 重复调用幂等。
+        for _ in 0..2 {
+            let (code, body) = account_admin_json(
+                &app,
+                Method::POST,
+                &format!("/admin/accounts/{cc_id}/usage-anchor"),
+                json!({"window": "seven_day"}),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(body["status"], "ok");
+
+            let (code, body) = account_admin_json(
+                &app,
+                Method::POST,
+                &format!("/admin/accounts/{agy_id}/usage-anchor"),
+                json!({"window": "gemini-weekly"}),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(body["status"], "ok");
+        }
+
+        // 原始账本零删除。
+        let record_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_records")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(record_count, 2);
+
+        // 4. 校验三处 GET 接口均返回 CC request_usage 与 AGY agy_group_request_usage 锚点字段。
+        let (s1, cc_list) = account_admin_json(&app, Method::GET, "/admin/accounts?platform=claude_code", Value::Null).await;
+        let (s2, cc_detail) = account_admin_json(&app, Method::GET, &format!("/admin/accounts/{cc_id}"), Value::Null).await;
+        let (s3, cc_sched) = account_admin_json(&app, Method::GET, &format!("/admin/accounts/{cc_id}/scheduling"), Value::Null).await;
+        assert_eq!((s1, s2, s3), (StatusCode::OK, StatusCode::OK, StatusCode::OK));
+        for view in [&cc_list["data"][0], &cc_detail, &cc_sched] {
+            let w = &view["request_usage"]["seven_day"];
+            assert_eq!(w["basis"], "quota");
+            assert_eq!(w["requests"], 0);
+            assert_eq!(w["cost_usd"], 0.0);
+            assert!(w["estimated_total_cost_usd"].is_null());
+            assert_eq!(w["anchor_reason"], "manual");
+            assert!(w["anchor_started_at"].is_string());
+            assert!((w["anchor_base_used_pct"].as_f64().unwrap() - 8.4).abs() < 1e-6);
+        }
+
+        let (s4, agy_list) = account_admin_json(&app, Method::GET, "/admin/accounts?platform=antigravity", Value::Null).await;
+        let (s5, agy_detail) = account_admin_json(&app, Method::GET, &format!("/admin/accounts/{agy_id}"), Value::Null).await;
+        let (s6, agy_sched) = account_admin_json(&app, Method::GET, &format!("/admin/accounts/{agy_id}/scheduling"), Value::Null).await;
+        assert_eq!((s4, s5, s6), (StatusCode::OK, StatusCode::OK, StatusCode::OK));
+        for view in [&agy_list["data"][0], &agy_detail, &agy_sched] {
+            let w = &view["agy_group_request_usage"]["gemini"]["seven_day"];
+            assert_eq!(w["basis"], "quota");
+            assert_eq!(w["requests"], 0);
+            assert_eq!(w["cost_usd"], 0.0);
+            assert!(w["estimated_total_cost_usd"].is_null());
+            assert_eq!(w["anchor_reason"], "manual");
+            assert!(w["anchor_started_at"].is_string());
+            assert!((w["anchor_base_used_pct"].as_f64().unwrap() - 8.4).abs() < 1e-6);
+        }
     }
 
     /// 旧 AGY 值经统一动作读回，两账号各自保存，位置更新只写入同一个持久字段。@return 无。

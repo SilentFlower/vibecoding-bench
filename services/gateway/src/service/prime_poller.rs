@@ -74,7 +74,7 @@ struct PrimeOutcome {
     success: bool,
     error_message: String,
     duration_ms: i64,
-    passive_usage: Option<serde_json::Value>,
+    passive_usage: Option<(serde_json::Value, DateTime<Utc>)>,
     usage_observation_kind: UsageObservationKind,
     /// 上游 HTTP 状态码,None 表示请求没到达上游(如 token 解析失败、序列化失败)。
     /// 用于后续按状态码做 401/429/403 处理。
@@ -298,7 +298,7 @@ impl PrimePollerService {
             // - 429: 调用 handle_rate_limit,按账号类型/用量设置冷却窗口。
             // - 403: 若未处于 429 冷却期则永久停用,避免坏账号继续被真实流量选中。
             if let Some(code) = outcome.status {
-                let rate_limit_usage = outcome.passive_usage.as_ref().map(|usage| {
+                let rate_limit_usage = outcome.passive_usage.as_ref().map(|(usage, _)| {
                     outcome
                         .usage_observation_kind
                         .rejected_usage(usage)
@@ -314,7 +314,9 @@ impl PrimePollerService {
             }
 
             // 成功和 429 都只使用响应头被动采集；普通错误不更新窗口。
-            if let (Some(status), Some(usage)) = (outcome.status, outcome.passive_usage) {
+            if let (Some(status), Some((usage, observed_at))) =
+                (outcome.status, outcome.passive_usage)
+            {
                 let kind = if status == 429 {
                     Some(outcome.usage_observation_kind)
                 } else if (200..300).contains(&status) {
@@ -325,7 +327,7 @@ impl PrimePollerService {
                 if let Some(kind) = kind {
                     if let Err(e) = self
                         .account_svc
-                        .update_passive_usage(account.id, usage, kind)
+                        .update_passive_usage_observed_at(account.id, usage, kind, observed_at)
                         .await
                     {
                         warn!(
@@ -619,7 +621,7 @@ impl PrimePollerService {
         }
 
         let status_code = resp.status().as_u16();
-        let passive_usage = extract_passive_usage(resp.headers());
+        let passive_usage = extract_passive_usage(resp.headers()).map(|usage| (usage, Utc::now()));
         let usage_observation_kind = if status_code == 429 {
             UsageObservationKind::RejectedWindows(extract_rejected_passive_usage_windows(
                 resp.headers(),

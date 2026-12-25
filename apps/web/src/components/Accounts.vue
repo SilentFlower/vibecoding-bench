@@ -2,7 +2,7 @@
 import { ref, reactive, computed, onMounted, onUnmounted, watch, nextTick } from 'vue';
 import { useMediaQuery, useSessionStorage } from '@vueuse/core';
 import { ApiError } from '../api';
-import { Pencil, RefreshCw, Activity, ArrowRight, Trash2, Globe, Box, Clock, ChevronRight, KeyRound, Plus, Check, AlertCircle, Search, Users } from '@/components/ui/icon';
+import { Pencil, RefreshCw, RotateCcw, Activity, ArrowRight, Trash2, Globe, Box, Clock, ChevronRight, KeyRound, Plus, Check, AlertCircle, Search, Users } from '@/components/ui/icon';
 import { NumberInput, ChoiceSelect, SearchInput, InfoTooltip, Pagination } from '@/components/ui/controls';
 import { useRoute } from 'vue-router';
 import ProxyPicker from './ProxyPicker.vue';
@@ -10,7 +10,7 @@ import ExecutionNodeBadge from './runtime/ExecutionNodeBadge.vue';
 import { tuiV2UnavailableLabel } from './runtime/environmentLabels';
 import PlatformBadge from './PlatformBadge.vue';
 import { nodeApi, type AccountNodeAssignment, type AccountNodeSummary } from './runtime/nodeApi';
-import { api, type ProxyRoute, type Account, type AccountPromptPlacement, type AgyProgressPrompt, type AgyKernelIdentity, type AgyKernelPreset, type AgyKernelView, type RequestBackend, type OAuthExchangeResult, type UsageWindow, type RuntimeEnvironmentSummary, type OverallWorkStatus } from '../api';
+import { api, type ProxyRoute, type Account, type AccountPromptPlacement, type AgyProgressPrompt, type AgyKernelIdentity, type AgyKernelPreset, type AgyKernelView, type RequestBackend, type OAuthExchangeResult, type UsageWindow, type UsageAnchorWindowKey, type RuntimeEnvironmentSummary, type OverallWorkStatus } from '../api';
 import AgyAccountUsage from './AgyAccountUsage.vue';
 import UsageWindowStats from './UsageWindowStats.vue';
 import SchedulingDetails from './SchedulingDetails.vue';
@@ -616,6 +616,7 @@ let accountAlive = true;
 onUnmounted(() => { accountAlive = false; for (const controller of testRequests.values()) controller.abort(); testRequests.clear(); });
 const refreshingUsage = reactive(new Set<number>());
 const usageRefreshErrors = reactive(new Map<number, string>());
+const reanchoringUsage = reactive(new Map<number, UsageAnchorWindowKey>());
 // 主题设置的预览画板以 ?theme-preview=1 嵌入首页，只读展示，不自动读取反重力上游额度；手动刷新不受影响。
 let refreshUsageOnListEntry = route.query['theme-preview'] !== '1';
 type UsageWindowKey = 'five_hour' | 'seven_day' | 'seven_day_sonnet' | 'seven_day_fable';
@@ -1278,6 +1279,44 @@ async function refreshUsage(id: number, automatic = false): Promise<boolean> {
     refreshingUsage.delete(id);
   }
   return false;
+}
+
+/** 判断 CC 窗口是否处于可手动重新起算的有效官方周期。@param account 目标账号。@param key 窗口键。@return 有效官方周期且有合法占用率时为真。 */
+function canReanchorCcWindow(account: Account, key: UsageWindowKey): boolean {
+  if (key !== 'five_hour' && key !== 'seven_day') return false;
+  const stats = account.request_usage?.[key];
+  const win = usageWindow(account.usage_data, key);
+  return Boolean(
+    stats?.basis === 'quota'
+    && Date.parse(stats.ends_at) > Date.now()
+    && typeof win?.utilization === 'number'
+    && Number.isFinite(win.utilization)
+    && win.utilization >= 0,
+  );
+}
+
+/** 手动重新锚定指定账号窗口的统计起点（不删除历史账本）并同步回读最新统计。@param accountId 账号 ID。@param window 规范窗口键。@return 完成。 */
+async function reanchorUsageWindow(accountId: number, window: UsageAnchorWindowKey): Promise<void> {
+  if (reanchoringUsage.has(accountId)) return;
+  reanchoringUsage.set(accountId, window);
+  try {
+    const res = await api.reanchorUsageWindow(accountId, window);
+    if (!accountAlive) return;
+    if (res.status !== 'ok') {
+      throw new Error(res.message || '重新起算失败');
+    }
+    await load();
+    // 详情工作区直达跨分页账号时，在列表回读后单独补拉最新快照以刷新弹窗视图。
+    if (accountAlive && detailAccountId.value === accountId && !accounts.value.some(item => item.id === accountId)) {
+      const refreshed = await api.accountById(accountId).catch(() => null);
+      if (accountAlive && refreshed) accounts.value.push(refreshed);
+    }
+    if (accountAlive) toast('已从当前快照重新起算本周期统计', 'success');
+  } catch (e: unknown) {
+    if (accountAlive) toast((e as Error).message || '重新起算失败', 'error');
+  } finally {
+    reanchoringUsage.delete(accountId);
+  }
 }
 
 /** 首次进入列表后逐个读取当前页的反重力额度。@param rows 首次加载的账号。@return 批次结束。 */
@@ -2001,7 +2040,8 @@ async function copyText(text: string, event?: MouseEvent) {
           </EntityBlock>
 
           <AgyAccountUsage v-if="a.platform === 'antigravity'" :account="a" :refreshing="refreshingUsage.has(a.id)"
-            :refresh-error="usageRefreshErrors.get(a.id)" />
+            :refresh-error="usageRefreshErrors.get(a.id)" :reanchoring-window="reanchoringUsage.get(a.id)"
+            @reanchor="window => reanchorUsageWindow(a.id, window)" />
           <section v-if="a.platform !== 'antigravity'" class="account-usage-windows">
             <header><span>用量</span><small>{{ a.usage_fetched_at ? new Date(a.usage_fetched_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) + ' 更新' : '未刷新' }}</small><button type="button" @click="refreshUsage(a.id)" :disabled="refreshingUsage.has(a.id)" aria-label="刷新用量"><RefreshCw :size="14" />刷新</button></header>
             <p v-if="a.request_usage" class="usage-record-start">网关记录始于 {{ new Date(a.request_usage.recorded_since).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' }) }}</p>
@@ -2009,7 +2049,13 @@ async function copyText(text: string, event?: MouseEvent) {
               <UsageWindowStats v-if="window.key !== 'seven_day_fable'" :stats="a.request_usage?.[window.key]" :label="window.key === 'five_hour' ? '5h' : '7d'" />
               <div class="usage-window-label"><span>{{ window.label }}<template v-if="window.key !== 'seven_day_fable'"> · {{ a[window.key === 'five_hour' ? 'five_hour_usage_limit_percent' : 'seven_day_usage_limit_percent'] > 0 ? '上限 ' + a[window.key === 'five_hour' ? 'five_hour_usage_limit_percent' : 'seven_day_usage_limit_percent'] + '%' : '未限制' }}</template></span><strong>{{ window.key === 'five_hour' ? fiveHourLabel(a.usage_data, usagePercentLabel(usageWindow(a.usage_data, window.key))) : usagePercentLabel(usageWindow(a.usage_data, window.key)) }}</strong></div>
               <div class="usage-window-bar"><i :data-tone="usageBarTone(effectiveUtil(usageWindow(a.usage_data, window.key)))" :style="{ width: Math.min(effectiveUtil(usageWindow(a.usage_data, window.key)), 100) + '%' }" /></div>
-              <div v-if="hasFutureReset(usageWindow(a.usage_data, window.key))" class="usage-window-reset"><span>{{ formatTimeLeft(usageWindow(a.usage_data, window.key)?.resets_at) }} 后重置</span><span>{{ new Date(usageWindow(a.usage_data, window.key)!.resets_at!).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) }}</span></div>
+              <div v-if="hasFutureReset(usageWindow(a.usage_data, window.key)) || canReanchorCcWindow(a, window.key)" class="usage-window-reset">
+                <span v-if="hasFutureReset(usageWindow(a.usage_data, window.key))">{{ formatTimeLeft(usageWindow(a.usage_data, window.key)?.resets_at) }} 后重置</span>
+                <span class="usage-window-reset-meta">
+                  <span v-if="hasFutureReset(usageWindow(a.usage_data, window.key))">{{ new Date(usageWindow(a.usage_data, window.key)!.resets_at!).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) }}</span>
+                  <button v-if="canReanchorCcWindow(a, window.key)" type="button" class="usage-reanchor-btn" :disabled="reanchoringUsage.has(a.id)" title="官方中途重置过额度？点此从当前快照重新起算本周期统计（不删除历史记录）" @click="reanchorUsageWindow(a.id, window.key as UsageAnchorWindowKey)"><RotateCcw :size="12" />{{ reanchoringUsage.get(a.id) === window.key ? '处理中' : '重新起算' }}</button>
+                </span>
+              </div>
             </div>
           </section>
           <div v-if="!a.platform || a.platform === 'claude_code' || a.platform === 'antigravity'" class="account-live-metrics">
@@ -2066,10 +2112,11 @@ async function copyText(text: string, event?: MouseEvent) {
         </div>
         <ExecutionNodeBadge :node="accountNode(detailAccount)" :status="nodeStatus(detailAccount)" :attention="nodeAttention(detailAccount)" /></div>
         <section v-if="detailAccount.platform !== 'antigravity'" class="account-usage-windows"><header><span>用量</span><small>{{ detailAccount.usage_fetched_at ? new Date(detailAccount.usage_fetched_at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}) + ' 更新' : '未刷新' }}</small></header>
-          <div v-for="window in usageWindows" :key="window.key" class="account-usage-window"><UsageWindowStats v-if="window.key!=='seven_day_fable'" :stats="detailAccount.request_usage?.[window.key]" :label="window.key==='five_hour'?'5h':'7d'" /><div class="usage-window-label"><span>{{ window.label }}</span><strong>{{ usagePercentLabel(usageWindow(detailAccount.usage_data,window.key)) }}</strong></div><div class="usage-window-bar"><i :data-tone="usageBarTone(effectiveUtil(usageWindow(detailAccount.usage_data,window.key)))" :style="{width:Math.min(100,effectiveUtil(usageWindow(detailAccount.usage_data,window.key)))+'%'}" /></div><p v-if="hasFutureReset(usageWindow(detailAccount.usage_data,window.key))" class="usage-window-reset">{{ formatTimeLeft(usageWindow(detailAccount.usage_data,window.key)?.resets_at) }} 后重置</p></div>
+          <div v-for="window in usageWindows" :key="window.key" class="account-usage-window"><UsageWindowStats v-if="window.key!=='seven_day_fable'" :stats="detailAccount.request_usage?.[window.key]" :label="window.key==='five_hour'?'5h':'7d'" /><div class="usage-window-label"><span>{{ window.label }}</span><strong>{{ usagePercentLabel(usageWindow(detailAccount.usage_data,window.key)) }}</strong></div><div class="usage-window-bar"><i :data-tone="usageBarTone(effectiveUtil(usageWindow(detailAccount.usage_data,window.key)))" :style="{width:Math.min(100,effectiveUtil(usageWindow(detailAccount.usage_data,window.key)))+'%'}" /></div><div v-if="hasFutureReset(usageWindow(detailAccount.usage_data,window.key)) || canReanchorCcWindow(detailAccount, window.key)" class="usage-window-reset"><span v-if="hasFutureReset(usageWindow(detailAccount.usage_data,window.key))">{{ formatTimeLeft(usageWindow(detailAccount.usage_data,window.key)?.resets_at) }} 后重置</span><button v-if="canReanchorCcWindow(detailAccount, window.key)" type="button" class="usage-reanchor-btn" :disabled="reanchoringUsage.has(detailAccount.id)" title="官方中途重置过额度？点此从当前快照重新起算本周期统计（不删除历史记录）" @click="reanchorUsageWindow(detailAccount.id, window.key as UsageAnchorWindowKey)"><RotateCcw :size="12" />{{ reanchoringUsage.get(detailAccount.id) === window.key ? '处理中' : '重新起算' }}</button></div></div>
         </section>
         <template v-if="detailAccount.platform === 'antigravity'">
-          <AgyAccountUsage :account="detailAccount" expanded />
+          <AgyAccountUsage :account="detailAccount" expanded :reanchoring-window="reanchoringUsage.get(detailAccount.id)"
+            @reanchor="window => detailAccount && reanchorUsageWindow(detailAccount.id, window)" />
           <EntityBlock class="account-capabilities">
             <header><h3>平台能力</h3><Badge :variant="detailAccount.credential_state?.phase !== 'ready' ? 'warning' : 'success'" :class="{'is-warning':detailAccount.credential_state?.phase !== 'ready'}">{{ agyPhaseLabel(detailAccount) }}</Badge></header>
             <p v-if="agyFirstFailure(detailAccount)" class="account-note">首次失败阶段 {{ agyFirstFailure(detailAccount) }}</p>

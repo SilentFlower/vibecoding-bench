@@ -37,4 +37,10 @@ pub struct WindowUsage {
     pub basis: &'static str,
     pub coverage_complete: bool,
     pub estimated_total_cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor_started_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor_base_used_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor_reason: Option<String>,
 }

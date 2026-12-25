@@ -3,6 +3,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::model::window_anchor::find_agy_group_window_in_groups;
+
 /// 账号为 V2 新会话选择的原版 Claude Code。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TuiCliVersion {
@@ -408,7 +410,7 @@ impl AgyGroupWindowReading {
             .or_else(|| (self.remaining_amount == Some(0)).then_some(0.0))
     }
 
-    fn from_value(window: &Value) -> Self {
+    pub(crate) fn from_value(window: &Value) -> Self {
         let parsed_reset = window["reset_at"]
             .as_str()
             .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
@@ -483,37 +485,9 @@ impl Account {
         {
             return AgyGroupWindows::default();
         }
-        let name = group.label();
-        let find_window = |period| {
-            let mut fallback = None;
-            for item in groups["items"].as_array().into_iter().flatten() {
-                for window in item["windows"].as_array().into_iter().flatten() {
-                    if window["period"].as_str() != Some(period) {
-                        continue;
-                    }
-                    let bucket_group = match (window["id"].as_str(), period) {
-                        (Some("gemini-5h"), "5h") | (Some("gemini-weekly"), "weekly") => {
-                            Some(AgyQuotaGroup::Gemini)
-                        }
-                        (Some("3p-5h"), "5h") | (Some("3p-weekly"), "weekly") => {
-                            Some(AgyQuotaGroup::ClaudeGpt)
-                        }
-                        _ => None,
-                    };
-                    if bucket_group == Some(group) {
-                        return Some(AgyGroupWindowReading::from_value(window));
-                    }
-                    // 历史组名可补全缺失的桶 ID。有效的其它组桶 ID 始终拥有自己的额度归属。
-                    if bucket_group.is_none() && item["name"] == name && fallback.is_none() {
-                        fallback = Some(AgyGroupWindowReading::from_value(window));
-                    }
-                }
-            }
-            fallback
-        };
         AgyGroupWindows {
-            five_hour: find_window("5h"),
-            weekly: find_window("weekly"),
+            five_hour: find_agy_group_window_in_groups(groups, group, "5h"),
+            weekly: find_agy_group_window_in_groups(groups, group, "weekly"),
         }
     }
 

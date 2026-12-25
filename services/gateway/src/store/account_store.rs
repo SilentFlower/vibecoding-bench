@@ -36,6 +36,14 @@ pub(crate) struct TuiBackendSnapshot {
     pub binding: String,
 }
 
+/// 账号 `usage_data` 原始文本快照，供跨进程 CAS 条件更新按原串比对以避免 JSON 键序差异。
+pub struct UsageSnapshotRow {
+    pub platform: String,
+    pub raw_usage_data: String,
+    pub usage_data: Value,
+    pub usage_fetched_at: Option<DateTime<Utc>>,
+}
+
 /// 当前凭据对应的持久刷新状态。
 #[derive(PartialEq, Eq)]
 pub(crate) enum TuiOAuthRefreshState {
@@ -1481,6 +1489,21 @@ impl AccountStore {
         Ok(Self::row_to_account(&row))
     }
 
+    /// 在单条 SQL 查询内同时读取账号结构体与原始 `usage_data` 文本，保证合并依据与 CAS 预期值来自同一行快照。
+    /// @param id 账号 ID。
+    /// @return `(Account, raw_usage_data)` 元组。
+    pub async fn get_by_id_with_raw_usage(&self, id: i64) -> Result<(Account, String), AppError> {
+        let row: AnyRow = sqlx::query(&format!(
+            "SELECT {} FROM accounts WHERE id=$1",
+            ACCOUNT_COLS
+        ))
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        let raw_usage_data: String = row.try_get("usage_data").unwrap_or_else(|_| "{}".into());
+        Ok((Self::row_to_account(&row), raw_usage_data))
+    }
+
     /// 读取管理目录的全部平台引用。@return 全部账号。
     pub async fn list_all_platforms(&self) -> Result<Vec<Account>, AppError> {
         let rows = sqlx::query(&format!(
@@ -1582,6 +1605,110 @@ impl AccountStore {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// 读取账号原始 `usage_data` 文本、解析后 JSON 与上次刷新时刻，供 CAS 合并使用。
+    /// @param id 账号 ID。
+    /// @return 原始与解析后的快照；账号不存在时返回 `AppError::NotFound`。
+    pub async fn get_usage_snapshot(&self, id: i64) -> Result<UsageSnapshotRow, AppError> {
+        let row = sqlx::query(
+            "SELECT platform, CAST(usage_data AS TEXT) AS usage_data, CAST(usage_fetched_at AS TEXT) AS usage_fetched_at FROM accounts WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(AppError::NotFound)?;
+        let raw_usage_data: String = row.try_get("usage_data").unwrap_or_else(|_| "{}".into());
+        let usage_data =
+            serde_json::from_str(&raw_usage_data).unwrap_or_else(|_| serde_json::json!({}));
+        Ok(UsageSnapshotRow {
+            platform: row
+                .try_get::<String, _>("platform")
+                .unwrap_or_else(|_| "claude_code".into()),
+            raw_usage_data,
+            usage_data,
+            usage_fetched_at: Self::parse_optional_time(&row, "usage_fetched_at"),
+        })
+    }
+
+    /// 按原始 `usage_data` 文本执行数据库级 CAS 条件更新，可选推进 `usage_fetched_at` 与校验 AGY `ready` 凭据代次。
+    /// @param id 账号 ID。
+    /// @param expected_raw 读取到的数据库原始 `usage_data` 文本。
+    /// @param next_raw 待写入的新 `usage_data` 文本。
+    /// @param fetched_at `Some` 时同步更新 `usage_fetched_at`；`None` 时保持原值不变（用于手动重锚）。
+    /// @param require_agy_ready_generation `Some(gen)` 时要求 `account_credential_states` 处于同代次 `ready` 阶段。
+    /// @return 更新生效返回 `true`，被并发写入或凭据阶段变化拒绝返回 `false`。
+    pub async fn compare_and_swap_usage(
+        &self,
+        id: i64,
+        expected_raw: &str,
+        next_raw: &str,
+        fetched_at: Option<DateTime<Utc>>,
+        require_agy_ready_generation: Option<i64>,
+    ) -> Result<bool, AppError> {
+        let result = match (fetched_at, require_agy_ready_generation) {
+            (Some(ts), Some(generation)) => {
+                let q = format!(
+                    "UPDATE accounts SET usage_data=$1, usage_fetched_at={}, updated_at={} \
+                     WHERE id=$3 AND CAST(usage_data AS TEXT)=$4 \
+                     AND EXISTS(SELECT 1 FROM account_credential_states WHERE account_id=$3 AND generation=$5 AND phase='ready')",
+                    self.ts(2),
+                    self.now_expr()
+                );
+                sqlx::query(&q)
+                    .bind(next_raw)
+                    .bind(self.fmt_time(ts))
+                    .bind(id)
+                    .bind(expected_raw)
+                    .bind(generation)
+                    .execute(&self.pool)
+                    .await?
+            }
+            (Some(ts), None) => {
+                let q = format!(
+                    "UPDATE accounts SET usage_data=$1, usage_fetched_at={}, updated_at={} \
+                     WHERE id=$3 AND CAST(usage_data AS TEXT)=$4",
+                    self.ts(2),
+                    self.now_expr()
+                );
+                sqlx::query(&q)
+                    .bind(next_raw)
+                    .bind(self.fmt_time(ts))
+                    .bind(id)
+                    .bind(expected_raw)
+                    .execute(&self.pool)
+                    .await?
+            }
+            (None, Some(generation)) => {
+                let q = format!(
+                    "UPDATE accounts SET usage_data=$1, updated_at={} \
+                     WHERE id=$2 AND CAST(usage_data AS TEXT)=$3 \
+                     AND EXISTS(SELECT 1 FROM account_credential_states WHERE account_id=$2 AND generation=$4 AND phase='ready')",
+                    self.now_expr()
+                );
+                sqlx::query(&q)
+                    .bind(next_raw)
+                    .bind(id)
+                    .bind(expected_raw)
+                    .bind(generation)
+                    .execute(&self.pool)
+                    .await?
+            }
+            (None, None) => {
+                let q = format!(
+                    "UPDATE accounts SET usage_data=$1, updated_at={} \
+                     WHERE id=$2 AND CAST(usage_data AS TEXT)=$3",
+                    self.now_expr()
+                );
+                sqlx::query(&q)
+                    .bind(next_raw)
+                    .bind(id)
+                    .bind(expected_raw)
+                    .execute(&self.pool)
+                    .await?
+            }
+        };
+        Ok(result.rows_affected() > 0)
     }
 
     /// 检查账号在指定 UTC 时刻之后是否存在真实推理用量记录，用于门控低频后台额度刷新。

@@ -253,6 +253,8 @@ export interface SchedulingSummary {
 /** 无正文或原始会话 ID 的管理调度详情。 */
 export interface SchedulingDetail {
   summary: SchedulingSummary
+  request_usage?: RequestUsage | null
+  agy_group_request_usage?: AgyGroupRequestUsage | null
   snapshot: {
     observed_at_ms: number
     history_available_from_ms: number
@@ -316,6 +318,9 @@ export interface AgyGroupRequestUsage {
   claude_gpt: AgyGroupWindowSet
 }
 
+/** 支持手动重新起算的规范额度窗口键。 */
+export type UsageAnchorWindowKey = 'five_hour' | 'seven_day' | 'gemini-5h' | 'gemini-weekly' | '3p-5h' | '3p-weekly'
+
 /** 本地窗口统计；basis 区分官方周期和最近滚动时间段。 */
 export interface WindowUsageStats {
   requests: number
@@ -328,6 +333,9 @@ export interface WindowUsageStats {
   basis: 'quota' | 'rolling'
   coverage_complete: boolean
   estimated_total_cost_usd: number | null
+  anchor_started_at?: string | null
+  anchor_base_used_pct?: number | null
+  anchor_reason?: 'mid_cycle_reset' | 'manual' | null
 }
 
 export interface UsageLimit {
@@ -1040,6 +1048,9 @@ export const api = {
   deleteAccount: (id: number) => request<void>('DELETE', `/admin/accounts/${id}`),
   testAccount: (id: number, signal?: AbortSignal) => request<{ status: string; usage?: UsageData; message?: string }>('POST', `/admin/accounts/${id}/test`, undefined, signal),
   refreshUsage: (id: number) => request<{ status: string; usage?: UsageData; message?: string }>('POST', `/admin/accounts/${id}/usage`),
+  /** 手动重新锚定指定有效官方窗口的统计起点（不删除历史账本）。@param id 账号 ID。@param window 规范窗口键。@return 更新后的用量对象。 */
+  reanchorUsageWindow: (id: number, window: UsageAnchorWindowKey) =>
+    request<{ status: string; usage?: UsageData; message?: string }>('POST', `/admin/accounts/${id}/usage-anchor`, { window }),
   listTokens: (page = 1, pageSize = 20) =>
     request<PagedResult<ApiToken>>('GET', `/admin/tokens?page=${page}&page_size=${pageSize}`),
   createToken: (t: Partial<ApiToken>) => request<ApiToken>('POST', '/admin/tokens', t),

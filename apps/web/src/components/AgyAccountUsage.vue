@@ -2,7 +2,7 @@
 import { computed } from 'vue';
 import { AlertCircle, ArrowRight, ChevronRight, Copy } from '@/components/ui/icon';
 import { NoticeStrip } from '@/components/ui/notice-strip';
-import type { Account } from '../api';
+import type { Account, UsageAnchorWindowKey } from '../api';
 import { useToast } from '../composables/useToast';
 import { agyModelGroups } from '../lib/scheduling';
 import AgyQuotaRow from './AgyQuotaRow.vue';
@@ -17,7 +17,14 @@ const AGY_KNOWN_ELIGIBILITY_MESSAGES = new Set([
 ]);
 const AGY_VALIDATION_URL_PREFIX = 'https://accounts.google.com/';
 
-const props = defineProps<{ account: Account; expanded?: boolean; refreshing?: boolean; refreshError?: string }>();
+const props = defineProps<{
+  account: Account;
+  expanded?: boolean;
+  refreshing?: boolean;
+  refreshError?: string;
+  reanchoringWindow?: UsageAnchorWindowKey | null;
+}>();
+const emit = defineEmits<{ (e: 'reanchor', window: UsageAnchorWindowKey): void }>();
 const { show: toast } = useToast();
 const quota = computed(() => props.account.usage_data?.platform_quota);
 const observedGroups = computed(() => quota.value?.groups?.items ?? []);
@@ -131,15 +138,28 @@ const groups = computed(() => agyModelGroups.flatMap(group => {
   const nativeWindows = observedGroups.value.flatMap(item => item.windows);
   const legacyWindows = observedGroups.value.filter(item => item.name === group.quotaLabel).flatMap(item => item.windows);
   const usage = gateway.value?.[group.key];
-  const windows = periods.map(({ period, label, stats, limit }) => ({
-    period,
-    label,
-    reading: nativeWindows.find(window => window.period === period && window.id === `${group.bucket}-${period}`)
+  const windows = periods.map(({ period, label, stats, limit }) => {
+    const reading = nativeWindows.find(window => window.period === period && window.id === `${group.bucket}-${period}`)
       ?? legacyWindows.find(window => window.period === period
-        && !agyModelGroups.some(candidate => window.id === `${candidate.bucket}-${period}`)),
-    stats: usage?.[stats],
-    limitPercent: props.account[limit],
-  }));
+        && !agyModelGroups.some(candidate => window.id === `${candidate.bucket}-${period}`));
+    const windowStats = usage?.[stats];
+    const windowKey = `${group.bucket}-${period}` as UsageAnchorWindowKey;
+    const hasEffectiveReading = reading != null && (reading.remaining_fraction != null || reading.remaining_amount === 0);
+    const canReanchor = Boolean(
+      windowStats?.basis === 'quota'
+      && Date.parse(windowStats.ends_at) > Date.now()
+      && hasEffectiveReading,
+    );
+    return {
+      period,
+      label,
+      windowKey,
+      reading,
+      stats: windowStats,
+      limitPercent: props.account[limit],
+      canReanchor,
+    };
+  });
   return usage || windows.some(window => window.reading) ? [{ ...group, windows }] : [];
 }));
 
@@ -223,7 +243,10 @@ const recordedSince = computed(() => {
           <ul class="agy-quota-windows">
             <AgyQuotaRow v-for="window in group.windows" :key="window.period" :reading="window.reading"
               :label="window.label" :stats="window.stats" :stats-label="window.label"
-              :stats-title-prefix="group.shortLabel" :limit-percent="window.limitPercent" />
+              :stats-title-prefix="group.shortLabel" :limit-percent="window.limitPercent"
+              :can-reanchor="window.canReanchor" :reanchoring="reanchoringWindow === window.windowKey"
+              :reanchor-disabled="Boolean(reanchoringWindow)"
+              @reanchor="emit('reanchor', window.windowKey)" />
           </ul>
         </section>
       </div>
