@@ -1,6 +1,7 @@
 use crate::error::AppError;
 use crate::model::account::{Account, CanonicalEnvData};
 use crate::service::runtime_background::{self, BackgroundPurpose, TOKEN_TEST_URL, USAGE_URL};
+use crate::service::tui_backend::TUI_V2;
 use crate::service::version_profile::{
     OAUTH_BETA_TOKEN, claude_cli_user_agent, claude_code_user_agent, normalize_version,
     profile_for_version, tls_profile_for_version,
@@ -368,6 +369,18 @@ pub(crate) async fn fetch_account_usage(account: &Account, token: &str) -> Resul
     fetch_usage_with_account(token, &account.proxy_url, Some(account)).await
 }
 
+/// 为 OAuth 用量查询生成与账号运行内核一致的 User-Agent。
+/// @param account 发起用量查询的账号；无账号上下文时沿默认版本兼容。
+/// @return `tui_v2` 账号对齐其 `tui_cli_version`，其余账号沿用默认版本。
+fn usage_user_agent_for_account(account: Option<&Account>) -> String {
+    match account {
+        Some(account) if account.request_backend == TUI_V2 => {
+            claude_code_user_agent(account.tui_cli_version.as_str())
+        }
+        _ => claude_code_user_agent(""),
+    }
+}
+
 async fn fetch_usage_with_account(
     token: &str,
     proxy_url: &str,
@@ -382,7 +395,7 @@ async fn fetch_usage_with_account(
         .header("Accept", "application/json")
         .header("Content-Type", "application/json")
         .header("anthropic-beta", OAUTH_BETA_TOKEN)
-        .header("User-Agent", claude_code_user_agent(""))
+        .header("User-Agent", usage_user_agent_for_account(account))
         .build()
         .map_err(|_| AppError::Internal("usage 请求构造失败".into()))?;
     let resp = if let Some(account) = account {
@@ -791,5 +804,41 @@ mod tests {
         let normalized = normalize_usage_response(data);
 
         assert!(normalized.get("seven_day_fable").is_none());
+    }
+
+    /// 核对 OAuth 用量查询 UA 对 tui_v2 账号对齐自身 tui_cli_version，其余沿默认版本。@return 无。
+    #[test]
+    fn usage_user_agent_aligns_tui_v2_account_to_tui_cli_version() {
+        let mut account: Account = serde_json::from_value(json!({
+            "id": 12,
+            "name": "v2-usage",
+            "email": "v2-usage@example.com",
+            "status": "active",
+            "device_id": "dev-12",
+            "canonical_env": {},
+            "canonical_prompt_env": {},
+            "canonical_process": {},
+            "request_backend": TUI_V2,
+            "tui_cli_version": "2.1.354",
+            "created_at": "2026-10-01T00:00:00Z",
+            "updated_at": "2026-10-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(
+            usage_user_agent_for_account(Some(&account)),
+            "claude-code/2.1.354"
+        );
+        account.tui_cli_version = crate::model::account::TuiCliVersion::V293;
+        assert_eq!(
+            usage_user_agent_for_account(Some(&account)),
+            "claude-code/2.1.293"
+        );
+        account.request_backend = "legacy".into();
+        account.tui_cli_version = crate::model::account::TuiCliVersion::V354;
+        assert_eq!(
+            usage_user_agent_for_account(Some(&account)),
+            claude_code_user_agent("")
+        );
+        assert_eq!(usage_user_agent_for_account(None), claude_code_user_agent(""));
     }
 }

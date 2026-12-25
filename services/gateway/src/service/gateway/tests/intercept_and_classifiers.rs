@@ -386,6 +386,61 @@ async fn cli_bg_status_classifier_mock_accepts_configured_opus_without_account()
     assert_eq!(envelope["model"], "claude-opus-5-5");
 }
 
+/// 核对存量白名单含大写项时，一次性补齐仍追加标准小写模型并被运行时分类器真实命中。@return 无。
+#[tokio::test]
+async fn cli_bg_status_classifier_mock_matches_migrated_5_6_and_5_2_models_after_uppercase_custom_entry()
+{
+    let service = test_gateway_service().await;
+    service
+        .settings_store
+        .upsert_many(&HashMap::from([
+            (
+                "intercept_cli_bg_status_classifier_mode".into(),
+                "mock".into(),
+            ),
+            (
+                "intercept_cli_bg_status_classifier_models".into(),
+                "CLAUDE-OPUS-5-6,claude-opus-5-5".into(),
+            ),
+        ]))
+        .await
+        .unwrap();
+    service
+        .settings_store
+        .ensure_cli_bg_status_classifier_models_defaults()
+        .await
+        .unwrap();
+    service
+        .reload_cli_bg_status_classifier_config()
+        .await
+        .unwrap();
+
+    for model in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2"] {
+        let mut body = cli_bg_status_classifier_body("working", "Now let me check the logs.");
+        body["model"] = json!(model);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("content-type", "application/json")
+            .header("user-agent", "claude-cli/2.1.293 (external, cli)")
+            .header("x-app", "cli-bg")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+
+        let response = service.handle_request(request, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "model={model}");
+        let response_body = body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&response_body).unwrap();
+        assert_eq!(
+            envelope["id"], "msg_mock_cli_bg_status_classifier",
+            "model={model}"
+        );
+        assert_eq!(envelope["model"], model);
+    }
+}
+
 #[test]
 fn auto_mode_classifier_detects_stage1_by_xml_suffix() {
     let body = classifier_body(64, "\nErr on the side of blocking. <block> immediately.");

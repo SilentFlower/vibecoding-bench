@@ -1,6 +1,6 @@
 use sqlx::AnyPool;
 use sqlx::Row;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::AppError;
 use crate::service::access_policy::{
@@ -54,6 +54,17 @@ pub const SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY: &str = "subagent_cache_control
 pub const DEFAULT_MESSAGE_CACHE_CONTROL_REWRITE: &str = "off";
 /// 首次接入原生消息缓存策略的一次性标记，仅供存储内部使用。
 const NATIVE_MESSAGE_CACHE_MIGRATION_KEY: &str = "_internal_native_message_cache_v1";
+/// 首次向后台状态分类模型白名单补齐 5.6/5.2 系列模型的一次性标记，仅供存储内部使用。
+const CLI_BG_STATUS_CLASSIFIER_MODELS_V2_MIGRATION_KEY: &str =
+    "_internal_cli_bg_status_classifier_models_v2";
+/// 历史冻结基线中的后台状态分类器默认模型列表，用于将未自定义库平滑升级到新默认顺序。
+const LEGACY_DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS: &str = "claude-fable-5,claude-fable-5-1,claude-opus-5,claude-opus-5-5,claude-opus-4-8,claude-opus-4-7,claude-sonnet-5";
+/// 本次一次性补齐到后台状态分类器白名单的新一代模型 ID。
+const CLI_BG_STATUS_CLASSIFIER_NEW_MODELS_V2: &[&str] = &[
+    "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+];
 /// API mimicry `/v1/messages` 顶层字段顺序指纹对齐默认开启,用于贴近 2.1.195 抓包。
 pub const DEFAULT_MESSAGE_BODY_ORDER_FINGERPRINT_ENABLED: &str = "true";
 /// Messages 固定 56 个根级附带字段的清理默认开启。
@@ -81,7 +92,7 @@ pub const DEFAULT_INTERCEPT_AUTO_MODE_SAFEGUARD_MODE: &str = "passthrough";
 /// Claude Code 后台状态分类请求默认真实转发,仅绕过会改变正文指纹的通用改写。
 pub const DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODE: &str = "passthrough";
 /// Claude Code 后台状态分类请求允许本地模拟的默认模型列表。
-pub const DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS: &str = "claude-fable-5,claude-fable-5-1,claude-opus-5,claude-opus-5-5,claude-opus-4-8,claude-opus-4-7,claude-sonnet-5";
+pub const DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS: &str = "claude-fable-5,claude-fable-5-1,claude-fable-5-2,claude-opus-5,claude-opus-5-5,claude-opus-5-6,claude-opus-4-8,claude-opus-4-7,claude-sonnet-5,claude-sonnet-5-6";
 /// Claude Code 后台状态分类请求默认不补齐 billing/CCH 与身份块。
 pub const DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_IDENTITY_INJECTION_ENABLED: &str = "false";
 /// `thinking.type=disabled` 自动改写默认关闭,避免升级后改变请求体语义。
@@ -132,6 +143,50 @@ pub const DEFAULT_SESSION_HELLO_PROBE_TIMEOUT_SECS: &str = "5";
 pub const DEFAULT_SESSION_HELLO_PROBE_SUCCESS_TTL_SECS: &str = "3600";
 /// 有效上游 Session 首次 Hello 失败状态默认固定冷却秒数。
 pub const DEFAULT_SESSION_HELLO_PROBE_FAILURE_COOLDOWN_SECS: &str = "300";
+
+/// 判断设置键是否属于存储内部一次性迁移标记。
+/// @param key 设置键名。
+/// @return 属于内部标记时返回 `true`，对外读隐藏且禁止管理接口写入。
+fn is_internal_migration_key(key: &str) -> bool {
+    matches!(
+        key,
+        NATIVE_MESSAGE_CACHE_MIGRATION_KEY | CLI_BG_STATUS_CLASSIFIER_MODELS_V2_MIGRATION_KEY
+    )
+}
+
+/// 将 5.6/5.2 新模型一次性合并进已有后台状态分类器白名单。
+/// @param existing 数据库中已有设置原值。
+/// @return 需写回的新值；显式空列表或已包含全部新模型时返回 `None` 保持原样。
+fn merge_cli_bg_status_classifier_models_v2(existing: &str) -> Option<String> {
+    let trimmed = existing.trim();
+    if trimmed == LEGACY_DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS {
+        return Some(DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS.to_string());
+    }
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    // 与运行时 parse_system_role_model_list / intercept.rs 保持一致：仅按逗号分隔且大小写精确去重。
+    for raw in trimmed.split(',') {
+        let model = raw.trim();
+        if model.is_empty() {
+            continue;
+        }
+        if seen.insert(model.to_string()) {
+            items.push(model.to_string());
+        }
+    }
+    // 空列表表示管理员显式关闭所有模型匹配，绝不能在升级时自动重填。
+    if items.is_empty() {
+        return None;
+    }
+    let mut changed = false;
+    for model in CLI_BG_STATUS_CLASSIFIER_NEW_MODELS_V2 {
+        if seen.insert((*model).to_string()) {
+            items.push((*model).to_string());
+            changed = true;
+        }
+    }
+    changed.then(|| items.join(","))
+}
 
 /// 规范 Messages 根字段清理的存量设置，使展示与运行时使用相同默认值。
 /// @param raw 已存储的字符串；缺键时由调用方传入默认常量。
@@ -249,6 +304,42 @@ impl SettingsStore {
         Ok(())
     }
 
+    /// 首次升级时为后台状态分类模型白名单补齐新一代 5.6/5.2 模型，保留管理员自定义与显式空列表。
+    /// @return 标记与补齐在同一事务内成功，或返回数据库错误。
+    pub async fn ensure_cli_bg_status_classifier_models_defaults(&self) -> Result<(), AppError> {
+        let mut transaction = self.pool.begin().await?;
+        // 唯一键竞争与事务共同保证多进程或蓝绿切流只补齐一次，管理员后续手动删除不会被重启覆盖。
+        let inserted = sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+        )
+        .bind(CLI_BG_STATUS_CLASSIFIER_MODELS_V2_MIGRATION_KEY)
+        .bind("1")
+        .execute(&mut *transaction)
+        .await?;
+        if inserted.rows_affected() == 1 {
+            let existing: Option<String> =
+                sqlx::query_scalar("SELECT value FROM settings WHERE key=$1")
+                    .bind("intercept_cli_bg_status_classifier_models")
+                    .fetch_optional(&mut *transaction)
+                    .await?;
+            let next_value = match existing {
+                None => Some(DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS.to_string()),
+                Some(raw) => merge_cli_bg_status_classifier_models_v2(&raw),
+            };
+            if let Some(value) = next_value {
+                sqlx::query(
+                    "INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+                )
+                .bind("intercept_cli_bg_status_classifier_models")
+                .bind(value)
+                .execute(&mut *transaction)
+                .await?;
+            }
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
     /// 首次接入时恢复原生缓存布局，后续保留管理员主动开启的策略。
     /// @return 标记与重置在同一事务内成功，或返回数据库错误。
     pub async fn ensure_native_message_cache_defaults(&self) -> Result<(), AppError> {
@@ -308,7 +399,7 @@ impl SettingsStore {
         for row in rows {
             let key: String = row.try_get("key").unwrap_or_default();
             let value: String = row.try_get("value").unwrap_or_default();
-            if key == NATIVE_MESSAGE_CACHE_MIGRATION_KEY {
+            if is_internal_migration_key(&key) {
                 continue;
             }
             map.insert(key, value);
@@ -382,7 +473,7 @@ impl SettingsStore {
         items: &HashMap<String, String>,
         profile: Option<&'static ClaudeCodeProfile>,
     ) -> Result<(), AppError> {
-        if items.contains_key(NATIVE_MESSAGE_CACHE_MIGRATION_KEY) {
+        if items.keys().any(|key| is_internal_migration_key(key)) {
             return Err(AppError::BadRequest("内部迁移标记由系统维护".into()));
         }
         let mut items = items.clone();
@@ -468,8 +559,10 @@ impl SettingsStore {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_ALLOW_SYSTEM_ROLE_MODELS, DEFAULT_BLOCKED_CLAUDE_CODE_VERSIONS_SETTING,
-        DEFAULT_CLAUDE_CODE_CONTEXT_SANITIZER_MODE, DEFAULT_CLAUDE_CODE_VERSION_PROFILE_SETTING,
+        CLI_BG_STATUS_CLASSIFIER_MODELS_V2_MIGRATION_KEY, DEFAULT_ALLOW_SYSTEM_ROLE_MODELS,
+        DEFAULT_BLOCKED_CLAUDE_CODE_VERSIONS_SETTING, DEFAULT_CLAUDE_CODE_CONTEXT_SANITIZER_MODE,
+        DEFAULT_CLAUDE_CODE_VERSION_PROFILE_SETTING,
+        DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS,
         DEFAULT_INTERCEPT_WARMUP_AWAY_SUMMARY_ENABLED,
         DEFAULT_MESSAGE_BODY_ORDER_FINGERPRINT_ENABLED, SettingsStore,
     };
@@ -685,5 +778,117 @@ mod tests {
             .await
             .expect("读回离席摘要开关失败");
         assert_eq!(updated, "true");
+    }
+
+    /// 核对后台状态分类器模型一次性补齐覆盖默认库、自定义库、显式空列表、幂等性与内部键隐藏。@return 无。
+    #[tokio::test]
+    async fn ensure_cli_bg_status_classifier_models_merges_once_and_respects_admin_changes() {
+        // 1. 冻结基线默认值升级为新默认集合，且内部迁移键对外不可见、不可写。
+        let store = make_store().await;
+        store
+            .ensure_cli_bg_status_classifier_models_defaults()
+            .await
+            .expect("首次补齐后台状态分类模型失败");
+        let all = store.get_all().await.expect("读取设置失败");
+        assert_eq!(
+            all.get("intercept_cli_bg_status_classifier_models")
+                .map(String::as_str),
+            Some(DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS)
+        );
+        assert!(!all.contains_key(CLI_BG_STATUS_CLASSIFIER_MODELS_V2_MIGRATION_KEY));
+        assert!(
+            store
+                .upsert_many(&HashMap::from([(
+                    CLI_BG_STATUS_CLASSIFIER_MODELS_V2_MIGRATION_KEY.into(),
+                    "0".into(),
+                )]))
+                .await
+                .is_err()
+        );
+
+        // 管理员后续主动删减后再次执行补齐，不得被重启覆盖。
+        store
+            .upsert_many(&HashMap::from([(
+                "intercept_cli_bg_status_classifier_models".into(),
+                "claude-opus-5-5".into(),
+            )]))
+            .await
+            .expect("管理员保存自定义模型列表失败");
+        store
+            .ensure_cli_bg_status_classifier_models_defaults()
+            .await
+            .expect("二次幂等补齐失败");
+        assert_eq!(
+            store
+                .get_value(
+                    "intercept_cli_bg_status_classifier_models",
+                    DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS
+                )
+                .await
+                .unwrap(),
+            "claude-opus-5-5"
+        );
+
+        // 2. 存量已自定义列表（含大写项与已存在的标准小写项）：按运行时精确匹配语义去重并补齐缺失标准 ID。
+        let custom_store = make_store().await;
+        custom_store
+            .upsert_many(&HashMap::from([(
+                "intercept_cli_bg_status_classifier_models".into(),
+                "claude-fable-5,claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5,CLAUDE-OPUS-5-6,claude-sonnet-5-6"
+                    .into(),
+            )]))
+            .await
+            .unwrap();
+        custom_store
+            .ensure_cli_bg_status_classifier_models_defaults()
+            .await
+            .unwrap();
+        assert_eq!(
+            custom_store
+                .get_value("intercept_cli_bg_status_classifier_models", "")
+                .await
+                .unwrap(),
+            "claude-fable-5,claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5,CLAUDE-OPUS-5-6,claude-sonnet-5-6,claude-fable-5-2,claude-opus-5-6"
+        );
+
+        // 3. 管理员显式清空列表（关闭全部模型匹配）：升级时必须保持空串不回填。
+        let empty_store = make_store().await;
+        empty_store
+            .upsert_many(&HashMap::from([(
+                "intercept_cli_bg_status_classifier_models".into(),
+                "".into(),
+            )]))
+            .await
+            .unwrap();
+        empty_store
+            .ensure_cli_bg_status_classifier_models_defaults()
+            .await
+            .unwrap();
+        assert_eq!(
+            empty_store
+                .get_value("intercept_cli_bg_status_classifier_models", "fallback")
+                .await
+                .unwrap(),
+            ""
+        );
+
+        // 4. 缺键场景（例如历史极旧库未写入该 key）：补齐完整新默认列表。
+        let (missing_store, pool) = make_store_with_pool().await;
+        sqlx::query("DELETE FROM settings WHERE key=$1")
+            .bind("intercept_cli_bg_status_classifier_models")
+            .execute(&pool)
+            .await
+            .unwrap();
+        missing_store
+            .ensure_cli_bg_status_classifier_models_defaults()
+            .await
+            .unwrap();
+        assert_eq!(
+            missing_store
+                .get_value("intercept_cli_bg_status_classifier_models", "")
+                .await
+                .unwrap(),
+            DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS
+        );
     }
 }

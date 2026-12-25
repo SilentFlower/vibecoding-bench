@@ -1648,10 +1648,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .expect("cli-bg status classifier model list");
-        assert_eq!(
-            models,
-            crate::store::settings_store::DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS
-        );
+        assert_eq!(models, DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS);
 
         sqlx::query("UPDATE settings SET value=$1 WHERE key=$2")
             .bind("mock")

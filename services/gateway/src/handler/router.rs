@@ -428,13 +428,7 @@ async fn standby_activate_serving(
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     require_internal_slot_token(&headers)?;
-    state.settings_store.ensure_scheduling_defaults().await?;
-    state
-        .settings_store
-        .ensure_native_message_cache_defaults()
-        .await?;
-    state.settings_store.ensure_subagent_cache_ttl().await?;
-    let stage = crate::service::slot_lifecycle::activate_serving();
+    let stage = run_standby_activate_serving(&state.settings_store).await?;
     Ok(Json(json!({
         "ok": true,
         "slot": crate::service::slot_lifecycle::current_slot(),
@@ -442,15 +436,42 @@ async fn standby_activate_serving(
     })))
 }
 
-/// 推进绿组至完整 `active` 阶段：唤醒并接管全部后台调度循环。
-async fn standby_activate_background(headers: HeaderMap) -> Result<Json<Value>, AppError> {
+async fn run_standby_activate_serving(
+    settings_store: &SettingsStore,
+) -> Result<crate::service::slot_lifecycle::SlotStage, AppError> {
+    settings_store.ensure_scheduling_defaults().await?;
+    settings_store
+        .ensure_native_message_cache_defaults()
+        .await?;
+    settings_store.ensure_subagent_cache_ttl().await?;
+    Ok(crate::service::slot_lifecycle::activate_serving())
+}
+
+/// 推进绿组至完整 `active` 阶段：在蓝绿不可逆提交后执行一次性配置补齐并唤醒后台调度循环。
+async fn standby_activate_background(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
     require_internal_slot_token(&headers)?;
-    let stage = crate::service::slot_lifecycle::activate_background();
+    let stage = run_standby_activate_background(&state.settings_store, &state.gateway_svc).await?;
     Ok(Json(json!({
         "ok": true,
         "slot": crate::service::slot_lifecycle::current_slot(),
         "stage": stage.as_str(),
     })))
+}
+
+async fn run_standby_activate_background(
+    settings_store: &SettingsStore,
+    gateway_svc: &GatewayService,
+) -> Result<crate::service::slot_lifecycle::SlotStage, AppError> {
+    // 仅在切流提交与蓝组持久排空之后才持久化补齐共享白名单，确保切前失败回退蓝组零副作用。
+    settings_store
+        .ensure_cli_bg_status_classifier_models_defaults()
+        .await?;
+    // 绿组在 Standby 阶段已按旧库值预加载过分类器配置，补齐后立即刷新内存快照生效。
+    gateway_svc.reload_cli_bg_status_classifier_config().await?;
+    Ok(crate::service::slot_lifecycle::activate_background())
 }
 
 #[derive(Deserialize)]
@@ -3931,7 +3952,8 @@ mod tests {
         CliBgStatusClassifierMode, CliIdentityImport,
         DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS, MAX_OAUTH_CREDENTIAL_VALIDITY_SECONDS,
         MIN_OAUTH_CREDENTIAL_VALIDITY_SECONDS, build_router, hello_get, hello_head,
-        normalize_oauth_credential_validity_seconds, validate_model_id_list,
+        normalize_oauth_credential_validity_seconds, run_standby_activate_background,
+        run_standby_activate_serving, validate_model_id_list,
     };
     use crate::config::{AdminConfig, Config, DatabaseConfig, ServerConfig};
     use crate::model::account::{Account, CanonicalEnvData, CanonicalPromptEnvData, TuiSystemPromptPolicy};
@@ -4003,6 +4025,10 @@ mod tests {
             .expect("初始化测试数据库");
         let account_store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
         let settings_store = Arc::new(SettingsStore::new(pool.clone()));
+        settings_store
+            .ensure_cli_bg_status_classifier_models_defaults()
+            .await
+            .expect("初始化后台状态分类模型默认配置");
         let cache = Arc::new(MemoryStore::new());
         let mut account_service =
             AccountService::new(account_store.clone(), cache.clone(), settings_store.clone());
@@ -6537,7 +6563,122 @@ mod tests {
             value["intercept_cli_bg_status_classifier_models"],
             DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS
         );
+        assert!(value.get("_internal_cli_bg_status_classifier_models_v2").is_none());
         assert!(value.get("intercept_cli_bg_status_classifier_identity_injection_enabled").is_none());
+
+        let rejected = test_router()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/admin/settings")
+                    .header(header::AUTHORIZATION, "Bearer admin")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"_internal_cli_bg_status_classifier_models_v2": "0"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// 核对蓝绿切前 `activate-serving` 失败回退不污染共享分类器白名单，提交后 `activate-background` 才补齐并热刷新。@return 无。
+    #[tokio::test]
+    async fn standby_activate_serving_leaves_cli_bg_models_untouched_until_background_commit() {
+        sqlx::any::install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("连接测试数据库");
+        crate::store::db::migrate(&pool, "sqlite")
+            .await
+            .expect("初始化测试数据库");
+        let settings_store = Arc::new(SettingsStore::new(pool.clone()));
+        let account_store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+        let account_svc = Arc::new(AccountService::new(
+            account_store,
+            Arc::new(MemoryStore::new()),
+            settings_store.clone(),
+        ));
+        let gateway_svc = Arc::new(GatewayService::new(
+            account_svc,
+            Arc::new(Rewriter::new()),
+            settings_store.clone(),
+            Arc::new(UsageStore::new(pool.clone())),
+        ));
+        // 模拟绿组在 Standby 阶段仅只读加载旧库配置。
+        let before_models: String = sqlx::query_scalar(
+            "SELECT value FROM settings WHERE key='intercept_cli_bg_status_classifier_models'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_ne!(
+            before_models,
+            DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS
+        );
+        gateway_svc
+            .reload_cli_bg_status_classifier_config()
+            .await
+            .unwrap();
+
+        // 切前阶段执行 activate-serving（若后续验收失败回退蓝组，必须保持共享配置与标记原状）。
+        run_standby_activate_serving(&settings_store).await.unwrap();
+        let after_serving_models: String = sqlx::query_scalar(
+            "SELECT value FROM settings WHERE key='intercept_cli_bg_status_classifier_models'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(after_serving_models, before_models);
+        let marker_before_commit: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM settings WHERE key='_internal_cli_bg_status_classifier_models_v2'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert!(marker_before_commit.is_none());
+        let in_memory_before = gateway_svc.cli_bg_status_classifier_models_for_test().await;
+        assert!(!in_memory_before.iter().any(|m| m == "claude-opus-5-6"));
+
+        // 切流不可逆提交后执行 activate-background，才持久化补齐并热刷新内存配置。
+        run_standby_activate_background(&settings_store, &gateway_svc)
+            .await
+            .unwrap();
+        let after_commit_models: String = sqlx::query_scalar(
+            "SELECT value FROM settings WHERE key='intercept_cli_bg_status_classifier_models'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            after_commit_models,
+            DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS
+        );
+        let in_memory_after = gateway_svc.cli_bg_status_classifier_models_for_test().await;
+        for model in ["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6"] {
+            assert!(
+                in_memory_after.iter().any(|m| m == model),
+                "missing in-memory model {model}"
+            );
+        }
+        let marker_after_commit: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM settings WHERE key='_internal_cli_bg_status_classifier_models_v2'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert_eq!(marker_after_commit.as_deref(), Some("1"));
+        assert!(
+            !settings_store
+                .get_all()
+                .await
+                .unwrap()
+                .contains_key("_internal_cli_bg_status_classifier_models_v2")
+        );
     }
 
     /// 核对离席摘要拦截开关通过管理接口默认返回 false、允许 true/false 切换并拒绝非法布尔值。@return 无。

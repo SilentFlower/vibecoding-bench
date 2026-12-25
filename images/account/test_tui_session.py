@@ -20,7 +20,7 @@ from tui_direct import DirectModel, DirectRejected, MODEL_PATHS
 from tui_input_policy import InputRejection, ToolHistoryChangeDetail
 from tui_message_json import MessageJSON
 from tui_reconnect import ReceiptCheckpoints, digest
-from tui_session import SessionDriver, _Actor, _Waiting, _completed_children, _cc_fork_scope, _install_mod, _receipt_request
+from tui_session import SessionDriver, _Actor, _Waiting, _completed_children, _cc_fork_scope, _install_mod, _native_model_betas, _receipt_request
 from tui_messages import (
     BODY_LIMIT,
     ModelResponseError,
@@ -415,6 +415,42 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(h.direct_options[field], options[field])
                 self.assertEqual(h.direct_options["messages"][-1]["output_config"], extended["output_config"])
                 self.assertEqual(h.actor.cold_history.effort, "high")
+
+    def test_native_model_betas_allowlists_tool_and_auto_mode_betas_without_identity_leak(self):
+        """2.1.354 外层工具与 Auto Mode 协议 beta 仅在客户端声明时透传，身份/认证与未知 beta 仍由内层 CLI 独立控制。@return 无。"""
+        offered = ",".join([
+            "claude-code-20250219",
+            "oauth-2025-04-20",
+            "context-1m-2025-08-07",
+            "advisor-tool-2026-03-01",
+            "advanced-tool-use-2025-11-20",
+            "afk-mode-2026-01-31",
+            "extended-cache-ttl-2025-04-11",
+            "cache-diagnosis-2026-04-07",
+            "message-threads-2026-08-12",
+            "unknown-beta-2099-01-01",
+        ])
+        safeguards = [{"type": "dangerous_tool_use", "classifier_context": {}}]
+        betas = _native_model_betas({"messages": [], "safeguards": safeguards}, {"anthropic-beta": offered})
+        self.assertEqual(
+            betas,
+            [
+                "context-1m-2025-08-07",
+                "advisor-tool-2026-03-01",
+                "advanced-tool-use-2025-11-20",
+                "afk-mode-2026-01-31",
+                "dangerous-tool-use-2026-09-03",
+            ],
+        )
+        # 未声明 afk-mode / 工具 beta 时不凭空注入，仅保留 safeguards 必需的 dangerous-tool-use。
+        minimal = _native_model_betas({"messages": [], "safeguards": safeguards}, {})
+        self.assertEqual(minimal, ["dangerous-tool-use-2026-09-03"])
+        # 未携带 safeguards 时，即使客户端头中带 dangerous-tool-use 也不误注入。
+        no_safeguard = _native_model_betas(
+            {"messages": []},
+            {"anthropic-beta": "dangerous-tool-use-2026-09-03,advanced-tool-use-2025-11-20"},
+        )
+        self.assertEqual(no_safeguard, ["advanced-tool-use-2025-11-20"])
 
     def test_cc_fork_scope_is_bound_to_the_current_receipt_revision(self):
         """完整 CC 分叉按根选项核验，保留旧原回执的读取与提交。@return 无。"""

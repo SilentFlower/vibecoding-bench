@@ -1155,6 +1155,74 @@ async fn count_tokens_uses_client_default_and_legacy_account_profiles() {
     server.abort();
 }
 
+/// 核对 tui_v2 2.1.354 账号在 count_tokens 入口优先对齐 2.1.354 / v26.12.1，不受旧 CC V1 全局画像干扰。@return 无。
+#[tokio::test]
+async fn count_tokens_aligns_tui_v2_354_account_to_its_tui_cli_version() {
+    let (base, state, server) = spawn_auth_mock_server().await;
+    let service = test_gateway_service_with_urls(base, String::new()).await;
+    service
+        .settings_store
+        .upsert_many(&HashMap::from([
+            ("allowed_user_agents".into(), "".into()),
+            ("allowed_claude_code_versions".into(), "2.1.89-2.1.400".into()),
+            ("claude_code_version_profile".into(), "2.1.260".into()),
+        ]))
+        .await
+        .unwrap();
+    service.reload_access_policy().await.unwrap();
+    service.reload_profile_selection_config().await.unwrap();
+
+    let account = create_gateway_account(&service, "v2-354-count@example.com", 1, 0).await;
+    sqlx::query(
+        "UPDATE accounts SET request_backend=$1, tui_cli_version='2.1.293', tui_cli_version_override='2.1.354' WHERE id=$2",
+    )
+    .bind(super::TUI_V2)
+    .bind(account.id)
+    .execute(&service.settings_store.database_pool())
+    .await
+    .unwrap();
+
+    for ua in [
+        Some("claude-cli/2.1.280 (external, cli)"),
+        Some("claude-cli/2.1.354 (external, cli)"),
+        None,
+    ] {
+        let response = service
+            .handle_count_tokens_request(
+                profile_request(
+                    COUNT_TOKENS_PATH,
+                    ua,
+                    json!({
+                        "model": "claude-opus-5-6",
+                        "messages": [{"role": "user", "content": "合成样本"}]
+                    }),
+                ),
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "ua={ua:?}");
+        body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let captured = state.requests.lock().await;
+        let headers = &captured.last().unwrap().0;
+        assert_eq!(
+            headers["user-agent"],
+            claude_cli_user_agent("2.1.354"),
+            "ua={ua:?}"
+        );
+        assert_eq!(
+            headers["x-stainless-runtime-version"], "v26.12.1",
+            "ua={ua:?}"
+        );
+        assert_eq!(
+            headers["x-stainless-package-version"], "0.128.0",
+            "ua={ua:?}"
+        );
+    }
+    server.abort();
+}
+
 /// 确认启动接口保留上游菜单、查询参数和压缩表示。@return 无。
 #[tokio::test]
 async fn bootstrap_passes_upstream_catalogue_and_wire_bytes() {

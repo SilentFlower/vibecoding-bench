@@ -1778,7 +1778,7 @@ fn find_unique_json_field_value_range(
 fn cch_attestation_seed(version: &str) -> u64 {
     match normalize_version(version) {
         "2.1.156" | "2.1.169" | "2.1.172" | "2.1.173" | "2.1.185" | "2.1.187" | "2.1.195"
-        | "2.1.197" | "2.1.220" | "2.1.257" | "2.1.260" | "2.1.280" | "2.1.293" => {
+        | "2.1.197" | "2.1.220" | "2.1.257" | "2.1.260" | "2.1.280" | "2.1.293" | "2.1.354" => {
             CCH_ATTESTATION_SEED_2156
         }
         _ => CCH_ATTESTATION_SEED_LEGACY,
@@ -5239,8 +5239,110 @@ mod tests {
         assert_eq!(cch_attestation_seed("2.1.257"), 0x4D659218E32A3268);
         assert_eq!(cch_attestation_seed("2.1.260"), 0x4D659218E32A3268);
         assert_eq!(cch_attestation_seed("2.1.280"), 0x4D659218E32A3268);
+        assert_eq!(cch_attestation_seed("2.1.293"), 0x4D659218E32A3268);
+        assert_eq!(cch_attestation_seed("2.1.354"), 0x4D659218E32A3268);
         assert_eq!(cch_attestation_seed("2.1.81"), 0x6E52736AC806831E);
         assert_eq!(cch_attestation_seed("2.1.999"), 0x6E52736AC806831E);
+    }
+
+    /// 核对 TUI V2 2.1.354 账号的非生成元数据头与事件日志正文全面对齐 2.1.354 实机指纹。@return 无。
+    #[test]
+    fn tui_v2_354_metadata_headers_and_event_batch_align_to_2_1_354() {
+        let mut account = test_account();
+        account.request_backend = crate::service::tui_backend::TUI_V2.into();
+        account.tui_cli_version = crate::model::account::TuiCliVersion::V354;
+        let aligned = crate::service::version_profile::account_for_request_profile(
+            &account,
+            Some(profile_for_key("2.1.260").unwrap()),
+        );
+        let rewriter = Rewriter::new();
+
+        // 1. count_tokens（CC 与 API 两种入站）输出 2.1.354 + v26.12.1 + 0.128.0。
+        let incoming_cc = HashMap::from([
+            ("User-Agent".into(), "claude-cli/2.1.293 (external, cli)".into()),
+            ("X-Stainless-Package-Version".into(), "0.112.1".into()),
+            ("X-Stainless-Runtime-Version".into(), "v26.3.0".into()),
+        ]);
+        let count_cc = rewriter.rewrite_headers(
+            &incoming_cc,
+            "/v1/messages/count_tokens",
+            &aligned,
+            ClientType::ClaudeCode,
+            "claude-opus-5-6",
+            &json!({"model": "claude-opus-5-6"}),
+        );
+        assert_eq!(count_cc["User-Agent"], "claude-cli/2.1.354 (external, cli)");
+        assert_eq!(count_cc["X-Stainless-Package-Version"], "0.128.0");
+        assert_eq!(count_cc["X-Stainless-Runtime-Version"], "v26.12.1");
+
+        let count_api = rewriter.rewrite_headers(
+            &HashMap::new(),
+            "/v1/messages/count_tokens",
+            &aligned,
+            ClientType::API,
+            "claude-opus-5-6",
+            &json!({"model": "claude-opus-5-6"}),
+        );
+        assert_eq!(count_api["User-Agent"], "claude-cli/2.1.354 (external, cli)");
+        assert_eq!(count_api["X-Stainless-Runtime-Version"], "v26.12.1");
+
+        // 2. /api/hello 与 /api/event_logging/v2/batch 对齐 Bun/1.5.0 与 claude-code/2.1.354。
+        let hello = rewriter.rewrite_headers(
+            &incoming_cc,
+            "/api/hello",
+            &aligned,
+            ClientType::ClaudeCode,
+            "",
+            &json!({}),
+        );
+        assert_eq!(hello["User-Agent"], "Bun/1.5.0");
+
+        let event_headers = rewriter.rewrite_headers(
+            &incoming_cc,
+            "/api/event_logging/v2/batch",
+            &aligned,
+            ClientType::ClaudeCode,
+            "",
+            &json!({}),
+        );
+        assert_eq!(event_headers["User-Agent"], "claude-code/2.1.354");
+
+        // 3. event_logging 正文中的 env 元信息对齐 2.1.354 / 2026-12-21T03:19:29Z / v26.12.1。
+        let raw_event = serde_json::to_vec(&json!({
+            "events": [{
+                "event_type": "tengu_test",
+                "event_data": {
+                    "env": {
+                        "version": "2.1.260",
+                        "version_base": "2.1.260",
+                        "build_time": "2026-09-03T19:41:35Z",
+                        "node_version": "v22.0.0"
+                    }
+                }
+            }]
+        }))
+        .unwrap();
+        let rewritten_event = rewriter.rewrite_non_generation_body(
+            &raw_event,
+            "/api/event_logging/v2/batch",
+            &aligned,
+            ClientType::ClaudeCode,
+            &UpstreamSessionRewrite::default(),
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&rewritten_event).unwrap();
+        assert_eq!(parsed["events"][0]["event_data"]["env"]["version"], "2.1.354");
+        assert_eq!(
+            parsed["events"][0]["event_data"]["env"]["version_base"],
+            "2.1.354"
+        );
+        assert_eq!(
+            parsed["events"][0]["event_data"]["env"]["build_time"],
+            "2026-12-21T03:19:29Z"
+        );
+        assert_eq!(
+            parsed["events"][0]["event_data"]["env"]["node_version"],
+            "v26.12.1"
+        );
     }
 
     #[test]

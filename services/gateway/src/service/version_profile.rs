@@ -1,9 +1,10 @@
 use serde_json::Value;
 
 use crate::error::AppError;
-use crate::model::account::{Account, CanonicalEnvData};
+use crate::model::account::{Account, CanonicalEnvData, TuiCliVersion};
 use crate::model::identity::device_profile;
 use crate::service::access_policy::extract_claude_code_version;
+use crate::service::tui_backend::TUI_V2;
 use crate::tlsfp::TlsProfileId;
 
 /// 默认 Claude Code 版本画像 key。
@@ -27,6 +28,8 @@ const STAINLESS_PACKAGE_VERSION_2_1_257: &str = "0.112.1";
 const STAINLESS_PACKAGE_VERSION_2_1_220: &str = "0.94.0";
 /// 当前默认 Claude Code 抓包中的 Node runtime 版本。
 pub const STAINLESS_RUNTIME_VERSION: &str = "v26.3.0";
+/// Claude Code 2.1.354 实机抓包对应的 Node runtime 版本。
+const STAINLESS_RUNTIME_VERSION_2_1_354: &str = "v26.12.1";
 /// 旧版回滚画像使用的 Node runtime 版本。
 const STAINLESS_RUNTIME_VERSION_2_1_187: &str = "v24.3.0";
 /// Claude Code 2.1.197 抓包中的通用 message beta token 集合。
@@ -246,8 +249,15 @@ pub fn account_for_request_profile(
     account: &Account,
     profile: Option<&'static ClaudeCodeProfile>,
 ) -> Account {
+    // TUI V2 账号的主对话由受管原生 CLI 发出；同一账号的非生成元数据请求优先对齐
+    // 账号配置的 tui_cli_version，避免同账号出现 2.1.354 主对话与 2.1.293 元数据分裂。
+    let effective_profile = if account.request_backend == TUI_V2 {
+        Some(profile_for_tui_cli_version(account.tui_cli_version))
+    } else {
+        profile
+    };
     let mut request_account = account.clone();
-    if let Some(profile) = profile {
+    if let Some(profile) = effective_profile {
         // 旧账号的空/不完整 env 会整体反序列化失败；先沿用原有设备归一化结果，
         // 再覆盖软件版本，避免所选版本被 device_profile 的默认画像吞掉。
         if serde_json::from_value::<CanonicalEnvData>(account.canonical_env.clone()).is_err() {
@@ -755,6 +765,38 @@ const FABLE_MODELS_2_1_293: [FableRequestProfile; 1] = [FableRequestProfile {
     thinking_display: Some("updates"),
 }];
 
+/// 供运行 2.1.354 原生内核的 TUI V2 账号对齐非生成元数据请求使用的版本画像。
+///
+/// 不进入面向旧 CC V1 全局设置的 `CLAUDE_CODE_PROFILES` 列表，也不改变默认 2.1.293 合同；
+/// TLS 尚未独立采样，留空由冻结默认画像兼容。
+const PROFILE_2_1_354: ClaudeCodeProfile = ClaudeCodeProfile {
+    key: "2.1.354",
+    tls_profile: None,
+    identity: IdentityProfile {
+        version: "2.1.354",
+        version_base: "2.1.354",
+        build_time: "2026-12-21T03:19:29Z",
+        stainless_package_version: STAINLESS_PACKAGE_VERSION,
+        stainless_runtime_version: STAINLESS_RUNTIME_VERSION_2_1_354,
+    },
+    access_policy: AccessPolicyProfile {
+        allowed_claude_code_versions: "2.1.89-2.1.354",
+    },
+    request: PROFILE_2_1_293.request,
+    billing: PROFILE_2_1_293.billing,
+    telemetry: TelemetryProfile {
+        shape: TelemetryShape::ClaudeCode2185,
+        growthbook_user_agent: "Bun/1.5.0",
+        default_model: "claude-opus-5-6",
+        base_beta_tokens: OPUS_5_5_MESSAGE_BETA_TOKENS_2_1_293,
+    },
+    endpoints: EndpointProfile {
+        event_logging_path: EVENT_LOGGING_V2_PATH,
+        event_logging_legacy_path: EVENT_LOGGING_LEGACY_PATH,
+        header_profile: EndpointHeaderProfile::ClaudeCode21293,
+    },
+};
+
 const PROFILE_2_1_293: ClaudeCodeProfile = ClaudeCodeProfile {
     key: "2.1.293",
     tls_profile: Some(TlsProfileId::ClaudeCode293),
@@ -1207,17 +1249,23 @@ pub fn validate_profile_key(key: &str) -> Result<(), AppError> {
     profile_for_key(key).map(|_| ())
 }
 
+/// 按 TUI V2 账号配置的原生 CLI 版本解析对应版本画像。
+///
+/// @param version 账号配置的 `TuiCliVersion`。
+/// @return 与该原生 CLI 版本一致的内置画像，用于对齐非生成元数据请求。
+pub fn profile_for_tui_cli_version(version: TuiCliVersion) -> &'static ClaudeCodeProfile {
+    match version {
+        TuiCliVersion::V293 => &PROFILE_2_1_293,
+        TuiCliVersion::V354 => &PROFILE_2_1_354,
+    }
+}
+
 /// 按账号 env.version 查找版本画像。
 ///
 /// @param version 账号 canonical env 中的版本号。
 /// @return 找不到内置画像时回退到默认画像，避免热路径拼出未验证组合。
 pub fn profile_for_version(version: &str) -> &'static ClaudeCodeProfile {
-    let version = normalize_version(version);
-    all_profiles()
-        .iter()
-        .copied()
-        .find(|profile| profile.identity.version == version)
-        .unwrap_or_else(default_profile)
+    exact_profile_for_version(version).unwrap_or_else(default_profile)
 }
 
 /// 按账号 env.version 精确查找版本画像，不对未知版本做默认回退。
@@ -1226,6 +1274,9 @@ pub fn profile_for_version(version: &str) -> &'static ClaudeCodeProfile {
 /// @return 命中内置画像时返回画像，否则返回 `None`。
 pub fn exact_profile_for_version(version: &str) -> Option<&'static ClaudeCodeProfile> {
     let version = normalize_version(version);
+    if version == PROFILE_2_1_354.identity.version {
+        return Some(&PROFILE_2_1_354);
+    }
     all_profiles()
         .iter()
         .copied()
@@ -1595,5 +1646,81 @@ mod tests {
             profile.identity.stainless_runtime_version
         );
         assert_eq!(env["platform"], "linux");
+    }
+
+    /// 核对 TUI V2 账号在非生成元数据请求上按自身 tui_cli_version 对齐 2.1.354 / 2.1.293，
+    /// 且不向旧 CC V1 全局设置下拉列表或未采样 TLS 绑定泄漏。@return 无。
+    #[test]
+    fn tui_v2_accounts_align_metadata_profile_to_tui_cli_version() {
+        assert!(profile_for_key("2.1.354").is_err());
+        assert!(all_profiles().iter().all(|profile| profile.key != "2.1.354"));
+
+        let v354 = profile_for_tui_cli_version(TuiCliVersion::V354);
+        assert_eq!(v354.identity.version, "2.1.354");
+        assert_eq!(v354.identity.version_base, "2.1.354");
+        assert_eq!(v354.identity.build_time, "2026-12-21T03:19:29Z");
+        assert_eq!(v354.identity.stainless_package_version, "0.128.0");
+        assert_eq!(v354.identity.stainless_runtime_version, "v26.12.1");
+        assert_eq!(v354.telemetry.growthbook_user_agent, "Bun/1.5.0");
+        assert_eq!(v354.tls_profile, None);
+        assert_eq!(exact_profile_for_version("2.1.354"), Some(v354));
+        assert_eq!(profile_for_version("2.1.354"), v354);
+        // 2.1.354 TLS 尚未独立采样，沿请求冻结默认兼容。
+        assert_eq!(
+            tls_profile_for_version("2.1.354", TlsProfileId::TestReordered),
+            TlsProfileId::TestReordered
+        );
+
+        let v293 = profile_for_tui_cli_version(TuiCliVersion::V293);
+        assert_eq!(v293.identity.version, "2.1.293");
+        assert_eq!(v293.identity.stainless_runtime_version, "v26.3.0");
+
+        let mut account: Account = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "name": "v2-354",
+            "email": "v2-354@example.com",
+            "status": "active",
+            "device_id": "dev-1",
+            "canonical_env": {
+                "platform": "linux",
+                "platform_raw": "linux",
+                "arch": "x64",
+                "version": "2.1.293",
+                "version_base": "2.1.293",
+                "build_time": "2026-10-07T06:36:42Z",
+                "node_version": "v26.3.0"
+            },
+            "canonical_prompt_env": {},
+            "canonical_process": {},
+            "request_backend": TUI_V2,
+            "tui_cli_version": "2.1.354",
+            "created_at": "2026-10-01T00:00:00Z",
+            "updated_at": "2026-10-01T00:00:00Z"
+        }))
+        .unwrap();
+
+        // 即使 CC V1 请求画像是 2.1.260 或 None，tui_v2 账号仍固定对齐自身 tui_cli_version=2.1.354。
+        for incoming in [Some(&PROFILE_2_1_260), Some(&PROFILE_2_1_293), None] {
+            let aligned = account_for_request_profile(&account, incoming);
+            assert_eq!(aligned.canonical_env["version"], "2.1.354");
+            assert_eq!(aligned.canonical_env["version_base"], "2.1.354");
+            assert_eq!(aligned.canonical_env["build_time"], "2026-12-21T03:19:29Z");
+            assert_eq!(aligned.canonical_env["node_version"], "v26.12.1");
+            assert_eq!(aligned.canonical_env["platform"], "linux");
+            // 不修改原持久账号对象。
+            assert_eq!(account.canonical_env["version"], "2.1.293");
+        }
+
+        // tui_v2 账号选择 2.1.293 时对齐 2.1.293，不受外层 2.1.260 画像干扰。
+        account.tui_cli_version = TuiCliVersion::V293;
+        let aligned_293 = account_for_request_profile(&account, Some(&PROFILE_2_1_260));
+        assert_eq!(aligned_293.canonical_env["version"], "2.1.293");
+        assert_eq!(aligned_293.canonical_env["node_version"], "v26.3.0");
+
+        // legacy 账号保持原有 CC V1 行为，不受 tui_cli_version 影响。
+        account.request_backend = "legacy".into();
+        account.tui_cli_version = TuiCliVersion::V354;
+        let legacy_aligned = account_for_request_profile(&account, Some(&PROFILE_2_1_260));
+        assert_eq!(legacy_aligned.canonical_env["version"], "2.1.260");
     }
 }
