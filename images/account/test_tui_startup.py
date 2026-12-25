@@ -120,6 +120,7 @@ class StartupTests(TestCase):
         arguments = seen[0]
         settings = json.loads(arguments[arguments.index("--settings") + 1])
         self.assertIs(settings["enableArtifact"], False)
+        self.assertIs(settings["autoCompactEnabled"], False)
         self.assertEqual(settings["permissions"]["deny"],
                          ["Artifact", "ArtifactComments", "ArtifactData", "ArtifactCheck", "DesignSync"])
         self.assertIn("工具由客户端执行", settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"])

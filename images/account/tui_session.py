@@ -832,6 +832,8 @@ class _Actor:
                     classic = {
                         # Artifact 系列在 2.1.293 默认开启，flagSettings 层的关闭优先于其它设置来源。
                         "enableArtifact": False,
+                        # 上下文压缩完全由外层客户端控制；内层受管 CLI 严禁因默认压缩窗口（如 2.1.354 opus-5-6 的 400k）擅自自动压缩触发 503。
+                        "autoCompactEnabled": False,
                         # DesignSync 没有独立开关。整名拒绝会把 CLI 自带工具移出清单，客户端工具经 MCP 前缀或
                         # 直发正文提供，不受这条规则影响。
                         "permissions": {"deny": list(SENDER_BLOCKED_TOOLS)},

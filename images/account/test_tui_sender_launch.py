@@ -392,6 +392,8 @@ class ManagedOAuthTests(TestCase):
                 self.assertEqual(environment['HTTPS_PROXY'], 'http://127.0.0.1:8476')
                 self.assertEqual(environment['ANTHROPIC_BASE_URL'], launch.ACCOUNT_ORIGIN)
                 self.assertEqual(environment['FLOWER_TUI_DIRECT_REQUIRED'], '1')
+                self.assertEqual(environment['DISABLE_AUTO_COMPACT'], '1')
+                self.assertEqual(environment['CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE'], '10000000')
                 self.assertNotIn('CLAUDE_CODE_OAUTH_TOKEN', environment)
                 self.assertNotIn('CLAUDE_CODE_PROMPT_CACHE_TTL', environment)
                 self.assertNotIn('DISABLE_PROMPT_CACHING', environment)

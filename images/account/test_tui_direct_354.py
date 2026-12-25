@@ -99,12 +99,16 @@ class Direct354LaunchTests(TestCase):
                 self.assertEqual(env_354["OTEL_EXPORTER_OTLP_ENDPOINT"], "http://127.0.0.1:8476")
                 self.assertEqual(env_354["OTEL_EXPORTER_OTLP_HEADERS"], "Authorization=Bearer tok_354_abc")
                 self.assertEqual(env_354["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
+                self.assertEqual(env_354["DISABLE_AUTO_COMPACT"], "1")
+                self.assertEqual(env_354["CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE"], "10000000")
 
                 # 2.1.293：保持 BUN_OPTIONS，不启用遥测出口；已退役的 2.1.321 拒绝启动。
                 launch.launch_session({**binding, "cli_version": "2.1.293"}, command, oauth_file=True, **base_opts)
                 env_old = workspace.call_args.kwargs["environment"]
                 self.assertIn("BUN_OPTIONS", env_old)
                 self.assertNotIn("CLAUDE_CODE_ENABLE_TELEMETRY", env_old)
+                self.assertEqual(env_old["DISABLE_AUTO_COMPACT"], "1")
+                self.assertEqual(env_old["CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE"], "10000000")
 
     def test_supported_cli_versions_gates_354_on_current_hook_and_host_catalog(self):
         """旧管理员 engine.js 摘要或旧宿主镜像不得宣告 2.1.354，且已退役的 2.1.321 不再暴露。"""

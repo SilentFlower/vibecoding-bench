@@ -723,6 +723,9 @@ def launch_session(
                                                "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "DISABLE_PROMPT_CACHING",
                                                "CLAUDE_CODE_PROMPT_CACHE_TTL")
                    if k in environment},
+                # 上下文压缩与超长判定完全归外层客户端与上游所有，内层受管进程固定禁用自动压缩并放开本地阻塞上限。
+                "DISABLE_AUTO_COMPACT": "1",
+                "CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE": "10000000",
                 "HOME": str(home), "TMPDIR": str(home / "tmp"), "PATH": "/usr/bin:/bin",
                 "SHELL": "/bin/bash", "LANG": "C.UTF-8", "TERM": "xterm-256color",
                 "ANTHROPIC_BASE_URL": url, **auth,
