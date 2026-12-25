@@ -1,8 +1,8 @@
 //! Auto Mode 集成式 `safeguard_results` 缺失兜底补齐模块。
 //!
 //! 当管理员显式开启 `mock_allow` 或 `mock_block`、入站请求携带 `dangerous_tool_use`
-//! 且上游 200 响应未返回真实 `safeguard_results` 时，按响应中实际产出的 `tool_use.id`
-//! 在生产发布侧补齐对应字段；上游已返回真实结果时原样保留，绝不覆盖。
+//! 且上游或本地预处理 200 响应未返回真实 `safeguard_results` 时，按响应中实际产出的
+//! `tool_use.id` 在生产发布侧补齐对应字段；上游已返回真实结果时原样保留，绝不覆盖。
 
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
@@ -25,14 +25,13 @@ use crate::service::response_body_codec::ResponseBodyDecoder;
 const SAFEGUARD_SSE_EVENT_LIMIT: usize = 2 * 1024 * 1024;
 /// 非流式 JSON 的原始输入与解码输出双上限（10 MiB），与 V2 单消息标准化预算一致。
 const SAFEGUARD_JSON_BODY_LIMIT: usize = 10 * 1024 * 1024;
-/// 本地辅助响应（如 AGY 进度标签）标记头，绝不参与安检补齐。
-const LOCAL_RESPONSE_HEADER: &str = "x-flower2api-local-response";
 /// `mock_block` 模式下附带的本地策略拒绝说明。
 const MOCK_BLOCK_EXPLANATION: &str = "blocked by local policy";
 
 /// 对 200 `/v1/messages` 响应执行缺失 `safeguard_results` 兜底补齐。
 ///
-/// 须在共享生成的生产发布侧调用，确保订阅回放与首次生成拿到同一份结果且不提前消费订阅读者。
+/// 须在共享生成的生产发布侧或本地预处理 200 出口调用，确保订阅回放与首次生成拿到同一份结果、
+/// 不提前消费订阅读者，且保留原有响应头（如 `x-flower2api-local-response`）与用量字段。
 ///
 /// @param response 上游或本地生成的 HTTP 响应。
 /// @param mode 本次生成冻结的 `AutoModeSafeguardMode`。
@@ -41,10 +40,7 @@ pub(in crate::service) async fn apply_safeguard_fallback(
     response: Response,
     mode: AutoModeSafeguardMode,
 ) -> Response {
-    if !mode.is_active()
-        || response.status() != StatusCode::OK
-        || response.headers().contains_key(LOCAL_RESPONSE_HEADER)
-    {
+    if !mode.is_active() || response.status() != StatusCode::OK {
         return response;
     }
 
@@ -1027,21 +1023,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skips_local_response_and_non_200() {
-        let local = Response::builder()
+    async fn applies_to_local_summary_preserving_header_and_skips_non_200() {
+        let header = "x-flower2api-local-response";
+        let local_json = Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/json")
-            .header(LOCAL_RESPONSE_HEADER, "agy_agent_summary")
+            .header(header, "agy_agent_summary")
             .body(Body::from(
-                r#"{"id":"m1","type":"message","role":"assistant","content":[]}"#,
+                r#"{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"Reading a.rs"}],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0}}"#,
             ))
             .unwrap();
-        let out = apply_safeguard_fallback(local, AutoModeSafeguardMode::MockAllow).await;
+        let out_json = apply_safeguard_fallback(local_json, AutoModeSafeguardMode::MockAllow).await;
+        assert_eq!(out_json.headers()[header], "agy_agent_summary");
         let parsed: Value = serde_json::from_slice(
-            &out.into_body().collect().await.unwrap().to_bytes(),
+            &out_json.into_body().collect().await.unwrap().to_bytes(),
         )
         .unwrap();
-        assert!(parsed.get("safeguard_results").is_none());
+        assert_eq!(parsed["usage"]["input_tokens"], 0);
+        assert_eq!(parsed["usage"]["output_tokens"], 0);
+        assert_eq!(
+            parsed["safeguard_results"],
+            json!([{"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses": {}}}])
+        );
+
+        let local_sse = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .header(header, "agy_agent_summary")
+            .body(Body::from(concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"cache_read_input_tokens\":0}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Reading a.rs\"}}\n\n",
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"cache_read_input_tokens\":0}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            )))
+            .unwrap();
+        let out_sse = apply_safeguard_fallback(local_sse, AutoModeSafeguardMode::MockBlock).await;
+        assert_eq!(out_sse.headers()[header], "agy_agent_summary");
+        let sse_events = collect_sse_events(out_sse).await;
+        let delta = sse_events
+            .iter()
+            .find(|event| event["type"] == "message_delta")
+            .expect("应保留 message_delta");
+        assert_eq!(delta["delta"]["stop_reason"], "end_turn");
+        assert_eq!(delta["usage"]["input_tokens"], 0);
+        assert_eq!(delta["usage"]["output_tokens"], 0);
+        assert_eq!(
+            delta["delta"]["safeguard_results"],
+            json!([{"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses": {}}}])
+        );
+
+        let passthrough = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .header(header, "agy_agent_summary")
+            .body(Body::from(
+                r#"{"id":"m3","type":"message","role":"assistant","content":[]}"#,
+            ))
+            .unwrap();
+        let out_pass =
+            apply_safeguard_fallback(passthrough, AutoModeSafeguardMode::Passthrough).await;
+        let pass_parsed: Value = serde_json::from_slice(
+            &out_pass.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(pass_parsed.get("safeguard_results").is_none());
 
         let err = Response::builder()
             .status(StatusCode::BAD_REQUEST)

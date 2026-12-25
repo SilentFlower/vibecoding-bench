@@ -1959,3 +1959,208 @@ async fn tui_subagent_failover_roundtrip() {
     service.warmup_intercept_config.write().await.auto_mode_safeguard_mode =
         AutoModeSafeguardMode::Passthrough;
 }
+
+/// 核对本地预处理 mock（suggestion、away_summary、cli_bg_status）在入站声明 `dangerous_tool_use`
+/// 且开启 `intercept_auto_mode_safeguard_mode` 时补齐空 `tool_uses` 的 `safeguard_results`，避免
+/// Claude Code 在辅助分叉请求结束后锁存整条会话回退本地分类器；未开启或未声明时不注入。@return 无。
+#[tokio::test]
+async fn local_preprocess_mocks_inject_safeguard_results_when_request_declares_dangerous_tool_use() {
+    use super::{
+        AWAY_SUMMARY_PROMPT, AssistantPrefillInterceptConfig, AutoModeSafeguardMode,
+        CliBgStatusClassifierConfig, CliBgStatusClassifierMode, GeminiService,
+    };
+
+    let gateway = test_gateway_service().await;
+    gateway
+        .settings_store
+        .upsert_many(&HashMap::from([
+            ("allowed_claude_code_versions".into(), "2.1.293".into()),
+            ("intercept_warmup_suggestion_enabled".into(), "true".into()),
+            ("intercept_warmup_away_summary_enabled".into(), "true".into()),
+            ("intercept_auto_mode_safeguard_mode".into(), "mock_allow".into()),
+        ]))
+        .await
+        .unwrap();
+    gateway.reload_access_policy().await.unwrap();
+    gateway.reload_warmup_intercept_config().await.unwrap();
+    *gateway.assistant_prefill_intercept_config.write().await = AssistantPrefillInterceptConfig {
+        enabled: true,
+        models: vec!["claude-sonnet-5".to_owned()],
+    };
+    *gateway.cli_bg_status_classifier_config.write().await = CliBgStatusClassifierConfig {
+        mode: CliBgStatusClassifierMode::Mock,
+        models: vec!["claude-fable-5-1".to_owned()],
+    };
+
+    let gemini = Arc::new(GeminiService::new(gateway.account_svc.tui_database()));
+    let api = ApiToken {
+        id: 1,
+        name: "合成调用方".into(),
+        token: "synthetic-local-safeguard".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let expected_safeguard = json!([{
+        "type": "dangerous_tool_use",
+        "status": {
+            "type": "available",
+            "tool_uses": {},
+        },
+    }]);
+    let safeguard_field = json!([{
+        "type": "dangerous_tool_use",
+        "classifier_context": {"permission_mode": "auto"},
+    }]);
+
+    let make_headers = |app: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-session-id",
+            HeaderValue::from_static("8dfd6fef-6d14-4e5d-b179-cef20132f120"),
+        );
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.293 (external, cli)"),
+        );
+        headers.insert("x-app", HeaderValue::from_str(app).unwrap());
+        headers
+    };
+    let send = |payload: Value, app: &str| {
+        let gateway = &gateway;
+        let gemini = gemini.clone();
+        let api = api.clone();
+        let headers = make_headers(app);
+        async move {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .extension(gemini)
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            *req.headers_mut() = headers;
+            gateway.handle_request(req, Some(&api)).await
+        }
+    };
+    let parse_sse = |bytes: &[u8]| -> Vec<Value> {
+        std::str::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|payload| serde_json::from_str::<Value>(payload).unwrap())
+            .collect()
+    };
+
+    // 1. AGY 路径 suggestion SSE（命中线上真实复现场景）与 away_summary JSON
+    let mut agy_suggestion = json!({
+        "model": "gemini-4-neon",
+        "max_tokens": 64,
+        "stream": true,
+        "safeguards": safeguard_field,
+        "messages": [
+            {"role": "assistant", "content": "合成回答"},
+            {"role": "user", "content": [{"type": "text", "text": "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]"}]},
+        ],
+    });
+    let resp = send(agy_suggestion.clone(), "cli").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let wire = body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+    let events = parse_sse(&wire);
+    let delta = events
+        .iter()
+        .find(|event| event["type"] == "message_delta")
+        .expect("AGY suggestion SSE 应含 message_delta");
+    assert_eq!(delta["delta"]["safeguard_results"], expected_safeguard);
+
+    let agy_away_json = json!({
+        "model": "gemini-4-neon",
+        "max_tokens": 64,
+        "stream": false,
+        "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+        "safeguards": safeguard_field,
+        "messages": [
+            {"role": "assistant", "content": "合成回答"},
+            {"role": "user", "content": [{"type": "text", "text": AWAY_SUMMARY_PROMPT}]},
+        ],
+    });
+    let resp = send(agy_away_json, "cli").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_json: Value =
+        serde_json::from_slice(&body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body_json["id"], "msg_mock_away_summary");
+    assert_eq!(body_json["safeguard_results"], expected_safeguard);
+
+    // 2. CC 路径 suggestion SSE、cli_bg_status JSON 与 assistant_prefill 400
+    let cc_suggestion = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 64,
+        "stream": true,
+        "safeguards": safeguard_field,
+        "messages": [
+            {"role": "assistant", "content": "合成回答"},
+            {"role": "user", "content": [{"type": "text", "text": "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]"}]},
+        ],
+    });
+    let resp = send(cc_suggestion.clone(), "cli").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let wire = body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+    let events = parse_sse(&wire);
+    let delta = events
+        .iter()
+        .find(|event| event["type"] == "message_delta")
+        .expect("CC suggestion SSE 应含 message_delta");
+    assert_eq!(delta["delta"]["safeguard_results"], expected_safeguard);
+
+    let mut bg_status = cli_bg_status_classifier_body("working", "合成后台状态");
+    bg_status["safeguards"] = safeguard_field.clone();
+    let resp = send(bg_status, "cli-bg").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bg_json: Value =
+        serde_json::from_slice(&body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(bg_json["id"], "msg_mock_cli_bg_status_classifier");
+    assert_eq!(bg_json["safeguard_results"], expected_safeguard);
+
+    let prefill = json!({
+        "model": "claude-sonnet-5",
+        "max_tokens": 32,
+        "safeguards": safeguard_field,
+        "messages": [
+            {"role": "user", "content": "合成问题"},
+            {"role": "assistant", "content": "半句"},
+        ],
+    });
+    let resp = send(prefill, "cli").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. 未声明 dangerous_tool_use 时不得注入 safeguard_results
+    agy_suggestion.as_object_mut().unwrap().remove("safeguards");
+    let resp = send(agy_suggestion, "cli").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let wire = body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+    let events = parse_sse(&wire);
+    let delta = events
+        .iter()
+        .find(|event| event["type"] == "message_delta")
+        .unwrap();
+    assert!(delta["delta"].get("safeguard_results").is_none());
+
+    // 4. 关闭兜底（passthrough）时即使声明 safeguards 也不得注入
+    gateway
+        .warmup_intercept_config
+        .write()
+        .await
+        .auto_mode_safeguard_mode = AutoModeSafeguardMode::Passthrough;
+    let resp = send(cc_suggestion, "cli").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let wire = body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+    let events = parse_sse(&wire);
+    let delta = events
+        .iter()
+        .find(|event| event["type"] == "message_delta")
+        .unwrap();
+    assert!(delta["delta"].get("safeguard_results").is_none());
+}

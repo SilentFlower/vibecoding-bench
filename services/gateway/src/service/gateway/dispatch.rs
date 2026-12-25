@@ -409,6 +409,20 @@ impl GatewayService {
                 return self.preprocess_warmup(kind, body).await;
             }
         };
+        let response = match response {
+            Some(response)
+                if response.status() == StatusCode::OK
+                    && crate::service::rewriter::has_dangerous_tool_use_safeguard(body) =>
+            {
+                let mode = self
+                    .warmup_intercept_config
+                    .read()
+                    .await
+                    .auto_mode_safeguard_mode;
+                Some(Self::apply_local_safeguard_fallback(response, body, mode).await)
+            }
+            other => other,
+        };
         record_preprocessing(policy, response.as_ref());
         Ok(response)
     }
@@ -432,8 +446,38 @@ impl GatewayService {
         let response = enabled
             .then(|| warmup_intercept_response(kind, config, body))
             .transpose()?;
+        let response = match response {
+            Some(response) => Some(
+                Self::apply_local_safeguard_fallback(response, body, config.auto_mode_safeguard_mode)
+                    .await,
+            ),
+            None => None,
+        };
         record_preprocessing(kind.as_str(), response.as_ref());
         Ok(response)
+    }
+
+    /// 为声明了 `dangerous_tool_use` 的本地预处理 200 响应补齐缺失的 `safeguard_results`。
+    ///
+    /// Claude Code 的分叉辅助请求（如 `prompt_suggestion`、`away_summary`）会继承主会话的
+    /// `safeguards` 以复用缓存前缀；若本地 mock 返回不含 `safeguard_results` 的响应，客户端
+    /// 会在 `message_stop` 永久锁存该进程为服务端分类器不可用并回退本地分类器。
+    ///
+    /// @param response 本地构造的 HTTP 响应。
+    /// @param body 入站逻辑请求体。
+    /// @param config_mode 当前生效的 `intercept_auto_mode_safeguard_mode`。
+    /// @return 原样透传或已补齐 `safeguard_results` 的响应。
+    async fn apply_local_safeguard_fallback(
+        response: Response,
+        body: &JsonValue,
+        config_mode: AutoModeSafeguardMode,
+    ) -> Response {
+        if !config_mode.is_active()
+            || !crate::service::rewriter::has_dangerous_tool_use_safeguard(body)
+        {
+            return response;
+        }
+        safeguard_fallback::apply_safeguard_fallback(response, config_mode).await
     }
 
     pub(super) async fn handle_request_inner(

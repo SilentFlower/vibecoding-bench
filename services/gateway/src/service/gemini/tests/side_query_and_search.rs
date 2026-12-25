@@ -1963,3 +1963,142 @@ async fn portable_history_falls_back_from_exhausted_or_limited_receipt_account()
     waiter_2.abort();
     drop(held_slot);
 }
+
+/// 核对 AGY 本地进度摘要响应（`agy_agent_summary`）在声明 `dangerous_tool_use` 且启用
+/// 兜底模拟时补齐空 `tool_uses` 的 `safeguard_results`，同时保留零计费回执头与零用量；
+/// `passthrough` 或未声明 `dangerous_tool_use` 时保持原样。@return 无。
+#[tokio::test]
+async fn agy_agent_summary_injects_safeguard_results_and_preserves_local_receipt() {
+    use axum::body::to_bytes;
+
+    use crate::service::agent_summary::{AGENT_SUMMARY_EXAMPLES, AGENT_SUMMARY_HEADER};
+    use crate::service::gateway::AutoModeSafeguardMode;
+
+    let (service, account_svc, token, turn) = websearch_tool_turn_fixture().await;
+    let model = turn.model.requested.clone();
+    let prompt = format!("{AGENT_SUMMARY_HEADER}{AGENT_SUMMARY_EXAMPLES}");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-claude-code-session-id",
+        "synthetic-agent-summary".parse().unwrap(),
+    );
+    let expected_safeguard = json!([{
+        "type": "dangerous_tool_use",
+        "status": {
+            "type": "available",
+            "tool_uses": {},
+        },
+    }]);
+    let zero_usage = json!({
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_input_tokens": 0,
+    });
+    let call_summary = |streaming: bool,
+                        request_has_safeguard: bool,
+                        safeguard_config_mode: AutoModeSafeguardMode| {
+        let service = service.clone();
+        let account_svc = account_svc.clone();
+        let token = token.clone();
+        let model = model.clone();
+        let prompt = prompt.clone();
+        let headers = headers.clone();
+        async move {
+            let mut request = json!({
+                "model": model,
+                "max_tokens": 128,
+                "stream": streaming,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "toolu_summary_1",
+                            "name": "Read",
+                            "input": {"file_path": "/fixture/main.rs"},
+                        }],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "toolu_summary_1", "content": "ok"},
+                            {"type": "text", "text": prompt},
+                        ],
+                    },
+                ],
+            });
+            if request_has_safeguard {
+                request["safeguards"] = json!([{
+                    "type": "dangerous_tool_use",
+                    "classifier_context": {"permission_mode": "auto"},
+                }]);
+            }
+            generate_messages(
+                service,
+                account_svc,
+                token,
+                MessagesIngress {
+                    raw: Bytes::from(request.to_string()),
+                    request,
+                    headers: headers.clone(),
+                    session: RequestSession::agy_messages(1, &headers, &Value::Null),
+                    auxiliary: MessagesAuxiliary::SideQuery,
+                    started: Instant::now(),
+                    cutover: None,
+                    full_egress: false,
+                    safeguard_config_mode,
+                    request_has_safeguard,
+                },
+            )
+            .await
+        }
+    };
+
+    // 1. SSE + MockAllow：保留回执头和零用量，并补齐 safeguard_results
+    let sse_resp = call_summary(true, true, AutoModeSafeguardMode::MockAllow).await;
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert_eq!(
+        sse_resp.headers()["x-flower2api-local-response"],
+        "agy_agent_summary"
+    );
+    let sse_bytes = to_bytes(sse_resp.into_body(), 16 * 1024).await.unwrap();
+    let events: Vec<Value> = std::str::from_utf8(&sse_bytes)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|payload| serde_json::from_str::<Value>(payload).unwrap())
+        .collect();
+    assert_eq!(events[0]["message"]["usage"], zero_usage);
+    let delta = events
+        .iter()
+        .find(|event| event["type"] == "message_delta")
+        .expect("AGY 本地进度 SSE 应含 message_delta");
+    assert_eq!(delta["delta"]["stop_reason"], "end_turn");
+    assert_eq!(delta["usage"], zero_usage);
+    assert_eq!(delta["delta"]["safeguard_results"], expected_safeguard);
+
+    // 2. JSON + MockBlock：保留回执头和零用量，并补齐 safeguard_results
+    let json_resp = call_summary(false, true, AutoModeSafeguardMode::MockBlock).await;
+    assert_eq!(json_resp.status(), StatusCode::OK);
+    assert_eq!(
+        json_resp.headers()["x-flower2api-local-response"],
+        "agy_agent_summary"
+    );
+    let body: Value =
+        serde_json::from_slice(&to_bytes(json_resp.into_body(), 16 * 1024).await.unwrap()).unwrap();
+    assert_eq!(body["usage"], zero_usage);
+    assert_eq!(body["stop_reason"], "end_turn");
+    assert_eq!(body["safeguard_results"], expected_safeguard);
+
+    // 3. 未声明 safeguards 或 passthrough 时不得注入
+    for (has_sg, mode) in [
+        (false, AutoModeSafeguardMode::MockAllow),
+        (true, AutoModeSafeguardMode::Passthrough),
+    ] {
+        let resp = call_summary(false, has_sg, mode).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 16 * 1024).await.unwrap()).unwrap();
+        assert!(body.get("safeguard_results").is_none());
+    }
+}

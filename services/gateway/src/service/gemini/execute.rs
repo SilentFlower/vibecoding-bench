@@ -230,9 +230,16 @@ pub(in crate::service) async fn generate_messages(
                 return Err(AppError::ServiceUnavailable("AGY账号不可用".into()));
             }
             // 摘要重带已经完成的结果，只生成本地状态。工具归属和响应缓存继续由主请求持有。
+            // 若分叉摘要请求携带 dangerous_tool_use 且开启兜底模拟，补齐空 tool_uses 避免客户端锁存回退。
             diagnostics::error_stage("agy_agent_summary");
             diagnostics::local_outcome("local_response");
-            return Ok(agent_summary_response(summary, model, streaming));
+            let response = agent_summary_response(summary, model, streaming);
+            let safeguard_mode = if input.request_has_safeguard {
+                input.safeguard_config_mode
+            } else {
+                AutoModeSafeguardMode::Passthrough
+            };
+            return Ok(safeguard_fallback::apply_safeguard_fallback(response, safeguard_mode).await);
         }
         execute(
             service,
