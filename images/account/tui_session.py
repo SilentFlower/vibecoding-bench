@@ -301,6 +301,37 @@ class _StaleReceipt(ValueError):
     """迟到或重复的私有查询，只结束本次查询。"""
 
 
+# 仅映射内部静态 ValueError 文案至固定 ASCII 枚举，避免日志泄露任何业务正文或参数。
+_CALLBACK_FAILURE_REASONS = {
+    "直发签名块缺少原生证明": "signed_block_invalid",
+    "思考增量与原版签名块不一致": "thinking_signature_mismatch",
+    "原生直发终态后收到新的分片": "chunk_after_stop",
+    "原生直发分片索引无效": "chunk_index_invalid",
+    "原生工具索引重复": "duplicate_tool_index",
+    "原版模型返回了未声明的客户端工具": "undeclared_direct_tool",
+    "未知直发增量": "unknown_direct_chunk",
+    "公开文本增量与官方步骤结果不符": "answer_digest_mismatch",
+    "模型流报告错误或在终态后继续": "wire_error_or_after_stop",
+    "模型内容块索引无效": "wire_block_index_invalid",
+    "模型流缺少首帧": "wire_missing_message_start",
+    "模型内容块无效": "wire_block_invalid",
+    "模型工具不属于本轮声明": "wire_undeclared_tool",
+    "工具参数超过可续轮的正文上限": "wire_tool_args_too_large",
+    "模型工具输入必须是对象": "wire_tool_input_not_object",
+    "工具终态缺少原工具组": "wire_tool_stop_without_tools",
+    "模型流的边界或顺序无效": "wire_sequence_invalid",
+}
+
+
+def _callback_failure_reason(error):
+    """提取回调异常对应的脱敏固定原因码。
+
+    @param error 捕获到的回调异常对象。
+    @return 命中白名单时返回固定原因枚举，否则返回 None。
+    """
+    return _CALLBACK_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None
+
+
 class _Callback(BaseHTTPRequestHandler):
     """只在当前会话的回环端口接收原版 Mod 回执。"""
 
@@ -423,8 +454,9 @@ class _Callback(BaseHTTPRequestHandler):
                 "/begin", "/results", "/end", "/complete", "/failed", "/reply",
                 "/transport/offer", "/transport/status",
                 "/direct/permit", "/direct/response", "/direct/extra-body", "/direct/reply",
+                "/direct-chunk", "/direct-signed", "/repair-history",
             ) else "callback"
-            actor.abort(error, stage=stage)
+            actor.abort(error, stage=stage, reason=_callback_failure_reason(error))
             self.close_connection = True
             if not getattr(self, "model_stream_started", False):
                 with suppress(OSError):
@@ -2582,6 +2614,27 @@ class SessionDriver:
             return False
         return self.checkpoints.waiting_revision(original, revision)
 
+    def _unrelated_checkpoint(self, actor_key, returned):
+        """核对持久化检查点是否与当前提交的工具回执完全无关，避免旧根修订误伤新分支。
+
+        @param actor_key 当前查询的会话身份。
+        @param returned 本次提交的 tool_result 块列表。
+        @return 检查点存在且与本次工具 ID 集合无任何交集时返回 True。
+        """
+        proof = self.checkpoints.find(actor_key, for_fork=True)
+        if proof is None:
+            return False
+        expected_ids = {
+            block["id"] for block in proof[2]
+            if isinstance(block, dict) and block.get("type") == "tool_use" and isinstance(block.get("id"), str)
+        }
+        returned_ids = {
+            block["tool_use_id"] for block in returned
+            if isinstance(block, dict) and isinstance(block.get("tool_use_id"), str)
+        }
+        # 只要与检查点存在任一工具 ID 重叠就继续保留原 409 防重，防止部分回执绕过保护。
+        return bool(expected_ids) and bool(returned_ids) and expected_ids.isdisjoint(returned_ids)
+
     def _retire(self, actor):
         with actor.changed:
             directory, actor.credential_dir = actor.credential_dir, None
@@ -3107,11 +3160,15 @@ class SessionDriver:
             receipt_group = self.checkpoints.agent_tool(
                 session_scope, receipt_prefix, receipt_ids, fork=receipt_question,
             )
-            if (receipt_group is None and is_native and reservation["continuation_only"]
+            if (receipt_group is None and reservation["continuation_only"]
                     and reservation.get("receipt_generation") is None):
                 original_group = self.checkpoints.agent_tool(session_scope, receipt_prefix, receipt_ids, fork=True)
-                if self._rewritten_receipt(messages, receipt_prefix, original_group, input_format):
+                if is_native and self._rewritten_receipt(messages, receipt_prefix, original_group, input_format):
                     raise InputRejection("tool_history_changed", detail=ToolHistoryChangeDetail.REWRITTEN_RECEIPT)
+                if original_group is not None:
+                    # 精确前缀失配（如客户端降级或历史改写）时，无论原生 CC 还是普通 API 均须切到签发该工具组的原分支，
+                    # 既可继承原分支的防重与在途认领状态，也避免误落回根会话命中无关旧检查点。
+                    actor_key = original_group[0]
             if receipt_group is not None:
                 actor_key = receipt_group[0]
                 consumed = self.checkpoints.consumed_recovery(actor_key, receipt_group[2])
@@ -3258,7 +3315,11 @@ class SessionDriver:
                                                                 receipt_prefix, active_ttl)):
                             raise InputRejection("tool_history_changed",
                                                  detail=ToolHistoryChangeDetail.INTERRUPTED_RECEIPT) from None
-                        raise
+                        if (can_import and error.code in ("recovery_used", "outstanding_tool")
+                                and self._unrelated_checkpoint(actor_key, returned)):
+                            checkpoint = None
+                        else:
+                            raise
                     if checkpoint is None:
                         raise InputRejection(
                             "tool_history_changed" if can_import else "unrecoverable_tool",
@@ -3306,7 +3367,9 @@ class SessionDriver:
                                                                             receipt_prefix, active_ttl)):
                                         raise InputRejection("tool_history_changed",
                                                              detail=ToolHistoryChangeDetail.INTERRUPTED_RECEIPT) from None
-                                    raise
+                                    if not (can_import and error.code in ("recovery_used", "outstanding_tool")
+                                            and self._unrelated_checkpoint(actor_key, returned)):
+                                        raise
                                 detail = ToolHistoryChangeDetail.ACTOR_MISSING
                             elif claimed is not None:
                                 # 原进程仍存活且存在尚未 send 的在途预留：处于 prepare->send 真并发窗口，必须保留 409 拦截。

@@ -3,9 +3,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, redirect_stderr
 from copy import deepcopy
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 
 import test_tui_session
@@ -13,7 +14,7 @@ from tui_cold_history import ColdHistory
 from tui_messages import ModelResponseError, WireStep, encode, history_digest, receipt_snapshot
 from tui_input_policy import InputRejection, ToolHistoryChangeDetail
 from tui_reconnect import ReceiptCheckpoints
-from tui_session import _receipt_request, _receipt_retry
+from tui_session import _Callback, _callback_failure_reason, _receipt_request, _receipt_retry
 
 
 class ContinuationTests(unittest.TestCase):
@@ -523,3 +524,283 @@ class ContinuationTests(unittest.TestCase):
                     self.assertEqual(entry["exception_type"], "ValueError")
                     self.assertEqual(entry["stage"], "/begin")
                     self.assertNotIn("业务内容", log.getvalue())
+
+    def test_rewritten_branch_receipt_routes_around_stale_root_recovered_checkpoint(self):
+        """根会话残留旧 recovered 记录时，分支断流后的冷恢复与降级改写不误报 422/409 且同组防重不退化。@return 无。"""
+        fixture = test_tui_session.SessionTests()
+        session = "8c0fc293-6a10-4649-b698-938efe90d44f"
+        identity = {**fixture._identity(session), "input_format": "claude_code", "receipt_fork_session_protocol": True}
+        continuation = {**identity, "continuation_only": True}
+        base = {
+            **fixture._body(),
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.354.5be; cc_entrypoint=cli;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+            ],
+            "metadata": {"user_id": json.dumps({"session_id": session, "account_uuid": "", "device_id": "a" * 64})},
+            "tools": [
+                {"name": "ToolSearch", "input_schema": {"type": "object"}},
+                {"name": "Bash", "input_schema": {"type": "object"}},
+            ],
+        }
+        old_call = {"type": "tool_use", "id": "toolu_old_root", "name": "Bash", "input": {"command": "pwd"}}
+        branch_call = {"type": "tool_use", "id": "toolu_branch_bash", "name": "Bash", "input": {"command": "npm test"}}
+        refs = [
+            {"type": "tool_reference", "tool_name": "mcp__plugin_playwright_playwright__browser_navigate"},
+            {"type": "tool_reference", "tool_name": "Monitor"},
+        ]
+        branch_input = {
+            **base,
+            "messages": [
+                {"role": "user", "content": "检查页面并跑测试"},
+                {"role": "system", "content": "Today's date is 2026-12-26."},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_search", "name": "ToolSearch", "input": {"query": "playwright"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_search", "content": refs},
+                ]},
+                {"role": "assistant", "content": "准备执行测试"},
+                {"role": "user", "content": "开始"},
+            ],
+        }
+        branch_return = {
+            **branch_input,
+            "messages": [
+                *branch_input["messages"],
+                {"role": "assistant", "content": [branch_call]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": branch_call["id"], "content": "命令已转入后台"},
+                ]},
+                {"role": "system", "content": [
+                    {"type": "text", "text": "One of your commands was slow.", "cache_control": {"type": "ephemeral"}},
+                ]},
+            ],
+        }
+        downgraded_return = {
+            **branch_return,
+            "messages": [
+                {"role": "user", "content": "检查页面并跑测试"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_search", "name": "ToolSearch", "input": {"query": "playwright"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_search", "content": [{"type": "text", "text": "已加载"}]},
+                ]},
+                {"role": "assistant", "content": "准备执行测试"},
+                {"role": "user", "content": "开始"},
+                {"role": "assistant", "content": [branch_call]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": branch_call["id"], "content": "命令已转入后台"},
+                ]},
+            ],
+        }
+        with TemporaryDirectory() as storage, closing(fixture._driver(3)) as driver:
+            driver.managed_oauth = driver.direct_mode = True
+            driver.checkpoints = ReceiptCheckpoints(storage)
+
+            # 1. 根会话完成过一次恢复，在 receipts 表保留未过期的 state='recovered' 旧记录。
+            root_actor = fixture._offered(driver.prepare(identity, encode(base)), old_call)
+            root_key, root_rev = root_actor.identity, root_actor.receipt_revision
+            root_return = json.loads(fixture._returning(base, [old_call], old_call["id"]))
+            root_req = _receipt_request(root_return, continuation)
+            self.assertTrue(driver.checkpoints.submit(root_key, root_rev, root_req, True, attempt_id="root-rec"))
+            self.assertTrue(driver.checkpoints.finish_recovery(root_key, root_rev, "root-rec", root_req, completed=True))
+            root_actor.abort()
+            driver._retire(root_actor)
+
+            # 2. 独立分支签发 branch_call，首试已提交写入非空 request 后中途断流退场（保持 state='open'）。
+            branch_actor = fixture._offered(driver.prepare(identity, encode(branch_input)), branch_call)
+            branch_key, branch_rev = branch_actor.identity, branch_actor.receipt_revision
+            self.assertNotEqual(branch_key, root_key)
+            branch_req = _receipt_request(branch_return, continuation)
+            self.assertTrue(driver.checkpoints.submit(branch_key, branch_rev, branch_req, False))
+            branch_actor.abort()
+            driver._retire(branch_actor)
+
+            # 3. 带 tool_reference + 尾部 system 行的原样重试：冷恢复直接成功，且出站原样保留 tool_reference。
+            with closing(driver.prepare(continuation, encode(branch_return))) as recovered:
+                self.assertEqual(recovered.kind, "recovered")
+                self.assertEqual(recovered.direct_options["messages"][3]["content"][0]["content"], refs)
+
+            # 4. 客户端降级剥离 system 行改变前缀：必须路由回 branch_key 报 RECEIPT_MISMATCH，绝不误撞根会话 409。
+            with self.assertRaises(InputRejection) as mismatch:
+                driver.prepare(continuation, encode(downgraded_return))
+            self.assertEqual(mismatch.exception.code, "tool_history_changed")
+            self.assertIs(mismatch.exception.detail, ToolHistoryChangeDetail.RECEIPT_MISMATCH)
+            with closing(driver.prepare(identity, encode(downgraded_return))) as forked:
+                self.assertEqual(forked.kind, "new")
+                self.assertEqual(forked.direct_options["messages"], downgraded_return["messages"])
+
+            # 5. 安全边界 A：同一旧根工具组重放仍严格返回 409 recovery_used。
+            with self.assertRaisesRegex(InputRejection, "^recovery_used$"):
+                driver.prepare(continuation, encode(root_return))
+
+            # 6. 安全边界 B：若当前分支本身已进入 tool_started 或 recovered，剥离 system 行改前缀仍严格拦 409。
+            driver.checkpoints.new_tool(branch_key, branch_rev)
+            with self.assertRaisesRegex(InputRejection, "^outstanding_tool$"):
+                driver.prepare(continuation, encode(downgraded_return))
+
+            # 7. 无 agent_tool_history 命中时，提交与根会话完全无交集的新工具 ID 不误报根会话 409，走 ACTOR_MISSING。
+            unindexed_call = {"type": "tool_use", "id": "toolu_disjoint_new", "name": "Bash", "input": {"command": "id"}}
+            disjoint = json.loads(fixture._returning(base, [unindexed_call], unindexed_call["id"]))
+            with self.assertRaises(InputRejection) as missing:
+                driver.prepare(continuation, encode(disjoint))
+            self.assertEqual(missing.exception.code, "tool_history_changed")
+            self.assertIs(missing.exception.detail, ToolHistoryChangeDetail.ACTOR_MISSING)
+
+            # 8. 安全边界 C：多工具检查点仅交部分重叠 tool_use_id 仍须严格保留 409，禁止部分回执绕过防重。
+            multi_session = "22222222-3333-4444-5555-666666666666"
+            multi_id = {**fixture._identity(multi_session), "input_format": "claude_code", "receipt_fork_session_protocol": True}
+            multi_cont = {**multi_id, "continuation_only": True}
+            multi_body = {
+                **base,
+                "metadata": {"user_id": json.dumps({"session_id": multi_session, "account_uuid": "", "device_id": "a" * 64})},
+            }
+            pair_a = {"type": "tool_use", "id": "toolu_pair_a", "name": "Bash", "input": {"command": "echo a"}}
+            pair_b = {"type": "tool_use", "id": "toolu_pair_b", "name": "Bash", "input": {"command": "echo b"}}
+            multi_key = tuple(multi_id[k] for k in ("account_id", "environment_id", "generation", "principal_id", "session_id"))
+            multi_rev = driver.checkpoints.offer(
+                multi_key, "multi-native", history_digest(multi_body["messages"]),
+                [receipt_snapshot(pair_a), receipt_snapshot(pair_b)], 3600, agent_scope=multi_key,
+            )
+            self.assertTrue(driver.checkpoints.submit(multi_key, multi_rev, "multi-req", True, attempt_id="multi-rec"))
+            self.assertTrue(driver.checkpoints.finish_recovery(multi_key, multi_rev, "multi-rec", "multi-req", completed=True))
+            partial_overlap = json.loads(fixture._returning(multi_body, [pair_a], pair_a["id"]))
+            with self.assertRaisesRegex(InputRejection, "^recovery_used$"):
+                driver.prepare(multi_cont, encode(partial_overlap))
+
+    def test_ordinary_api_rewritten_prefix_preserves_branch_anti_duplication(self):
+        """普通 API 前缀改写时仍定位到原分支，不因根会话旧 recovered 检查点绕过原分支在途认领与 409 防重。@return 无。"""
+        fixture = test_tui_session.SessionTests()
+        session = "ordinary-rewritten-branch"
+        identity = {**fixture._identity(session), "native_cold_history": True, "receipt_fork_session_protocol": True}
+        continuation = {**identity, "continuation_only": True}
+        tool = {"name": "Bash", "input_schema": {"type": "object"}}
+        root_body = {**fixture._body(), "tools": [tool]}
+        root_call = {"type": "tool_use", "id": "toolu_ord_root", "name": "Bash", "input": {"command": "pwd"}}
+        branch_call = {"type": "tool_use", "id": "toolu_ord_branch", "name": "Bash", "input": {"command": "ls"}}
+        branch_input = {
+            **root_body,
+            "messages": [
+                {"role": "user", "content": "分支首问"},
+                {"role": "assistant", "content": "收到"},
+                {"role": "user", "content": "执行检查"},
+            ],
+        }
+        branch_return = {
+            **branch_input,
+            "messages": [
+                *branch_input["messages"],
+                {"role": "assistant", "content": [branch_call]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": branch_call["id"], "content": "ok"}]},
+            ],
+        }
+        rewritten_return = {
+            **root_body,
+            "messages": [
+                {"role": "user", "content": "压缩后的摘要历史"},
+                {"role": "assistant", "content": [branch_call]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": branch_call["id"], "content": "ok"}]},
+            ],
+        }
+        with TemporaryDirectory() as storage, closing(fixture._driver(3)) as driver:
+            driver.managed_oauth = driver.direct_mode = True
+            driver.checkpoints = ReceiptCheckpoints(storage)
+
+            # 1. 根会话残留旧 recovered 记录。
+            root_actor = fixture._offered(driver.prepare(identity, encode(root_body)), root_call)
+            root_key, root_rev = root_actor.identity, root_actor.receipt_revision
+            root_ret = json.loads(fixture._returning(root_body, [root_call], root_call["id"]))
+            root_req = _receipt_request(root_ret, continuation)
+            self.assertTrue(driver.checkpoints.submit(root_key, root_rev, root_req, True, attempt_id="ord-root"))
+            self.assertTrue(driver.checkpoints.finish_recovery(root_key, root_rev, "ord-root", root_req, completed=True))
+            root_actor.abort()
+            driver._retire(root_actor)
+
+            # 2. 独立分支签发 branch_call，且处于 prepare->send 未发送真并发窗口。
+            branch_actor = fixture._offered(driver.prepare(identity, encode(branch_input)), branch_call)
+            branch_key, branch_rev = branch_actor.identity, branch_actor.receipt_revision
+            self.assertNotEqual(branch_key, root_key)
+            with closing(driver.prepare(continuation, encode(branch_return))) as live_claim:
+                self.assertIs(live_claim.actor, branch_actor)
+                branch_actor.finished = False
+                with self.assertRaises(InputRejection) as racing:
+                    driver.prepare(continuation, encode(rewritten_return))
+                self.assertEqual(racing.exception.code, "tool_history_changed")
+                # 必须返回 ACTOR_DEAD_OR_CLAIMED（网关不放行 source_distinct），绝不能落回根会话报 ACTOR_MISSING。
+                self.assertIs(racing.exception.detail, ToolHistoryChangeDetail.ACTOR_DEAD_OR_CLAIMED)
+
+            # 3. 分支退场且已进入 tool_started：前缀改写仍严格返回 409 outstanding_tool。
+            branch_req = _receipt_request(branch_return, continuation)
+            self.assertTrue(driver.checkpoints.submit(branch_key, branch_rev, branch_req, False))
+            driver.checkpoints.new_tool(branch_key, branch_rev)
+            branch_actor.abort()
+            driver._retire(branch_actor)
+            with self.assertRaisesRegex(InputRejection, "^outstanding_tool$"):
+                driver.prepare(continuation, encode(rewritten_return))
+
+            # 4. 分支已完成恢复：前缀改写仍严格返回 409 recovery_used。
+            branch_call_2 = {"type": "tool_use", "id": "toolu_ord_branch_2", "name": "Bash", "input": {"command": "date"}}
+            branch_actor_2 = fixture._offered(driver.prepare(identity, encode(branch_input)), branch_call_2)
+            branch_key_2, branch_rev_2 = branch_actor_2.identity, branch_actor_2.receipt_revision
+            branch_return_2 = {
+                **branch_input,
+                "messages": [
+                    *branch_input["messages"],
+                    {"role": "assistant", "content": [branch_call_2]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": branch_call_2["id"], "content": "ok"}]},
+                ],
+            }
+            rewritten_return_2 = {
+                **root_body,
+                "messages": [
+                    {"role": "user", "content": "压缩后的摘要历史2"},
+                    {"role": "assistant", "content": [branch_call_2]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": branch_call_2["id"], "content": "ok"}]},
+                ],
+            }
+            req_2 = _receipt_request(branch_return_2, continuation)
+            self.assertTrue(driver.checkpoints.submit(branch_key_2, branch_rev_2, req_2, True, attempt_id="ord-b2"))
+            self.assertTrue(driver.checkpoints.finish_recovery(branch_key_2, branch_rev_2, "ord-b2", req_2, completed=True))
+            branch_actor_2.abort()
+            driver._retire(branch_actor_2)
+            with self.assertRaisesRegex(InputRejection, "^recovery_used$"):
+                driver.prepare(continuation, encode(rewritten_return_2))
+
+    def test_direct_callback_value_error_logs_specific_stage_and_sanitized_reason(self):
+        """直发流回调抛出 ValueError 时记录精确路径 stage 与脱敏固定 reason，且不泄露动态文案。@return 无。"""
+        fixture = test_tui_session.SessionTests()
+        cases = (
+            ("/direct-chunk", ValueError("原版模型返回了未声明的客户端工具"), "undeclared_direct_tool"),
+            ("/direct-signed", ValueError("思考增量与原版签名块不一致"), "thinking_signature_mismatch"),
+            ("/repair-history", ValueError("包含敏感业务原文不应落日志"), None),
+        )
+        for path, exc, expected_reason in cases:
+            with self.subTest(path=path, reason=expected_reason), closing(fixture._driver()) as driver:
+                driver.managed_oauth = driver.direct_mode = True
+                cb_id = {**fixture._identity("cb-" + path.strip("/")), "native_cold_history": True}
+                with closing(driver.prepare(cb_id, encode(fixture._body()))) as handle:
+                    actor = handle.actor
+                    actor.step = WireStep([])
+                    actor.step.claimed = True
+                    actor.callback = lambda *_args, _exc=exc: (_ for _ in ()).throw(_exc)
+                    handler = _Callback.__new__(_Callback)
+                    handler.path = path
+                    payload = b"{}"
+                    handler.headers = {"Authorization": "Bearer " + actor.bearer, "Content-Length": str(len(payload))}
+                    handler.rfile = BytesIO(payload)
+                    handler.wfile = BytesIO()
+                    handler.server = SimpleNamespace(actor=actor)
+                    handler.close_connection = False
+                    handler.send_error = lambda *_a, **_kw: None
+                    log = StringIO()
+                    with redirect_stderr(log):
+                        handler.do_POST()
+                    entry = json.loads(log.getvalue())
+                    self.assertEqual(entry["stage"], path)
+                    self.assertEqual(entry["exception_type"], "ValueError")
+                    self.assertEqual(entry.get("reason"), expected_reason)
+                    self.assertNotIn("敏感业务原文", log.getvalue())
+        self.assertEqual(_callback_failure_reason(RuntimeError("原版模型返回了未声明的客户端工具")), None)
+

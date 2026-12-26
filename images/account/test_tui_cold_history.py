@@ -1565,3 +1565,121 @@ class ColdHistoryTests(TestCase):
         self.assertFalse(ordinary_plan.native_cc)
         self.assertTrue(ordinary_plan.explicit_cache())
 
+    def test_native_cc_tool_reference_results_project_for_terminal_and_keep_provider_blocks(self):
+        """原生 CC 历史中的 ToolSearch tool_reference 块可投影冷导入，非法结构与普通 API 继续拒绝。@return 无。"""
+        marker_1h = {"type": "ephemeral", "ttl": "1h"}
+        refs = [
+            {"type": "tool_reference", "tool_name": "mcp__plugin_playwright_playwright__browser_navigate"},
+            {"type": "tool_reference", "tool_name": "Monitor", "cache_control": marker_1h},
+        ]
+        body = {
+            "model": self.body["model"],
+            "max_tokens": 128,
+            "stream": True,
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.354.5be; cc_entrypoint=cli;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+            ],
+            "tools": [
+                {"name": "ToolSearch", "input_schema": {"type": "object"}},
+                {"name": "Bash", "input_schema": {"type": "object"}},
+            ],
+            "messages": [
+                {"role": "user", "content": "打开本地页面检查"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_search", "name": "ToolSearch", "input": {"query": "playwright"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_search", "content": refs},
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_bash", "name": "Bash", "input": {"command": "true"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_bash", "content": "命令转入后台"},
+                ]},
+                {"role": "system", "content": [
+                    {"type": "text", "text": "One of your commands was slow.", "cache_control": {"type": "ephemeral"}},
+                ]},
+            ],
+        }
+        plan = ColdHistory.from_cc(body, restoring_receipt=True, cache_ttl="1h", direct_options={})
+        self.assertIsNotNone(plan)
+        self.assertTrue(plan.projected_messages)
+        projected_items = plan.history[2]["content"][0]["content"]
+        self.assertEqual([item["type"] for item in projected_items], ["text", "text"])
+        self.assertTrue(all(item["text"].startswith("[tool_reference ") for item in projected_items))
+        # 原生消息仍保留原 tool_reference 块，嵌套 1h 断点与 cache_ttl='5m' 冲突时须禁用自动缓存。
+        self.assertEqual(body["messages"][2]["content"][0]["content"], refs)
+        self.assertFalse(plan.explicit_cache())
+        self.assertTrue(ColdHistory.from_cc(body, restoring_receipt=True, cache_ttl="5m", direct_options={}).explicit_cache())
+
+        # 使用尚未投影的同轮计划恢复含原始 tool_reference 块的消息，确认投影生效且原 1h 断点在 5m 策略下禁用自动缓存。
+        plain_body = deepcopy(body)
+        plain_body["messages"][2]["content"][0]["content"] = "普通工具结果"
+        unprojected_5m = ColdHistory.from_cc(plain_body, restoring_receipt=True, cache_ttl="5m", direct_options={})
+        self.assertIsNotNone(unprojected_5m)
+        self.assertFalse(unprojected_5m.projected_messages)
+        resumed = unprojected_5m.resume_receipts(body["messages"][:-1])
+        self.assertIsNotNone(resumed)
+        self.assertTrue(resumed.projected_messages)
+        self.assertEqual([item["type"] for item in resumed.history[2]["content"][0]["content"]], ["text", "text"])
+        self.assertTrue(resumed.explicit_cache())
+
+        # 非法 tool_reference 块继续拒绝。
+        for bad in (
+            {"type": "tool_reference"},
+            {"type": "tool_reference", "tool_name": ""},
+            {"type": "tool_reference", "tool_name": "Monitor", "extra": True},
+            {"type": "tool_reference", "tool_name": "Monitor", "cache_control": {"type": "invalid"}},
+        ):
+            with self.subTest(bad=bad):
+                broken = deepcopy(body)
+                broken["messages"][2]["content"][0]["content"] = [bad]
+                self.assertIsNone(ColdHistory.from_cc(broken, restoring_receipt=True, direct_options={}))
+
+        # 普通非 CC API（native_cc=False）不投影 tool_reference。
+        ordinary = {
+            "model": self.body["model"],
+            "max_tokens": 128,
+            "tools": body["tools"],
+            "messages": [*body["messages"][:3], {"role": "assistant", "content": "收到"}, {"role": "user", "content": "继续"}],
+        }
+        self.assertIsNone(ColdHistory.from_request(ordinary, direct_options={}))
+
+    def test_paired_provider_messages_preserves_parallel_tool_results_across_system_rows(self):
+        """并行工具回执间夹有消息级 system 行时，paired_provider_messages 不重复补入错误回执，真实缺失仍修复。@return 无。"""
+        refs = [{"type": "tool_reference", "tool_name": "Monitor"}]
+        parallel = [
+            {"role": "user", "content": "并发查两项"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_a", "name": "ToolSearch", "input": {"query": "monitor"}},
+                {"type": "tool_use", "id": "toolu_b", "name": "Bash", "input": {"command": "true"}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_a", "content": refs},
+            ]},
+            {"role": "system", "content": [{"type": "text", "text": "Intermediate notice."}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_b", "content": "ok"},
+            ]},
+            {"role": "assistant", "content": "都查完了"},
+            {"role": "user", "content": "继续"},
+        ]
+        repaired = paired_provider_messages(parallel)
+        self.assertEqual(repaired, parallel)
+        result_ids = [
+            block["tool_use_id"]
+            for row in repaired if row["role"] == "user"
+            for block in (row["content"] if isinstance(row["content"], list) else ())
+            if block.get("type") == "tool_result"
+        ]
+        self.assertEqual(result_ids, ["toolu_a", "toolu_b"])
+
+        # 若确实缺少 toolu_b 回执即进入下一 assistant 轮，跨 system 行仍须补齐唯一一条错误回执。
+        interrupted = [*parallel[:4], parallel[5], parallel[6]]
+        fixed = paired_provider_messages(interrupted)
+        fixed_ids = [block["tool_use_id"] for block in fixed[2]["content"] if block.get("type") == "tool_result"]
+        self.assertEqual(fixed_ids, ["toolu_b", "toolu_a"])
+        self.assertTrue(fixed[2]["content"][0]["is_error"])
+

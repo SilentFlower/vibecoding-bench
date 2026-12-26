@@ -500,8 +500,10 @@ def _interrupted_calls(messages):
     """
     missing = {}
     calls = {}
-    for role, group in groupby(enumerate(messages), lambda item: item[1]["role"]):
-        if role == "assistant":
+    # 与 split_reply 一致：两条 assistant 之间的 user 与消息级 system 属于同一回复段，
+    # 避免夹在并行 tool_result 之间的 system 行提前拆组并伪造重复错误回执。
+    for is_assistant, group in groupby(enumerate(messages), lambda item: item[1]["role"] == "assistant"):
+        if is_assistant:
             calls = {}
             for index, row in group:
                 for pos, block in enumerate(_blocks(row)):
@@ -510,13 +512,16 @@ def _interrupted_calls(messages):
                         if block["id"] in calls:
                             return {}
                         calls[block["id"]] = (index, pos)
-        elif role == "user" and calls:
-            rows = list(group)
+        elif calls:
+            segment = list(group)
+            rows = [(index, row) for index, row in segment if row["role"] == "user"]
+            if not rows:
+                continue
             answers = {b["tool_use_id"] for _, row in rows for b in _blocks(row)
                        if b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str)}
             first = rows[0][0]
             # 当前组仍在交真实回执时，原调用方继续逐 ID 认领；只修复已离开的历史。
-            if rows[-1][0] < len(messages) - 1 or (not answers and any(
+            if segment[-1][0] < len(messages) - 1 or (not answers and any(
                     b.get("type") == "text" and b.get("text") for _, row in rows for b in _blocks(row))):
                 absent = {tool_id: pos for tool_id, pos in calls.items() if tool_id not in answers}
                 if absent:
@@ -542,9 +547,63 @@ def _document_placeholder(block):
     return {"type": "text", "text": f"[document {digest(block)}]"}
 
 
+def _tool_reference_block(block):
+    """校验原生工具结果中的 ToolSearch tool_reference 块。
+
+    @param block 工具结果内容块。
+    @return 是否为合法的 tool_reference 结构。
+    """
+    return (
+        isinstance(block, dict)
+        and block.keys() - {"cache_control"} == {"type", "tool_name"}
+        and block["type"] == "tool_reference"
+        and isinstance(block["tool_name"], str)
+        and bool(block["tool_name"])
+        and ("cache_control" not in block or ephemeral_marker(block["cache_control"]))
+    )
+
+
+def _project_native_tool_references(messages):
+    """将原生 CC 历史中的 tool_reference 块投影为终端文本占位，出站仍保留原块。
+
+    @param messages 已核对角色和块类型的原生消息。
+    @return 原历史或仅替换嵌套 tool_reference 的新副本。
+    """
+    projected = messages
+    for index, row in enumerate(messages):
+        blocks = row["content"]
+        if row["role"] != "user" or isinstance(blocks, str):
+            continue
+        changed = blocks
+        for position, block in enumerate(blocks):
+            if block.get("type") != "tool_result" or not isinstance(content := block.get("content"), list):
+                continue
+            nested = content
+            for offset, item in enumerate(content):
+                if _tool_reference_block(item):
+                    if nested is content:
+                        nested = content.copy()
+                    # 内层 CLI 读取 --resume 历史时不依赖外部延迟工具声明，用稳定摘要占位以兼容多版本 CLI。
+                    nested[offset] = {"type": "text", "text": f"[tool_reference {digest(item)}]"}
+            if nested is content:
+                continue
+            if changed is blocks:
+                changed = blocks.copy()
+            changed[position] = {**block, "content": nested}
+        if changed is not blocks:
+            if projected is messages:
+                projected = messages.copy()
+            projected[index] = {**row, "content": changed}
+    return projected
+
+
 def _terminal_projection(messages, *, native_cc):
     missing = {pos for group in _interrupted_calls(messages).values() for pos in group.values()}
-    projected = project_documents(messages, placeholder=_document_placeholder) if native_cc else messages
+    projected = (
+        _project_native_tool_references(project_documents(messages, placeholder=_document_placeholder))
+        if native_cc
+        else messages
+    )
     for index, row in enumerate(projected):
         blocks = _blocks(row)
         changed = blocks
@@ -1009,6 +1068,7 @@ class ColdHistory:
         """
         history = []
         receipt_calls = []
+        provider_messages = messages
         if self.system_policy == "ignore":
             messages = terminal_dialogue(messages)
             if messages is None:
@@ -1018,8 +1078,13 @@ class ColdHistory:
         if self.projected_messages:
             # 摘要已确认根输入。恢复时复用同一段终端投影，再接入后续工具及当前回执。
             messages = [*self.history, *messages[len(self.history):]]
+        projected_native = self.projected_messages
         if self.native_cc:
-            messages = project_documents(messages, placeholder=_document_placeholder)
+            projected = _project_native_tool_references(
+                project_documents(messages, placeholder=_document_placeholder)
+            )
+            projected_native = projected_native or (projected is not messages)
+            messages = projected
         for index, row in enumerate(messages):
             role = row["role"]
             if role not in ("user", "assistant"):
@@ -1068,12 +1133,12 @@ class ColdHistory:
                 ]
         # 交互 CLI 从闭合的工具结果开始读取。新模型步骤仍由受管 PTY 标记认领。
         resumed = replace(self, history=history, prompt=prompt, current_blocks=(),
-                          recovered_models=tuple(models.items()))
+                          recovered_models=tuple(models.items()), projected_messages=projected_native)
         if self.native_cc:
             resumed = replace(
                 resumed,
                 native_explicit_cache=native_provider_cache_incompatible(
-                    {"tools": list(self.tools.values()), "messages": messages},
+                    {"tools": list(self.tools.values()), "messages": provider_messages},
                     self.cache_ttl,
                     ignore_system_rows=self.system_policy == "ignore",
                 ),
