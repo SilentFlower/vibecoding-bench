@@ -914,6 +914,68 @@ class CheckpointTests(TestCase):
         self.assertFalse(full.exists())
         self.assertFalse(list((main.folder / 'shadow').iterdir()))
 
+    def test_partial_compaction_from_here_reuses_shadow_and_up_to_here_isolates(self):
+        """2.1.354 局部压缩：Summarize from here 精确复用主库影子，Summarize up to here 按前缀独立隔离不污染主库。@return 无。"""
+        self._send([QUESTION], messages=True, tools=True)
+        main = self.actors[-1]
+        brain = main.home / interactive.TRANSCRIPT / main.resume
+        transcript = brain / 'transcript.jsonl'
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_bytes('主对话\n'.encode())
+        before = main.db.read_bytes(), transcript.read_bytes()
+
+        # 1) Summarize from here：携带与主会话一致的前文，命中 exact 影子复用、剥离工具且收口后原库无损。
+        from_here_prompt = (
+            'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n'
+            'Your task is to create a detailed summary of the RECENT portion of the conversation '
+            '— the messages that follow earlier retained context.'
+        )
+        raw_from = self._submission(
+            [QUESTION, ANSWER, {'role': 'user', 'parts': [{'text': from_here_prompt}]}],
+            messages=True, tools=False,
+        )
+        raw_from.pop('client_session')
+        raw_from['shadow_session'] = self.session
+        self.owner.submit(raw_from)
+        while True:
+            kind, req, data = self.events.get(timeout=5)
+            if req == raw_from['request_id'] and kind == 'job_finalized':
+                self.assertEqual(data.get('status'), 'completed', data)
+                self.assertEqual(data.get('tui_diagnostic', {}).get('shadow_fork'), 'exact', data)
+                break
+        self.assertEqual(self.actors[-1].folder, main.folder)
+        self.assertFalse(self.actors[-1].tools)
+        self.assertIsNone(self.actors[-1].seed)
+        self.assertEqual(self.actors[-1].resume, main.resume)
+        self.assertEqual((main.db.read_bytes(), transcript.read_bytes()), before)
+
+        # 2) Summarize up to here：仅携带截断后的早期前缀且与主库末轮不同，须识别为 compaction 并在独立临时目录执行，
+        # 不复用包含后续轮次的主库（防止泄漏后续未摘要消息），也不改写主会话检查点。
+        up_to_here_prompt = (
+            'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n'
+            'Your task is to create a detailed summary of this conversation. '
+            'This summary will be placed at the start of a continuing session; '
+            'newer messages that build on this context will follow after your summary.'
+        )
+        early_question = {'role': 'user', 'parts': [{'text': '更早一轮提问'}]}
+        early_answer = {'role': 'model', 'parts': [{'text': '更早一轮独立回复正文'}]}
+        raw_up = self._submission(
+            [early_question, early_answer, {'role': 'user', 'parts': [{'text': up_to_here_prompt}]}],
+            messages=True, tools=False,
+        )
+        raw_up.pop('client_session')
+        raw_up['shadow_session'] = self.session
+        self.owner.submit(raw_up)
+        while True:
+            kind, req, data = self.events.get(timeout=5)
+            if req == raw_up['request_id'] and kind == 'job_finalized':
+                self.assertEqual(data.get('status'), 'completed', data)
+                self.assertIsNone(data.get('tui_diagnostic', {}).get('shadow_fork'), data)
+                break
+        self.assertNotEqual(self.actors[-1].folder, main.folder)
+        self.assertFalse(self.actors[-1].tools)
+        self.assertEqual((main.db.read_bytes(), transcript.read_bytes()), before)
+
     def test_shadow_crash_recovers_before_next_access(self):
         """影子退出前崩溃后，下一次读取先还原原生检查点并移除遗留凭据。@return 无。"""
         self._send([QUESTION], messages=True)

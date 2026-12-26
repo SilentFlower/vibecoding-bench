@@ -7805,6 +7805,26 @@ for bad_prefixed in (
     '<tools-used-before-summary>unclosed\n' + custom_lang_title,
 ):
     assert sup._messages_auxiliary(make_val([{'role': 'user', 'parts': [{'text': bad_prefixed}]}]), bad_prefixed) is None
+
+# 验证 2.1.354 全量压缩与两类 /rewind 局部压缩（Summarize from here / up to here）均在剥离工具后识别为 compaction。
+for compact_prompt in (
+    'CRITICAL: Respond with TEXT ONLY. Your task is to create a detailed summary of the conversation so far.',
+    'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n'
+    'Your task is to create a detailed summary of the RECENT portion of the conversation — the messages that follow earlier retained context.',
+    'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n'
+    'Your task is to create a detailed summary of this conversation. '
+    'This summary will be placed at the start of a continuing session; newer messages that build on this context will follow after your summary.',
+):
+    history_rows = [{'role': 'model', 'parts': [{'text': 'ok'}]}, {'role': 'user', 'parts': [{'text': compact_prompt}]}]
+    assert sup._messages_auxiliary(make_val(history_rows), compact_prompt) == 'compaction'
+    assert sup._messages_auxiliary(make_val(history_rows, tools=turn0), compact_prompt) is None
+
+for non_compact in (
+    'Your task is to create a detailed summary of the RECENT portion of the conversation.',
+    'CRITICAL: Respond with TEXT ONLY. Your task is to create a detailed summary of this conversation.',
+):
+    history_rows = [{'role': 'model', 'parts': [{'text': 'ok'}]}, {'role': 'user', 'parts': [{'text': non_compact}]}]
+    assert sup._messages_auxiliary(make_val(history_rows), non_compact) is None
 """
         subprocess.run([sys.executable, '-I', '-c', program, str(candidate), str(artifact.REPO / 'services/orchestrator')],
                        check=True, timeout=60)

@@ -423,11 +423,18 @@ fn agy_compaction_changes_only_the_verified_history_binding() {
             {"role":"assistant","content":"助手正文"}, {"role":"user","content":"继续"}],
     });
     let original = RequestSession::agy_messages(3, &headers, &body).key().unwrap().to_string();
-    body["messages"][2]["content"] = json!("Your task is to create a detailed summary of the conversation so far.\nCRITICAL: Respond with TEXT ONLY.");
-    let (summary, auxiliary) = agy_messages_session(RequestSession::agy_messages(3, &headers, &body), &headers, &body);
-    assert!(auxiliary == MessagesAuxiliary::Compaction && summary.key().is_none());
-    assert_eq!(summary.original(), Some(id));
-    assert_eq!(summary.shadow_key(), Some(original.as_str()));
+    for compaction_prompt in [
+        "Your task is to create a detailed summary of the conversation so far.\nCRITICAL: Respond with TEXT ONLY.",
+        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of the RECENT portion of the conversation — the messages that follow earlier retained context.",
+        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of this conversation. This summary will be placed at the start of a continuing session; newer messages that build on this context will follow after your summary.",
+    ] {
+        body["messages"][2]["content"] = json!(compaction_prompt);
+        let (summary, auxiliary) =
+            agy_messages_session(RequestSession::agy_messages(3, &headers, &body), &headers, &body);
+        assert!(auxiliary == MessagesAuxiliary::Compaction && summary.key().is_none());
+        assert_eq!(summary.original(), Some(id));
+        assert_eq!(summary.shadow_key(), Some(original.as_str()));
+    }
 
     let mut unmarked = body.clone();
     unmarked.as_object_mut().unwrap().remove("system");

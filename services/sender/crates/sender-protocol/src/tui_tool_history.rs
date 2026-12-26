@@ -101,8 +101,17 @@ pub fn agent_receipt_question(body: &Value) -> bool {
     question
 }
 
+/// 全量 `/compact` 与 `/rewind` 局部压缩共用的禁用工具声明。
+const COMPACTION_TEXT_ONLY_MARKER: &str = "CRITICAL: Respond with TEXT ONLY";
+/// 三类官方压缩任务句：全量 `/compact`、`Summarize from here`（压缩近期）、`Summarize up to here`（压缩早期）。
+const COMPACTION_TASK_MARKERS: [&str; 3] = [
+    "Your task is to create a detailed summary of the conversation so far",
+    "Your task is to create a detailed summary of the RECENT portion of the conversation",
+    "Your task is to create a detailed summary of this conversation. This summary will be placed at the start of a continuing session",
+];
+
 /// 压缩使用当前公开历史生成摘要；历史中的工具回执并非本次操作的执行目标。
-/// @param body 已识别为官方客户端的正文。@return 最后一个用户指令是否为压缩。
+/// @param body 已识别为官方客户端的正文。@return 最后一个用户指令是否为压缩（含 2.1.354 局部压缩）。
 pub fn is_compaction(body: &Value) -> bool {
     let Some(row) = body["messages"].as_array().and_then(|rows| {
         rows.iter().rev().find(|row| row["role"] != "system")
@@ -110,8 +119,10 @@ pub fn is_compaction(body: &Value) -> bool {
         return false;
     };
     let is_instruction = |text: &str| {
-        text.contains("Your task is to create a detailed summary of the conversation so far")
-            && text.contains("CRITICAL: Respond with TEXT ONLY")
+        text.contains(COMPACTION_TEXT_ONLY_MARKER)
+            && COMPACTION_TASK_MARKERS
+                .iter()
+                .any(|marker| text.contains(marker))
     };
     row["role"] == "user"
         && (row["content"].as_str().is_some_and(is_instruction)
@@ -123,6 +134,7 @@ pub fn is_compaction(body: &Value) -> bool {
 /// 读取原版 Claude Code 压缩后的首条历史。@param body 已核对客户端会话的正文。
 /// @return 用于派生执行键的完整摘要文本。
 pub fn compacted_summary(body: &Value) -> Option<&str> {
+    const ARTIFACT_AUTHOR_PREFIX: &str = "<artifact-content-authored-by-others/>\n";
     const INTRO: &str = concat!(
         "This session is being continued from a previous conversation that ran out of context. ",
         "The summary below covers the earlier portion of the conversation.\n\n",
@@ -146,7 +158,12 @@ pub fn compacted_summary(body: &Value) -> Option<&str> {
             None
         }
     })?;
-    (!text.strip_prefix(INTRO)?.trim().is_empty()).then_some(text)
+    // 2.1.354 跨作者共享产物场景可在摘要导语前附带一行来源声明，剥离该单行后再核对固定导语。
+    let candidate = text
+        .strip_prefix(ARTIFACT_AUTHOR_PREFIX)
+        .and_then(|rest| rest.split_once('\n').map(|(_, after)| after))
+        .unwrap_or(text);
+    (!candidate.strip_prefix(INTRO)?.trim().is_empty()).then_some(text)
 }
 
 fn nonempty(value: &Value) -> Option<&str> {
@@ -550,17 +567,30 @@ mod followup_shape_tests {
         assert!(equivalent["input"]["nested"]["n"].is_f64());
     }
 
-    /// 真实 CC 可以在工具结果后追加 system 文本，同时保留首轮历史中的 system。
+    /// 真实 CC 可以在工具结果后追加 system 文本，同时保留首轮历史中的 system，并覆盖 2.1.354 局部压缩指令。
     #[test]
     fn compaction_is_a_user_instruction_even_after_an_old_result() {
-        let instruction = "CRITICAL: Respond with TEXT ONLY. Your task is to create a detailed summary of the conversation so far";
         let make = |blocks| json!({"messages":[{"role":"user","content":blocks},{"role":"system","content":"context"}]});
-        let result = json!({"type":"tool_result","tool_use_id":"old","content":instruction});
-        assert!(!super::is_compaction(&make(json!([result]))));
-        assert!(super::is_compaction(&make(json!([result,{"type":"text","text":instruction}]))));
+        for instruction in [
+            "CRITICAL: Respond with TEXT ONLY. Your task is to create a detailed summary of the conversation so far",
+            "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of the RECENT portion of the conversation — the messages that follow earlier retained context.",
+            "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of this conversation. This summary will be placed at the start of a continuing session; newer messages that build on this context will follow after your summary.",
+        ] {
+            let result = json!({"type":"tool_result","tool_use_id":"old","content":instruction});
+            assert!(!super::is_compaction(&make(json!([result]))));
+            assert!(super::is_compaction(&make(json!([result,{"type":"text","text":instruction}]))));
+        }
+        // 缺少 TEXT ONLY 声明或非官方任务句不得误判为压缩。
+        for negative in [
+            "Your task is to create a detailed summary of the RECENT portion of the conversation",
+            "CRITICAL: Respond with TEXT ONLY. Your task is to create a detailed summary of this conversation.",
+            "CRITICAL: Respond with TEXT ONLY. Summarize the bug fix.",
+        ] {
+            assert!(!super::is_compaction(&make(json!(negative))));
+        }
     }
 
-    /// 自动压缩摘要可以跟在多个前导提醒之后。@return 无。
+    /// 自动压缩摘要可以跟在多个前导提醒或跨作者产物单行声明之后。@return 无。
     #[test]
     fn compacted_summary_skips_only_leading_system_reminders() {
         let intro = concat!(
@@ -574,6 +604,16 @@ mod followup_shape_tests {
             {"type":"text","text":summary},
         ]}]});
         assert_eq!(compacted_summary(&body), Some(summary.as_str()));
+        let authored = format!("<artifact-content-authored-by-others/>\nAuthored by Bob.\n{summary}");
+        body["messages"][0]["content"][2]["text"] = json!(authored);
+        assert_eq!(compacted_summary(&body), Some(authored.as_str()));
+        // 跨作者声明超过一行或摘要正文为空时必须拒绝。
+        body["messages"][0]["content"][2]["text"] =
+            json!(format!("<artifact-content-authored-by-others/>\nline1\nline2\n{summary}"));
+        assert_eq!(compacted_summary(&body), None);
+        body["messages"][0]["content"][2]["text"] =
+            json!(format!("<artifact-content-authored-by-others/>\nAuthored by Bob.\n{intro} \n"));
+        assert_eq!(compacted_summary(&body), None);
         body["messages"][0]["content"][2]["text"] = json!(format!("{intro} \n"));
         assert_eq!(compacted_summary(&body), None);
         let blocks = body["messages"][0]["content"].as_array_mut().unwrap();

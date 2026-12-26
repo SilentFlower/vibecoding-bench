@@ -87,9 +87,13 @@ TITLE_PROMPT_SUFFIX = (
 )
 TITLE_TOOLS_USED_OPEN = '<tools-used-before-summary>'
 TITLE_TOOLS_USED_CLOSE_LINE = '</tools-used-before-summary>\n'
-COMPACTION_MARKERS = (
+COMPACTION_TEXT_ONLY_MARKER = 'CRITICAL: Respond with TEXT ONLY'
+# 与网关 tui_tool_history::is_compaction 同口径：覆盖全量 `/compact` 与 2.1.354 `/rewind` 两类局部压缩。
+COMPACTION_TASK_MARKERS = (
     'Your task is to create a detailed summary of the conversation so far',
-    'CRITICAL: Respond with TEXT ONLY',
+    'Your task is to create a detailed summary of the RECENT portion of the conversation',
+    'Your task is to create a detailed summary of this conversation. '
+    'This summary will be placed at the start of a continuing session',
 )
 
 
@@ -160,7 +164,9 @@ def _messages_auxiliary(value, prompt, *, unbound=False):
                 or prompt.startswith('[SUGGESTION MODE:')
                 and hashlib.sha256(prompt.encode()).hexdigest() in (*SUGGESTION_SHAS, SUGGESTION_SHA)):
             return 'suggestion'
-        if not value['tool_definitions'] and all(marker in prompt for marker in COMPACTION_MARKERS):
+        if (not value['tool_definitions']
+                and COMPACTION_TEXT_ONLY_MARKER in prompt
+                and any(marker in prompt for marker in COMPACTION_TASK_MARKERS)):
             return 'compaction'
         return None
     if value['tool_definitions']:
