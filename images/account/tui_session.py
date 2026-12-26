@@ -44,6 +44,7 @@ from tui_cold_history import (
     tool_result_has_text_blocks, tool_result_is_empty, append_subagent_reminder,
 )
 from tui_direct import DirectModel, DirectRejected, STARTUP_READS, _cli_peer, _frame
+from tui_pty_progress import PtyThinkingScreen
 from tui_reconnect import ReceiptCheckpoints, digest
 from tui_input_policy import (
     CONTEXT_BETA, NATIVE_PROVIDER_FIELDS, SYSTEM_CLEAR_AT_BETA, SYSTEM_EFFORT_BETA, InputRejection,
@@ -925,6 +926,12 @@ class _Actor:
                     fcntl.ioctl(
                         slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, columns, 0, 0)
                     )
+                    pty_screen = (
+                        PtyThinkingScreen(rows=32, cols=columns)
+                        if self.direct is not None and not self.direct.uses_preload and self.web_search is None
+                        else None
+                    )
+                    pty_generation = self.direct.pty_thinking_generation if pty_screen is not None else 0
                     if self.dead.is_set():
                         raise RuntimeError("原预留已经取消")
                     budget = self.settings.get("max_tokens")
@@ -1007,9 +1014,28 @@ class _Actor:
                                 if self._retire_expired_receipt():
                                     break
                             if select.select([master], [], [], 0.1)[0]:
+                                # 在 os.read 前读取代际快照，防止读取旧步骤残余字节期间并发切代导致旧值借新代际混入。
+                                generation = self.direct.pty_thinking_generation if pty_screen is not None else 0
                                 data = os.read(master, 65536)
                                 if not data:
                                     break
+                                if pty_screen is not None:
+                                    try:
+                                        if generation != pty_generation:
+                                            pty_screen.reset_for_step()
+                                            pty_generation = generation
+                                        parsed_tokens = pty_screen.feed(data)
+                                        if parsed_tokens is not None:
+                                            self.direct.observe_pty_thinking_tokens(
+                                                parsed_tokens, generation=generation
+                                            )
+                                    except Exception as exc:
+                                        # 旁路思考进度解析严格 fail-open，记录脱敏异常类型后停用旁路解析，绝不中断主会话。
+                                        print(_json({
+                                            "event": "tui_pty_thinking_disabled",
+                                            "exception_type": type(exc).__name__,
+                                        }), file=sys.stderr, flush=True)
+                                        pty_screen = None
                                 screen = tail + data
                                 seen |= "❯".encode() in screen
                                 if waiting_for_image and self._observe_image_paste(data):

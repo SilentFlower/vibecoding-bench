@@ -381,6 +381,11 @@ class DirectModel:
         self.startup_closing = False
         self._otlp_usage = {}
         self._otlp_errors = {}
+        self._pty_thinking_step = None
+        self._pty_thinking_closed = False
+        self._pty_thinking_total = 0
+        self._pty_thinking_emitted = 0
+        self._pty_thinking_gen = 0
         self.tunnel_task = None
         self.tunnel_step = None
         self.projection = None
@@ -597,8 +602,65 @@ class DirectModel:
                 record = _classify_error_text(status, None, otlp_error)
         return self._error_from_summary(status, record, request_id, quota_headers)
 
+    @property
+    def pty_thinking_generation(self):
+        """当前步骤的 PTY 思考进度代际号，供监控线程在步骤切换时清空旧脏行。@return 非负整数代际号。"""
+        return self._pty_thinking_gen
+
+    def close_pty_thinking(self, step):
+        """在进入正文、工具或终态后关闭当前步骤的 PTY 思考进度采纳窗口。
+
+        @param step 当前原生模型步骤。
+        @return 无。
+        """
+        if self.uses_preload:
+            return
+        with self.actor.changed:
+            if step is self._pty_thinking_step:
+                self._pty_thinking_closed = True
+
+    def observe_pty_thinking_tokens(self, total, generation=None):
+        """记录无 preload 受管 CLI 在 PTY spinner 行渲染的本步思考累计 token 数。
+
+        仅在上游 200 SSE 已打开且尚未进入正文/工具/终态的流式步骤内单调更新累计值，
+        不跨线程发送 SSE，避免与签名闭合或终态帧产生并发乱序。
+
+        @param total PTY 虚拟屏解析出的思考阶段累计 token 数。
+        @param generation 可选，监控线程在喂入本批字节前读取的步骤代际号，用于拦截跨步 TOCTOU 脏值。
+        @return 无。
+        """
+        if self.uses_preload or type(total) is not int or not 0 < total < (1 << 53):
+            return
+        with self.actor.changed:
+            step = self.step
+            handle = getattr(self.actor, 'claim', None)
+            if (step is None or step is not self._pty_thinking_step
+                    or step is not self.actor.step
+                    or (generation is not None and generation != self._pty_thinking_gen)
+                    or self._pty_thinking_closed
+                    or not self.http_ok or step.stopped
+                    or not getattr(handle, 'stream', False)
+                    or self.web_search_ticket is not None
+                    or getattr(self.actor, 'web_search', None) is not None):
+                return
+            if total > self._pty_thinking_total:
+                self._pty_thinking_total = total
+
     def thinking_progress(self, index, ordinal):
         """读取本次响应、同一块同一分片的上游进度。@return 供应商计数及可选显示方式。"""
+        if not self.uses_preload:
+            with self.actor.changed:
+                if (self.step is None or self.step is not self._pty_thinking_step
+                        or self._pty_thinking_closed
+                        or not self.http_ok or self.step.stopped):
+                    return None, None
+                delta = self._pty_thinking_total - self._pty_thinking_emitted
+                if delta <= 0:
+                    return None, None
+                # 外层 Claude Code 对每帧 thinking_delta.estimated_tokens 执行累加，
+                # 而 PTY 展示的是累计总值，因此只交付正向差值以保持总计单调收敛。
+                self._pty_thinking_emitted = self._pty_thinking_total
+                return delta, None
         if not self.read_opening or not self.request_id or self.actor.process is None:
             return None, None
         try:
@@ -903,6 +965,10 @@ class DirectModel:
                 self.pending_error = None
                 self.context_ticket = self.empty_context = None
                 self.safeguard_ticket = self.safeguard_results = None
+                self._pty_thinking_step = step
+                self._pty_thinking_closed = False
+                self._pty_thinking_total = self._pty_thinking_emitted = 0
+                self._pty_thinking_gen += 1
                 _audit('tui_direct_model_permitted', handle, step=step.native[1], repair_attempt_id=self.retry_attempt)
                 return self._permit_reply(step, handle, scoped, repair_id=self.retry_attempt)
             if (not self.uses_preload and step.claimed and self.retry_history is None
@@ -947,6 +1013,10 @@ class DirectModel:
             self.http_ok, self.projection = False, None
             self.context_ticket = self.empty_context = None
             self.safeguard_ticket = self.safeguard_results = None
+            self._pty_thinking_step = step
+            self._pty_thinking_closed = False
+            self._pty_thinking_total = self._pty_thinking_emitted = 0
+            self._pty_thinking_gen += 1
             self.request_id = None
             self.read_opening = False
             if self.uses_preload and self.opening_path is not None:
@@ -1312,6 +1382,8 @@ class DirectModel:
                 actor.abort(self._model_error(status, request_id, handle.quota_headers))
             elif status == 200 and payload.get('streaming') is True:
                 self.http_ok = True
+                # engine.js 在拿到响应头后先等待本回调再向 CLI 放行 SSE，此时递增代际号可清除一切上游建连前的旧脏行。
+                self._pty_thinking_gen += 1
                 self.context_ticket = payload['ticket'] if scoped and self.web_search_ticket is None else None
                 self.safeguard_ticket = payload['ticket'] if scoped and self.web_search_ticket is None else None
                 if getattr(handle, 'stream', False) and getattr(actor, 'web_search', None) is None:
@@ -1482,6 +1554,10 @@ class DirectModel:
         self.pending_error = self.stream_interrupted_tool = None
         self.context_ticket = self.empty_context = None
         self.safeguard_ticket = self.safeguard_results = None
+        self._pty_thinking_step = None
+        self._pty_thinking_closed = False
+        self._pty_thinking_total = self._pty_thinking_emitted = 0
+        self._pty_thinking_gen += 1
         self.permit_step, self.permit_parts, self.permit_bytes = None, [], 0
         self.outgoing_replies.clear()
 
@@ -1619,6 +1695,7 @@ class _Projection:
         if self.stop is not None:
             raise ValueError('原生直发终态后收到新的分片')
         if kind == 'stop':
+            self.direct.close_pty_thinking(self.step)
             self.stop = (chunk.get('stopReason'), _normalize_turn_usage(chunk.get('usage')))
             self.stop_sequence = chunk.get('stopSequence')
             return
@@ -1650,6 +1727,7 @@ class _Projection:
             self._emit({'type': 'content_block_delta', 'index': index, 'delta': delta})
             return
         if kind == 'tool':
+            self.direct.close_pty_thinking(self.step)
             if native in self.tools:
                 raise ValueError('原生工具索引重复')
             name = chunk['name']
@@ -1665,6 +1743,7 @@ class _Projection:
             self.indices.append(index)
             return
         if kind == 'text':
+            self.direct.close_pty_thinking(self.step)
             if native not in self.text:
                 self.text[native] = self._start({'type': 'text', 'text': ''})
                 self.indices.append(self.text[native])
