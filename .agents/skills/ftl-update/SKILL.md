@@ -52,7 +52,7 @@ ftl update-all --root <workspace-root> --yes
 ```
 - **单项目升级后同轮治理与提交**（跨目录升级时全程继承同一 `--target <target>`，绝不误操作当前工作目录）：
   1. 立即核对输出中的 `spec_health` / `Spec 体检提示`、`unarchived_completed_tasks` / `任务清理提示`（以及本次是否新生成 `.trellis/.legacy-preserved/` 魔改归档）；
-  2. **若存在 Spec 错误或警告** → **同轮直接加载 `ftl-spec` 对 `<target>` 执行 `prune` 模式**（`ftl spec lint --target <target>`）：纯机械病灶（死路径/断链/静态目录树/硬编码行号/无专属条款的 0.6 遗留通用思考模板）直接原地清理；涉及现行有效条款大范围合并或无替代删减时，先列简短「条款去向对照」交用户确认，绝不只留一句“如需清理随时说一声”；
+  2. **若存在 Spec 错误或警告** → **同轮直接加载 `ftl-spec` 对 `<target>` 执行 `prune` 模式**（`ftl spec lint --target <target>`）：按 `ftl-spec` 的零卡点直行规则直接完成清理、历史归档与等价精炼（拿不准条款原地保留并在收尾标注），绝不只留一句“如需清理随时说一声”；
   3. **若存在已完成未归档任务（`status === "completed"`）** → 顺手执行 `ftl task archive --completed --target <target>` 归档（绝不触碰仍在进行中的未完结任务）；
   4. 最后按 `ftl-push` 在 `<target>` 仓库将**本次受管升级文件与同轮 Spec 清理 / 已完成任务归档变动**分组展示在同一份精确提交计划中，经用户一次确认后合并执行（默认 `commit + push`，用户要求拆笔或仅本地 commit 时按指令执行）。
 - **批量升级后**：仅在用户明确要求升级且未排除提交时，按所属 Git 仓库精确本地提交已证明属于本次升级的受管路径，完整保留其余脏改动与活动任务，绝不擅自推送，也不在批量无人值守场景跨仓自动修改各业务仓 `.trellis/spec/`；汇总各仓的 Spec 告警与待归档任务供用户按仓处理。
