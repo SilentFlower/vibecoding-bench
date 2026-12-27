@@ -662,6 +662,12 @@ pub(super) async fn execute(
                         // 保留同一批次的重读及发送权。原控制调用已拒绝回填，独立执行只用客户端历史。
                         claim.independent_history = true;
                         claim.runtime_contents = None;
+                        if claim.history_fork_detail.is_none() {
+                            claim.history_fork_detail = Some(HistoryForkDiagnostic::with_kind(
+                                "runtime_tool_finish_fork",
+                                reason,
+                            ));
+                        }
                     }
                     result => result?,
                 }

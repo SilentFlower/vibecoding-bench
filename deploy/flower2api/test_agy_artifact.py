@@ -8877,5 +8877,637 @@ with tempfile.TemporaryDirectory() as folder:
         subprocess.run([sys.executable, '-I', '-c', program, str(candidate), str(artifact.REPO / 'services/orchestrator')],
                        check=True, timeout=60)
 
+    def test_gemini_tool_turn_tolerates_relay_model_text_and_preserves_cache_across_turns(self) -> None:
+        """验证 Gemini 入口（messages_history=False）下 Responses→Gemini 中转剥离/裁剪/重排工具轮前导纯文本时：
+        热续轮、主动停放（tuiPark）恢复、旧内核停放兼容与热工具循环结束后的无 ID 新用户提问均保持同进程/同库复用，
+        同时覆盖 Messages 严格口径、原轮与历史裸工具轮禁注伪文本、非纯文本脏分片、参数/签名/纯文本轮篡改、
+        等价历史取消防重（P0-1）及增量 [Q] 检查点前文完整延续（P1-1）。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive, system_prompt
+from agy_runtime import tui_supervisor as supervisor
+
+system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
+
+tools_raw = [{'functionDeclarations': [{
+    'name': 'Read',
+    'description': '读取文件',
+    'parametersJsonSchema': {'type': 'object', 'properties': {'path': {'type': 'string'}}, 'required': ['path']},
+}]}]
+
+created_actors = []
+events = []
+tool_waiting = Event()
+cancel_entered = Event()
+
+def capture(event):
+    events.append(event)
+    if event.get('event', {}).get('native_tool_pending'):
+        tool_waiting.set()
+
+class FakeConversation:
+    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, extra_tools=None,
+                 native_history=None, system='', compact='', relay=None, history=None):
+        self.folder = folder
+        self.home = folder / 'home'
+        self.tools = list(tools or [])
+        self.caller = SimpleNamespace(batch=None) if self.tools else None
+        self.can_add_tools = False
+        self.page_reader = None
+        self.inherit_mcp = bool(self.tools)
+        self.after_planner = None
+        self.compact = compact
+        self.native_history = native_history
+        self.resume = previous['session'] if previous else str(uuid4())
+        self.step = previous['step'] if previous else -1
+        self.worker_id = str(uuid4())
+        self.model = model
+        self.closed = False
+        self.resume_count = 0
+        created_actors.append(self)
+
+    def alive(self):
+        return not self.closed
+
+    def close(self):
+        self.closed = True
+
+    def _touch_db(self):
+        db_path = self.home / '.gemini/antigravity-cli/conversations' / f'{self.resume}.db'
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not db_path.exists():
+            db_path.write_bytes(b'sqlite-fixture')
+
+    def ask(self, prompt, until, cancelled, *, before_write=None, project=None, **options):
+        if before_write:
+            before_write()
+        self.step += 2
+        self._touch_db()
+        if prompt == 'gemini-lead-text':
+            if project:
+                project(self.resume, self.worker_id, '正在查看文件...')
+            return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                    'user_step': self.step - 1, 'text': '\n', 'usage': {},
+                    'calls': [{'id': 'call_g1', 'name': 'Read', 'args': {'path': 'a.txt'}}]}
+        if prompt == 'gemini-bare-call':
+            return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                    'user_step': self.step - 1, 'text': '', 'usage': {},
+                    'calls': [{'id': 'call_bare', 'name': 'Read', 'args': {'path': 'bare.txt'}}]}
+        if prompt == 'messages-lead-text':
+            if project:
+                project(self.resume, self.worker_id, 'Messages 前导文案')
+            return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                    'user_step': self.step - 1, 'text': '', 'usage': {},
+                    'calls': [{'id': 'call_m1', 'name': 'Read', 'args': {'path': 'm.txt'}}]}
+        if prompt == 'gemini-park-lead-text':
+            if project:
+                project(self.resume, self.worker_id, '准备停放前导文本')
+            return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                    'user_step': self.step - 1, 'text': '', 'usage': {},
+                    'calls': [{'id': 'call_p1', 'name': 'Read', 'args': {'path': 'p.txt'}}]}
+        if prompt == 'gemini-cancel-wait':
+            cancel_entered.set()
+            assert cancelled.wait(5)
+            self.interrupted_step = self.step
+            raise supervisor.InputError('request_cancelled')
+        if prompt == 'tool-fail-after-deliver':
+            return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                    'user_step': self.step - 1, 'text': '', 'usage': {},
+                    'calls': [{'id': 'call_fail_1', 'name': 'Read', 'args': {'path': 'fail.txt'}}]}
+        return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                'user_step': self.step - 1, 'text': 'final:' + prompt, 'usage': {}}
+
+    def resume_tools(self, results, until, cancelled, *, on_delivered=None, project=None, **options):
+        if on_delivered:
+            on_delivered()
+        if any(item.get('id') == 'call_fail_1' for item in results):
+            raise supervisor.InputError('agy_tui_unverified_answer', diagnostic_code='unverified_empty_output')
+        self.resume_count += 1
+        self.step += 2
+        self._touch_db()
+        if self.resume_count == 1:
+            if project:
+                project(self.resume, self.worker_id, '继续读取第二个文件...')
+            return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                    'user_step': self.step - 1, 'text': '\n', 'usage': {},
+                    'calls': [{'id': 'call_g2', 'name': 'Read', 'args': {'path': 'b.txt'}}]}
+        return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                'user_step': self.step - 1, 'text': '工具循环完成结论', 'usage': {}}
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    binding = {'account_id': 27, 'environment_id': '5' * 32, 'environment_generation': 1}
+    now = time.time_ns() // 1_000_000
+    config = {**binding, 'source_sha256': interactive.SOURCE_SHA, 'memory_mib': 0, 'proxy_url': '',
+              'work_root': str(root / 'work'), 'session_root': str(root / 'sessions'),
+              'binary_path': str(root / 'synthetic-image'), 'max_workers': 4}
+    with (patch.object(supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}),
+          patch.object(supervisor, 'ImagePool'), patch.object(supervisor, 'Output') as output,
+          patch.object(interactive, 'Conversation', FakeConversation)):
+        output.return_value.emit.side_effect = capture
+        owner = supervisor.TuiSupervisor(config)
+        owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+
+        def submit(contents, session, *, messages_history=False, tools=tools_raw, **fields):
+            req = str(uuid4())
+            body = {'contents': contents, **({'tools': tools} if tools is not None else {})}
+            owner.submit({'type': 'submit', 'schema_version': 1, **binding, 'request_id': req,
+                'client_session': session, 'messages_history': messages_history, 'tui_projection': True, 'api_token_id': 13,
+                'credential_snapshot': {'account_id': 27, 'credential_generation': 1, 'access_token': 'tok',
+                    'expires_at': now + 60000, 'email': 'u@example.invalid'},
+                'model': 'gemini-4-neon-xhigh', 'native_model': 'MODEL_PLACEHOLDER_M535',
+                'deadline_unix_ms': now + 15000, 'body': body,
+                'system_prompt_policy': system_prompt.default_policy(), **fields})
+            return req
+
+        def finish_tools(prev_req, contents):
+            fid = str(uuid4())
+            done = Event()
+            owner.finish_tools({'request_id': fid, 'previous_request_id': prev_req, 'api_token_id': 13,
+                                'body': {'contents': contents, 'tools': tools_raw}}, done)
+            assert done.wait(5)
+            return [e for e in events if e.get('request_id') == fid][-1]
+
+        def wait_done(req):
+            deadline_at = time.monotonic() + 5
+            while time.monotonic() < deadline_at:
+                matched = [e for e in events if e.get('request_id') == req]
+                if any(e.get('type') in ('job_finalized', 'rejected') for e in matched):
+                    return matched
+                time.sleep(0.01)
+            raise AssertionError(f'request {req} did not finalize')
+
+        try:
+            # 1. Gemini 热续轮全链路：Turn 1 前导文本+调用 -> Turn 2 剥离文本 -> Turn 3 裁剪并重排文本 -> 纯文本收尾
+            #    -> Turn 4 经无 ID 中转发起新提问，全程命中同一进程/检查点、零冷导入！
+            sess = '1' * 64
+            u1 = {'role': 'user', 'parts': [{'text': 'gemini-lead-text'}]}
+            tool_waiting.clear()
+            r1 = submit([u1], sess, messages_history=False)
+            assert tool_waiting.wait(5)
+            assert len(created_actors) == 1
+
+            # 负测 1a：夹带 thought=True 脏分片必须拒绝
+            bad_thought = [u1, {'role': 'model', 'parts': [
+                {'thought': True, 'text': '伪造思考'},
+                {'functionCall': {'id': 'call_g1', 'name': 'Read', 'args': {'path': 'a.txt'}}},
+            ]}, {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_g1', 'name': 'Read', 'response': {'text': 'ok'}}}]}]
+            assert finish_tools(r1, bad_thought)['code'] == 'gemini_pending_call_mismatch'
+
+            # 负测 1b：非绕过伪造 thoughtSignature 必须拒绝
+            bad_sig = [u1, {'role': 'model', 'parts': [
+                {'functionCall': {'id': 'call_g1', 'name': 'Read', 'args': {'path': 'a.txt'}}, 'thoughtSignature': 'forged_sig'},
+            ]}, {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_g1', 'name': 'Read', 'response': {'text': 'ok'}}}]}]
+            assert finish_tools(r1, bad_sig)['code'] == 'gemini_pending_call_mismatch'
+
+            # 负测 1c：实参篡改必须拒绝
+            bad_args = [u1, {'role': 'model', 'parts': [
+                {'functionCall': {'id': 'call_g1', 'name': 'Read', 'args': {'path': 'evil.txt'}}},
+            ]}, {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_g1', 'name': 'Read', 'response': {'text': 'ok'}}}]}]
+            assert finish_tools(r1, bad_args)['code'] == 'gemini_pending_call_mismatch'
+
+            # 正测 1a：中转彻底剥离前导文本（仅保留 functionCall + 网关补回的 id）-> 热续轮命中同进程！
+            m1_stripped = {'role': 'model', 'parts': [{'functionCall': {'id': 'call_g1', 'name': 'Read', 'args': {'path': 'a.txt'}}}]}
+            u2_with_id = {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_g1', 'name': 'Read', 'response': {'text': 'content-a'}}}]}
+            c2 = [u1, m1_stripped, u2_with_id]
+            assert finish_tools(r1, c2)['type'] == 'tools_finished'
+            tool_waiting.clear()
+            r2 = submit(c2, sess, messages_history=False, previous_tool_attempt=r1, previous_tool_revision=owner.revision)
+            assert tool_waiting.wait(5)
+            assert len(created_actors) == 1
+
+            # 正测 1b：Turn 3 中转把文本裁剪且重排到 functionCall 之后 -> 继续命中同进程并以纯文本收尾！
+            m2_reordered = {'role': 'model', 'parts': [
+                {'functionCall': {'id': 'call_g2', 'name': 'Read', 'args': {'path': 'b.txt'}}},
+                {'text': '继续读取第二个文件'},
+            ]}
+            u3_with_id = {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_g2', 'name': 'Read', 'response': {'text': 'content-b'}}}]}
+            c3 = [*c2, m2_reordered, u3_with_id]
+            assert finish_tools(r2, c3)['type'] == 'tools_finished'
+            r3 = submit(c3, sess, messages_history=False, previous_tool_attempt=r2, previous_tool_revision=owner.revision)
+            assert wait_done(r3)[-1].get('status') == 'completed'
+            assert len(created_actors) == 1
+
+            # 负测 1d：纯文本模型轮（工具循环结束后的结论）被篡改时仍必须拦截，绝不能误放行！
+            tampered_followup = [
+                u1,
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'Read', 'args': {'path': 'a.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'content-a'}}}]},
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'Read', 'args': {'path': 'b.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'content-b'}}}]},
+                {'role': 'model', 'parts': [{'text': '被篡改的结论'}]},
+                {'role': 'user', 'parts': [{'text': '追问'}]},
+            ]
+            r_tampered = submit(tampered_followup, sess, messages_history=False)
+            rej_tampered = wait_done(r_tampered)[-1]
+            assert rej_tampered.get('type') == 'rejected' and rej_tampered.get('code') == 'agy_tui_history_mismatch', rej_tampered
+
+            # 正测 1c：工具循环结束后，无 ID 中转带着剥离 id 与前导文本的完整历史发起新提问 -> 通过 gemini_history_key 复用同一活进程！
+            noid_followup = [
+                u1,
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'Read', 'args': {'path': 'a.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'content-a'}}}]},
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'Read', 'args': {'path': 'b.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'content-b'}}}]},
+                {'role': 'model', 'parts': [{'text': '工具循环完成结论'}]},
+                {'role': 'user', 'parts': [{'text': '新提问延续缓存'}]},
+            ]
+            r4 = submit(noid_followup, sess, messages_history=False)
+            ev4 = wait_done(r4)[-1]
+            assert ev4.get('status') == 'completed', ev4
+            assert len(created_actors) == 1, '热工具循环结束后无 ID 中转新提问应继续复用同一活进程零冷导入'
+
+            # 正测 1d（P1-2 回归）：Turn 1 原本输出过前导正文（中转在 Turn 2 曾剥离），后续完整历史重新带回原正文仍不得误判为裸调用！
+            restored_text_followup = [
+                u1,
+                {'role': 'model', 'parts': [{'text': '正在查看文件...\n'}, {'functionCall': {'name': 'Read', 'args': {'path': 'a.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'content-a'}}}]},
+                {'role': 'model', 'parts': [{'text': '继续读取第二个文件...\n'}, {'functionCall': {'name': 'Read', 'args': {'path': 'b.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'content-b'}}}]},
+                {'role': 'model', 'parts': [{'text': '工具循环完成结论'}]},
+                {'role': 'user', 'parts': [{'text': '新提问延续缓存'}]},
+                {'role': 'model', 'parts': [{'text': 'final:新提问延续缓存'}]},
+                {'role': 'user', 'parts': [{'text': '恢复原正文续问'}]},
+            ]
+            r4b = submit(restored_text_followup, sess, messages_history=False)
+            ev4b = wait_done(r4b)[-1]
+            assert ev4b.get('status') == 'completed', ev4b
+            assert len(created_actors) == 1, '原本有正文的工具轮先被剥离后又恢复正文应继续复用同进程'
+
+            # 2. 负测：原轮无任何前导文本时，Gemini 入口也禁止注入非空伪文本。
+            sess_bare = '2' * 64
+            u_bare = {'role': 'user', 'parts': [{'text': 'gemini-bare-call'}]}
+            tool_waiting.clear()
+            rb = submit([u_bare], sess_bare, messages_history=False)
+            assert tool_waiting.wait(5)
+            fake_text = [u_bare, {'role': 'model', 'parts': [
+                {'text': '凭空伪造的文本'},
+                {'functionCall': {'id': 'call_bare', 'name': 'Read', 'args': {'path': 'bare.txt'}}},
+            ]}, {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_bare', 'name': 'Read', 'response': {'text': 'ok'}}}]}]
+            assert finish_tools(rb, fake_text)['code'] == 'gemini_pending_call_mismatch'
+            owner.cancel(rb, 13)
+            wait_done(rb)
+
+            # 3. 负测：Messages 入口（messages_history=True）保持严格校验，剥离前导文本仍必须拒绝！
+            sess_msg = '3' * 64
+            u_msg = {'role': 'user', 'parts': [{'text': 'messages-lead-text'}]}
+            tool_waiting.clear()
+            rm = submit([u_msg], sess_msg, messages_history=True)
+            assert tool_waiting.wait(5)
+            msg_stripped = [u_msg, {'role': 'model', 'parts': [
+                {'functionCall': {'id': 'call_m1', 'name': 'Read', 'args': {'path': 'm.txt'}}},
+            ]}, {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_m1', 'name': 'Read', 'response': {'text': 'ok'}}}]}]
+            assert finish_tools(rm, msg_stripped)['code'] == 'gemini_pending_call_mismatch'
+            owner.cancel(rm, 13)
+            wait_done(rm)
+
+            # 4. 正测：Gemini 分叉工作区主动停放（tuiPark）后，无 ID + 占位签名 + 剥离前导文本仍精准命中 parked_tool 恢复！
+            sess_park = '4' * 64
+            u_p0 = {'role': 'user', 'parts': [{'text': '旧问题'}]}
+            m_p0 = {'role': 'model', 'parts': [{'text': '旧回答'}]}
+            u_p1 = {'role': 'user', 'parts': [{'text': 'gemini-park-lead-text'}]}
+            tool_waiting.clear()
+            rp = submit([u_p0, m_p0, u_p1], sess_park, messages_history=False, tui_history_fork=True)
+            assert tool_waiting.wait(5)
+            parked_actor = created_actors[-1]
+            parked_actor.after_planner = parked_actor.step
+            parked_actor.caller.batch = {
+                'session': parked_actor.resume,
+                'step': parked_actor.step,
+                'results': None,
+                'planner_sha256': '2' * 64,
+                'calls': [{'id': 'call_p1', 'name': 'Read', 'args': {'path': 'p.txt'}}],
+            }
+            pfid = str(uuid4())
+            pdone = Event()
+            owner.finish_tools({'request_id': pfid, 'previous_request_id': rp, 'api_token_id': 13,
+                                'body': {'tuiPark': True}}, pdone)
+            assert pdone.wait(5)
+            assert wait_done(rp)[-1].get('status') == 'completed'
+            parked_backfill = [
+                u_p0, m_p0, u_p1,
+                {'role': 'model', 'parts': [
+                    {'functionCall': {'name': 'Read', 'args': {'path': 'p.txt'}},
+                     'thoughtSignature': 'context_engineering_is_the_way_to_go'},
+                ]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'parked-ok'}}}]},
+            ]
+            def fake_resume_copy(source, destination, session_id, step, tail, planner_sha, **kw):
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(b'resumed-db')
+                return step + len(tail)
+            with patch.object(supervisor.tui_native_history, 'resume_copy', side_effect=fake_resume_copy):
+                rp_res = submit(parked_backfill, sess_park, messages_history=False)
+                ev_park = wait_done(rp_res)[-1]
+            assert ev_park.get('status') == 'completed', ev_park
+            assert ev_park.get('tui_diagnostic', {}).get('checkpoint_resume') == 'parked_tool', ev_park
+            assert created_actors[-1].native_history is None
+
+            # 5. P0-1 回归：启用 history_prompt_key 的分叉工作区在工具循环结束后，取消带 ID 追问再以无 ID 剥离文本重试必须命中防重！
+            sess_cancel = '5' * 64
+            u_c0 = {'role': 'user', 'parts': [{'text': '前置旧问题'}]}
+            m_c0 = {'role': 'model', 'parts': [{'text': '前置旧回答'}]}
+            u_c1 = {'role': 'user', 'parts': [{'text': 'gemini-lead-text'}]}
+            tool_waiting.clear()
+            rc1 = submit([u_c0, m_c0, u_c1], sess_cancel, messages_history=False, tui_history_fork=True)
+            assert tool_waiting.wait(5)
+            mc1 = {'role': 'model', 'parts': [{'functionCall': {'id': 'call_g1', 'name': 'Read', 'args': {'path': 'a.txt'}}}]}
+            uc2 = {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_g1', 'name': 'Read', 'response': {'text': 'ca'}}}]}
+            assert finish_tools(rc1, [u_c0, m_c0, u_c1, mc1, uc2])['type'] == 'tools_finished'
+            tool_waiting.clear()
+            rc2 = submit([u_c0, m_c0, u_c1, mc1, uc2], sess_cancel, messages_history=False,
+                         previous_tool_attempt=rc1, previous_tool_revision=owner.revision)
+            assert tool_waiting.wait(5)
+            mc2 = {'role': 'model', 'parts': [{'functionCall': {'id': 'call_g2', 'name': 'Read', 'args': {'path': 'b.txt'}}}]}
+            uc3 = {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_g2', 'name': 'Read', 'response': {'text': 'cb'}}}]}
+            assert finish_tools(rc2, [u_c0, m_c0, u_c1, mc1, uc2, mc2, uc3])['type'] == 'tools_finished'
+            rc3 = submit([u_c0, m_c0, u_c1, mc1, uc2, mc2, uc3], sess_cancel, messages_history=False,
+                         previous_tool_attempt=rc2, previous_tool_revision=owner.revision)
+            assert wait_done(rc3)[-1].get('status') == 'completed'
+            # 带 ID 追问进入取消（保留中断检查点并落盘取消回执）
+            cancel_with_id = [u_c0, m_c0, u_c1, mc1, uc2, mc2, uc3,
+                              {'role': 'model', 'parts': [{'text': '工具循环完成结论'}]},
+                              {'role': 'user', 'parts': [{'text': 'gemini-cancel-wait'}]}]
+            cancel_entered.clear()
+            rc_wait = submit(cancel_with_id, sess_cancel, messages_history=False)
+            assert cancel_entered.wait(5)
+            owner.cancel(rc_wait, 13)
+            ev_cancel = wait_done(rc_wait)[-1]
+            assert ev_cancel.get('status') == 'cancelled', ev_cancel
+            # 无 ID 等价历史重试同一问题必须被取消回执拦截！
+            cancel_noid = [
+                u_c0, m_c0, u_c1,
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'Read', 'args': {'path': 'a.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'ca'}}}]},
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'Read', 'args': {'path': 'b.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'cb'}}}]},
+                {'role': 'model', 'parts': [{'text': '工具循环完成结论'}]},
+                {'role': 'user', 'parts': [{'text': 'gemini-cancel-wait'}]},
+            ]
+            try:
+                submit(cancel_noid, sess_cancel, messages_history=False)
+                raise AssertionError('无 ID 等价历史重试已取消追问必须被防重拦截')
+            except supervisor.InputError as err:
+                assert str(err) == 'agy_tui_turn_cancelled', str(err)
+
+            # 6. P1-1 回归：已有结构化历史 H 收到增量单轮 [Q] 后，截短 [Q, A, Q2] 必须拒绝，完整无 ID [H, Q, A, Q2] 复用同活进程！
+            actors_before_inc = len(created_actors)
+            q_inc = {'role': 'user', 'parts': [{'text': '增量提问'}]}
+            r_inc = submit([q_inc], sess, messages_history=False)
+            assert wait_done(r_inc)[-1].get('status') == 'completed'
+            assert len(created_actors) == actors_before_inc
+            a_inc = {'role': 'model', 'parts': [{'text': 'final:增量提问'}]}
+            # 截短历史（缺失前序 H）必须被拒绝！
+            r_trunc = submit([q_inc, a_inc, {'role': 'user', 'parts': [{'text': '截短重试'}]}], sess, messages_history=False)
+            rej_trunc = wait_done(r_trunc)[-1]
+            assert rej_trunc.get('type') == 'rejected' and rej_trunc.get('code') == 'agy_tui_history_mismatch', rej_trunc
+            # 完整无 ID 历史（含前序 H + 增量 Q + A）必须命中同一活进程！
+            full_after_inc = [
+                *restored_text_followup,
+                {'role': 'model', 'parts': [{'text': 'final:恢复原正文续问'}]},
+                q_inc, a_inc,
+                {'role': 'user', 'parts': [{'text': '完整无ID续问'}]},
+            ]
+            r_full_inc = submit(full_after_inc, sess, messages_history=False)
+            assert wait_done(r_full_inc)[-1].get('status') == 'completed'
+            assert len(created_actors) == actors_before_inc
+
+            # 7. P1-2 / P2-1 回归：历史裸工具调用在停放前缀与 ready 检查点中均严禁后续注入非空正文（且对照干净历史可复用）！
+            sess_bare2 = '6' * 64
+            u_b2 = {'role': 'user', 'parts': [{'text': 'gemini-bare-call'}]}
+            tool_waiting.clear()
+            rb2 = submit([u_b2], sess_bare2, messages_history=False)
+            assert tool_waiting.wait(5)
+            mb2 = {'role': 'model', 'parts': [{'functionCall': {'id': 'call_bare', 'name': 'Read', 'args': {'path': 'bare.txt'}}}]}
+            ub2 = {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_bare', 'name': 'Read', 'response': {'text': 'b-ok'}}}]}
+            assert finish_tools(rb2, [u_b2, mb2, ub2])['type'] == 'tools_finished'
+            tool_waiting.clear()
+            rb2_next = submit([u_b2, mb2, ub2], sess_bare2, messages_history=False,
+                              previous_tool_attempt=rb2, previous_tool_revision=owner.revision)
+            assert tool_waiting.wait(5)
+            # 先把第二轮停放，验证停放前缀中向第一轮裸调用注入非空正文会被拒！
+            parked_b2 = created_actors[-1]
+            parked_b2.after_planner = parked_b2.step
+            parked_b2.caller.batch = {
+                'session': parked_b2.resume, 'step': parked_b2.step, 'results': None,
+                'planner_sha256': '3' * 64, 'calls': [{'id': 'call_g2', 'name': 'Read', 'args': {'path': 'b.txt'}}],
+            }
+            pf2 = str(uuid4())
+            pd2 = Event()
+            owner.finish_tools({'request_id': pf2, 'previous_request_id': rb2_next, 'api_token_id': 13,
+                                'body': {'tuiPark': True}}, pd2)
+            assert pd2.wait(5)
+            assert wait_done(rb2_next)[-1].get('status') == 'completed'
+            injected_parked_prefix = [
+                u_b2,
+                {'role': 'model', 'parts': [{'text': '历史裸调用注入伪正文'}, {'functionCall': {'name': 'Read', 'args': {'path': 'bare.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'b-ok'}}}]},
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'Read', 'args': {'path': 'b.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'b2-ok'}}}]},
+            ]
+            try:
+                submit(injected_parked_prefix, sess_bare2, messages_history=False)
+                raise AssertionError('停放前缀向历史裸工具调用注入非空正文必须拒绝')
+            except supervisor.InputError as err:
+                assert str(err) == 'gemini_pending_history_mismatch', str(err)
+            # 带原始 ID 恢复后进入 ready（确保落盘 gemini_history_key != public_key 与 gemini_bare_call_turns=[1]），
+            # 用真实返回的模型结论分别验证：注入伪正文必须拒绝 + 干净无 ID 对照必须复用同进程！
+            clean_parked_b2_with_id = [
+                u_b2, mb2, ub2,
+                {'role': 'model', 'parts': [{'functionCall': {'id': 'call_g2', 'name': 'Read', 'args': {'path': 'b.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_g2', 'name': 'Read', 'response': {'text': 'b2-ok'}}}]},
+            ]
+            with patch.object(supervisor.tui_native_history, 'resume_copy', side_effect=fake_resume_copy):
+                rb2_res = submit(clean_parked_b2_with_id, sess_bare2, messages_history=False)
+                assert wait_done(rb2_res)[-1].get('status') == 'completed'
+            actors_after_bare_ready = len(created_actors)
+            actual_bare_reply = 'final:根据本轮已提供的工具结果继续完成原任务。'
+            injected_ready_followup = [
+                u_b2,
+                {'role': 'model', 'parts': [{'text': 'ready后注入伪正文'}, {'functionCall': {'name': 'Read', 'args': {'path': 'bare.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'b-ok'}}}]},
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'Read', 'args': {'path': 'b.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'b2-ok'}}}]},
+                {'role': 'model', 'parts': [{'text': actual_bare_reply}]},
+                {'role': 'user', 'parts': [{'text': '追问'}]},
+            ]
+            r_inj_ready = submit(injected_ready_followup, sess_bare2, messages_history=False)
+            rej_inj_ready = wait_done(r_inj_ready)[-1]
+            assert rej_inj_ready.get('type') == 'rejected' and rej_inj_ready.get('code') == 'agy_tui_history_mismatch', rej_inj_ready
+            # 配对正测：完全相同真实回复且未篡改裸调用正文 -> 通过 gemini_history_key 复用同一活进程！
+            clean_ready_followup = [
+                u_b2,
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'Read', 'args': {'path': 'bare.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'b-ok'}}}]},
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'Read', 'args': {'path': 'b.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'b2-ok'}}}]},
+                {'role': 'model', 'parts': [{'text': actual_bare_reply}]},
+                {'role': 'user', 'parts': [{'text': '干净无ID续问'}]},
+            ]
+            r_clean_ready = submit(clean_ready_followup, sess_bare2, messages_history=False)
+            assert wait_done(r_clean_ready)[-1].get('status') == 'completed'
+            assert len(created_actors) == actors_after_bare_ready
+
+            # 8. P1-3 回归：旧内核落盘的 gemini_prefix_key（缺失 gemini_bare_call_turns）升级后：
+            #    保留原正文仍可正常停放恢复，但向旧停放裸调用注入非空正文时 fail-closed 拒绝！
+            sess_legacy = '7' * 64
+            u_l0 = {'role': 'user', 'parts': [{'text': '第一问'}]}
+            m_l0 = {'role': 'model', 'parts': [{'text': '第一批前导文本'}, {'functionCall': {'id': 'call_old_1', 'name': 'Read', 'args': {'path': 'old.txt'}}}]}
+            u_l1 = {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_old_1', 'name': 'Read', 'response': {'text': 'old-res'}}}]}
+            m_l1 = {'role': 'model', 'parts': [{'text': '第一批回答'}]}
+            u_l2 = {'role': 'user', 'parts': [{'text': 'gemini-park-lead-text'}]}
+            legacy_prefix = [u_l0, m_l0, u_l1, m_l1, u_l2]
+            tool_waiting.clear()
+            rl = submit(legacy_prefix, sess_legacy, messages_history=False, tui_history_fork=True)
+            assert tool_waiting.wait(5)
+            legacy_actor = created_actors[-1]
+            legacy_actor.after_planner = legacy_actor.step
+            legacy_actor.caller.batch = {
+                'session': legacy_actor.resume, 'step': legacy_actor.step, 'results': None,
+                'planner_sha256': '4' * 64, 'calls': [{'id': 'call_p1', 'name': 'Read', 'args': {'path': 'p.txt'}}],
+            }
+            pfl = str(uuid4())
+            pdl = Event()
+            owner.finish_tools({'request_id': pfl, 'previous_request_id': rl, 'api_token_id': 13,
+                                'body': {'tuiPark': True}}, pdl)
+            assert pdl.wait(5)
+            assert wait_done(rl)[-1].get('status') == 'completed'
+            legacy_origin = supervisor.hashlib.sha256(
+                supervisor.json.dumps([27, '5' * 32, 1, 13, sess_legacy]).encode()
+            ).hexdigest()
+            legacy_ws = supervisor._digest([legacy_origin, rl])
+            legacy_state_path = owner.sessions / legacy_ws / 'session.json'
+            legacy_state = supervisor.read_private(legacy_state_path)
+            legacy_state['parked_tool']['gemini_prefix_key'] = supervisor._parked_prefix_key(
+                legacy_prefix, messages=False, strip_model_call_text=False,
+            )
+            legacy_state['parked_tool'].pop('gemini_bare_call_turns', None)
+            supervisor.atomic_json(legacy_state_path, legacy_state)
+            routes_dir = owner.sessions / legacy_origin / 'history-workspaces'
+            for route_file in list(routes_dir.glob('*.json')):
+                route_file.unlink()
+            old_park_route = supervisor._parked_prefix_key(
+                [*legacy_prefix, {'role': 'model', 'parts': [{'text': '准备停放前导文本'}, {'functionCall': {'id': 'call_p1', 'name': 'Read', 'args': {'path': 'p.txt'}}}]}],
+                messages=False, strip_model_call_text=False,
+            )
+            supervisor.atomic_json(
+                routes_dir / (supervisor._digest(['model', 'gemini-4-neon-xhigh', old_park_route]) + '.json'),
+                {'scope': legacy_ws},
+            )
+            legacy_backfill = [
+                u_l0,
+                {'role': 'model', 'parts': [{'text': '第一批前导文本'}, {'functionCall': {'name': 'Read', 'args': {'path': 'old.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'old-res'}}}]},
+                m_l1, u_l2,
+                {'role': 'model', 'parts': [{'text': '准备停放前导文本'}, {'functionCall': {'name': 'Read', 'args': {'path': 'p.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'legacy-ok'}}}]},
+            ]
+            with patch.object(supervisor.tui_native_history, 'resume_copy', side_effect=fake_resume_copy):
+                rl_res = submit(legacy_backfill, sess_legacy, messages_history=False)
+                ev_legacy = wait_done(rl_res)[-1]
+            assert ev_legacy.get('status') == 'completed', ev_legacy
+            assert ev_legacy.get('tui_diagnostic', {}).get('checkpoint_resume') == 'parked_tool', ev_legacy
+
+            # 8b. Round-2 P1-3 fail-closed 回归：旧内核停放检查点缺失 gemini_bare_call_turns 且前文含裸调用时，
+            #     虽然新旧摘要对裸调用同值，但向历史裸调用注入非空正文必须 fail-closed 拒绝（不得放行宽松归一化），
+            #     未篡改裸调用的干净回填则仍经 strip_model_call_text=False 兼容恢复！
+            sess_legacy_bare = 'a' * 64
+            u_lb0 = {'role': 'user', 'parts': [{'text': '旧裸第一问'}]}
+            m_lb0 = {'role': 'model', 'parts': [{'functionCall': {'id': 'call_lb_1', 'name': 'Read', 'args': {'path': 'lb.txt'}}}]}
+            u_lb1 = {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_lb_1', 'name': 'Read', 'response': {'text': 'lb-res'}}}]}
+            m_lb1 = {'role': 'model', 'parts': [{'text': '旧裸第一答'}]}
+            u_lb2 = {'role': 'user', 'parts': [{'text': 'gemini-park-lead-text'}]}
+            legacy_bare_prefix = [u_lb0, m_lb0, u_lb1, m_lb1, u_lb2]
+            tool_waiting.clear()
+            rlb = submit(legacy_bare_prefix, sess_legacy_bare, messages_history=False)
+            assert tool_waiting.wait(5)
+            lb_actor = created_actors[-1]
+            lb_actor.after_planner = lb_actor.step
+            lb_actor.caller.batch = {
+                'session': lb_actor.resume, 'step': lb_actor.step, 'results': None,
+                'planner_sha256': '5' * 64, 'calls': [{'id': 'call_p1', 'name': 'Read', 'args': {'path': 'p.txt'}}],
+            }
+            pflb = str(uuid4())
+            pdlb = Event()
+            owner.finish_tools({'request_id': pflb, 'previous_request_id': rlb, 'api_token_id': 13,
+                                'body': {'tuiPark': True}}, pdlb)
+            assert pdlb.wait(5)
+            assert wait_done(rlb)[-1].get('status') == 'completed'
+            lb_scope = supervisor.hashlib.sha256(
+                supervisor.json.dumps([27, '5' * 32, 1, 13, sess_legacy_bare]).encode()
+            ).hexdigest()
+            lb_state_path = owner.sessions / lb_scope / 'session.json'
+            lb_state = supervisor.read_private(lb_state_path)
+            lb_state['parked_tool']['gemini_prefix_key'] = supervisor._parked_prefix_key(
+                legacy_bare_prefix, messages=False, strip_model_call_text=False,
+            )
+            lb_state['parked_tool'].pop('gemini_bare_call_turns', None)
+            supervisor.atomic_json(lb_state_path, lb_state)
+            injected_legacy_bare = [
+                u_lb0,
+                {'role': 'model', 'parts': [{'text': '伪造旧裸调用正文'}, {'functionCall': {'name': 'Read', 'args': {'path': 'lb.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'lb-res'}}}]},
+                m_lb1, u_lb2,
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'Read', 'args': {'path': 'p.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'lb-ok'}}}]},
+            ]
+            try:
+                submit(injected_legacy_bare, sess_legacy_bare, messages_history=False)
+                raise AssertionError('旧停放检查点缺失 gemini_bare_call_turns 时向历史裸调用注入非空正文必须 fail-closed 拒绝')
+            except supervisor.InputError as err:
+                assert str(err) == 'gemini_pending_history_mismatch', str(err)
+            clean_legacy_bare = [
+                u_lb0,
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'Read', 'args': {'path': 'lb.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'lb-res'}}}]},
+                m_lb1, u_lb2,
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'Read', 'args': {'path': 'p.txt'}}}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'response': {'text': 'lb-ok'}}}]},
+            ]
+            with patch.object(supervisor.tui_native_history, 'resume_copy', side_effect=fake_resume_copy):
+                rlb_res = submit(clean_legacy_bare, sess_legacy_bare, messages_history=False)
+                ev_lb = wait_done(rlb_res)[-1]
+            assert ev_lb.get('status') == 'completed', ev_lb
+            assert ev_lb.get('tui_diagnostic', {}).get('checkpoint_resume') == 'parked_tool', ev_lb
+
+            # 9. Round-2 P1-1 回归：启用 history_prompt_key 的分叉工作区在热续交付失败写入 tool_recovery_key 后，
+            #    Messages 与 Gemini 双协议原样冷恢复（cold_receipt, len(history)==len(contents)）均不得误判失配！
+            for idx, is_msg in enumerate((True, False)):
+                sess_rec = chr(ord('8') + idx) * 64
+                u_r0 = {'role': 'user', 'parts': [{'text': '恢复旧问'}]}
+                m_r0 = {'role': 'model', 'parts': [{'text': '恢复旧答'}]}
+                u_r1 = {'role': 'user', 'parts': [{'text': 'tool-fail-after-deliver'}]}
+                tool_waiting.clear()
+                rr1 = submit([u_r0, m_r0, u_r1], sess_rec, messages_history=is_msg, tui_history_fork=True)
+                assert tool_waiting.wait(5)
+                mr1 = {'role': 'model', 'parts': [{'functionCall': {'id': 'call_fail_1', 'name': 'Read', 'args': {'path': 'fail.txt'}}}]}
+                ur2 = {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_fail_1', 'name': 'Read', 'response': {'text': 'fail-res'}}}]}
+                rec_history = [u_r0, m_r0, u_r1, mr1, ur2]
+                assert finish_tools(rr1, rec_history)['type'] == 'tools_finished'
+                rr2 = submit(rec_history, sess_rec, messages_history=is_msg,
+                             previous_tool_attempt=rr1, previous_tool_revision=owner.revision)
+                ev_fail = wait_done(rr2)[-1]
+                assert ev_fail.get('status') == 'error' and ev_fail.get('tool_history_ready') is True, ev_fail
+                # 原样冷恢复重试必须命中 tool_recovery_key 并成功收口！
+                rr3 = submit(rec_history, sess_rec, messages_history=is_msg)
+                ev_rec = wait_done(rr3)[-1]
+                assert ev_rec.get('status') == 'completed', (is_msg, ev_rec)
+        finally:
+            owner.close()
+"""
+        subprocess.run([sys.executable, '-I', '-c', program, str(candidate), str(artifact.REPO / 'services/orchestrator')],
+                       check=True, timeout=60)
+
 
 

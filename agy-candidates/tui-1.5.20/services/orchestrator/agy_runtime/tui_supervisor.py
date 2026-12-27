@@ -234,13 +234,67 @@ def _astrbot_history_key(contents, last):
     return _history_key([*contents[:-1], {**current, 'parts': parts[:-1]}, last])
 
 
-def _matches_history(previous, value, key):
-    """核对完整历史，只有 Gemini 就绪轮可以使用已确认的临时追问别名。
-    @param previous 已读检查点。@param value 当前提交。@param key 入站历史摘要。@return 是否一致。
+def _bare_model_call_indices(turns):
+    """收集历史中仅含 functionCall 而无非空纯文本的模型轮下标，防止归一化核对后被追加伪造正文。
+    @param turns 历史轮次列表。@return 裸工具调用模型轮的 0 基下标列表。
     """
-    return (key == (previous.get('history_key') or previous.get('stop_history_key'))
-            or not value['messages_history'] and previous.get('phase') == 'ready'
-            and key == previous.get('astrbot_history_key'))
+    indices = []
+    for index, turn in enumerate(turns):
+        if not isinstance(turn, dict) or turn.get('role') != 'model':
+            continue
+        parts = turn.get('parts')
+        if not isinstance(parts, list):
+            continue
+        if not any(isinstance(part, dict) and 'functionCall' in part for part in parts):
+            continue
+        if not any(
+            (text := interactive.plain_text(part)) is not None and text.strip()
+            for part in parts
+        ):
+            indices.append(index)
+    return indices
+
+
+def _bare_model_calls_untampered(turns, bare_indices):
+    """核对入站历史中已登记的裸工具调用轮未被注入非空纯文本；缺少证据（None）时 fail-closed 拒绝。
+    @param turns 入站历史轮次列表。@param bare_indices 检查点记录的裸工具轮下标列表（[] 表示已确认无裸调用，None 表示无证据）。
+    @return 具备有效证据且全部裸工具轮均保持无非空文本时返回 True。
+    """
+    if not isinstance(bare_indices, list):
+        return False
+    if not bare_indices:
+        return True
+    if not all(type(i) is int and 0 <= i < len(turns) for i in bare_indices):
+        return False
+    for index in bare_indices:
+        turn = turns[index]
+        parts = turn.get('parts') if isinstance(turn, dict) else None
+        if not isinstance(parts, list):
+            return False
+        if any(
+            (text := interactive.plain_text(part)) is not None and text.strip()
+            for part in parts
+        ):
+            return False
+    return True
+
+
+def _matches_history(previous, value, key, *, history=None):
+    """核对完整历史；Gemini 就绪轮额外接受已确认的临时追问别名与无 ID/前导文本归一化前缀键。
+    @param previous 已读检查点。@param value 当前提交。@param key 入站历史摘要。
+    @param history 可选入站历史轮次，用于 Gemini 就绪轮计算归一化前缀摘要。@return 是否一致。
+    """
+    if key == (previous.get('history_key') or previous.get('stop_history_key')):
+        return True
+    if value.get('messages_history') is False and previous.get('phase') == 'ready':
+        if key == previous.get('astrbot_history_key'):
+            return True
+        gemini_key = previous.get('gemini_history_key')
+        if (isinstance(gemini_key, str) and gemini_key and history is not None
+                and _parked_prefix_key(history, messages=False) == gemini_key
+                and _bare_model_calls_untampered(history, previous.get('gemini_bare_call_turns'))):
+            return True
+    return False
 
 
 BYPASS_SIGNATURES = frozenset({
@@ -249,12 +303,12 @@ BYPASS_SIGNATURES = frozenset({
 })
 
 
-def _parked_prefix_key(turns, *, messages, seed=''):
-    """计算停放检查点与分叉工作区路由的等价前缀摘要。Messages 沿用严格原始摘要；Gemini 原生入口
-    忽略历史轮中的缺省 role、已知绕过占位签名及中转剥离的历史函数 ID，使连续无 ID 工具轮在
-    普通或分叉工作区中经网关重启后仍可精准路由并命中停放检查点。
-    @param turns 停放前的前缀轮次列表。@param messages 是否为 Messages 入口协议。
-    @param seed 可选前序摘要种子。@return 前缀摘要。
+def _parked_prefix_key(turns, *, messages, seed='', strip_model_call_text=True):
+    """计算停放检查点、分叉工作区路由与 Gemini 就绪轮的等价前缀摘要。Messages 沿用严格原始摘要；
+    Gemini 原生入口忽略历史轮中的缺省 role、已知绕过占位签名、中转剥离的历史函数 ID，以及（默认启用时）
+    含 functionCall 的模型轮中的纯文本分片；旧版存量停放检查点可传 strip_model_call_text=False 只读兼容。
+    @param turns 前缀轮次列表。@param messages 是否为 Messages 入口协议。
+    @param seed 可选前序摘要种子。@param strip_model_call_text 是否忽略模型工具轮纯文本分片。@return 前缀摘要。
     """
     if messages:
         return _history_key(turns, seed)
@@ -268,10 +322,16 @@ def _parked_prefix_key(turns, *, messages, seed=''):
         if not isinstance(parts, list):
             normalized.append({**turn, 'role': role})
             continue
+        has_model_call = strip_model_call_text and role == 'model' and any(
+            isinstance(part, dict) and 'functionCall' in part for part in parts
+        )
         cleaned_parts = []
         for part in parts:
             if not isinstance(part, dict):
                 cleaned_parts.append(part)
+                continue
+            if has_model_call and interactive.plain_text(part) is not None:
+                # Responses→Gemini 等中转可能裁剪、剥离或重排工具调用轮的前导纯文本，统一按调用本体归一化。
                 continue
             item = dict(part)
             if role == 'model' and item.get('thoughtSignature') in BYPASS_SIGNATURES:
@@ -466,10 +526,40 @@ def _native_model_turn(model, calls, *, call_arg_schemas=None):
     return {**model, 'parts': parts}
 
 
-def _tool_results(body, prefix, calls, model_key, *, text_followup=False, call_arg_schemas=None):
+def _gemini_model_turn_matches_calls(model, calls, model_key):
+    """Gemini 入口下核对中转剥离/裁剪/重排前导纯文本后的模型工具轮：要求全部 functionCall 及附加字段
+    与原调用逐字等价，拒绝非纯文本脏分片，且原轮原本无正文时禁止客户端注入非空文本。
+    @param model 经 _native_model_turn 还原后的模型消息。
+    @param calls 原模型工具调用列表。
+    @param model_key 原轮完整模型消息摘要。
+    @return 仅在前导纯文本存在中转差异且调用集合严格一致时返回 True。
+    """
+    if (not isinstance(model, dict) or set(model) > {'role', 'parts'}
+            or model.get('role') != 'model' or not isinstance(model.get('parts'), list)):
+        return False
+    call_parts = []
+    non_call_parts = []
+    for part in model['parts']:
+        if isinstance(part, dict) and 'functionCall' in part:
+            call_parts.append(part)
+        else:
+            non_call_parts.append(part)
+    # 严格拒绝 thought=True、inlineData 或未知字段，仅放行中转对可见纯文本分片的剥离/裁剪/重排。
+    if any(interactive.plain_text(part) is None for part in non_call_parts):
+        return False
+    calls_only_key = _history_key([{'role': 'model', 'parts': [{'functionCall': call} for call in calls]}])
+    # 原轮没有输出任何可见文本时，禁止客户端凭空注入非空伪文本（仅允许空串/空白占位）。
+    if model_key == calls_only_key and any(part['text'].strip() for part in non_call_parts):
+        return False
+    return _history_key([{'role': 'model', 'parts': call_parts}]) == calls_only_key
+
+
+def _tool_results(body, prefix, calls, model_key, *, text_followup=False, call_arg_schemas=None,
+                  messages_history=True):
     """按原生批次校验回填。@param body 入站正文。@param prefix 原提交历史。@param calls 原调用。
     @param model_key 已交付模型消息的摘要。@param text_followup 原终端是否支持追加文本。
     @param call_arg_schemas 可选原工具轮冻结参数白名单。
+    @param messages_history 是否为 Messages 入口协议（仅 Gemini 入口兼容中转裁剪工具轮前导纯文本）。
     @return 按调用顺序排列的结果及末尾用户文字。
     """
     count = len(prefix)
@@ -479,7 +569,8 @@ def _tool_results(body, prefix, calls, model_key, *, text_followup=False, call_a
     results = continuation_results({'contents': prefix}, calls, {**body, 'contents': [*prefix, *tail]},
                                    same_calls=tui_caller_tools._same_json)
     model, *users = tail
-    if _history_key([model]) != model_key:
+    if _history_key([model]) != model_key and (
+            messages_history or not _gemini_model_turn_matches_calls(model, calls, model_key)):
         raise InputError('gemini_pending_call_mismatch')
     identities = {call['id']: call['name'] for call in calls}
     ordered_ids = [(call['id'], call['name']) for call in calls]
@@ -1784,11 +1875,17 @@ class TuiSupervisor:
                     if parked_delta is None or (parked_delta and not tui_caller_tools.has_lazy_tools(parked_frozen)):
                         raise InputError('gemini_pending_results_mismatch')
                 prefix = history[:parked['prefix_count']]
+                gemini_prefix = parked.get('gemini_prefix_key')
                 prefix_matches = (
                     _history_key(prefix) == parked['prefix_key']
                     or (not value['messages_history']
-                        and isinstance(parked.get('gemini_prefix_key'), str)
-                        and parked['gemini_prefix_key'] == _parked_prefix_key(prefix, messages=False))
+                        and isinstance(gemini_prefix, str)
+                        and (
+                            (gemini_prefix == _parked_prefix_key(prefix, messages=False)
+                             and _bare_model_calls_untampered(prefix, parked.get('gemini_bare_call_turns')))
+                            # 只读兼容升级前旧内核落盘的 gemini_prefix_key（保留历史工具轮正文）。
+                            or gemini_prefix == _parked_prefix_key(prefix, messages=False, strip_model_call_text=False)
+                        ))
                 )
                 if not prefix_matches:
                     raise InputError('gemini_pending_history_mismatch')
@@ -1816,7 +1913,25 @@ class TuiSupervisor:
                     parked['calls'],
                     parked['model_key'],
                     call_arg_schemas=parked_schemas,
+                    messages_history=bool(value.get('messages_history', True)),
                 )
+                if not value['messages_history']:
+                    # 停放恢复沿监督器实际交付的 model_key 继承真实裸调用索引，不被中转剥离正文反推误记；
+                    # 旧停放缺失 gemini_bare_call_turns 时已通过 strip_model_call_text=False 核验前文未剥离正文。
+                    inherited_bare = (
+                        list(parked['gemini_bare_call_turns'])
+                        if isinstance(parked.get('gemini_bare_call_turns'), list)
+                        else _bare_model_call_indices(prefix)
+                    )
+                    parked_calls_only = _history_key([{'role': 'model', 'parts': [{'functionCall': c} for c in parked['calls']]}])
+                    if parked['model_key'] == parked_calls_only:
+                        inherited_bare.append(parked['prefix_count'])
+                    tail_offset = parked['prefix_count'] + 2
+                    if len(body['contents']) > tail_offset:
+                        inherited_bare.extend(
+                            tail_offset + i for i in _bare_model_call_indices(body['contents'][tail_offset:])
+                        )
+                    value['gemini_bare_call_turns'] = inherited_bare
                 if parked_delta:
                     # 仅放行在 Messages 回包中带 tool_reference 发现证据的新增工具，防止无发现入口的新工具被静默隐藏。
                     if (not value['messages_history']
@@ -2334,7 +2449,7 @@ class TuiSupervisor:
                     or saved.keys() & {'timed_out_input', 'stop_history_key', 'uncertain_attempt', 'client_history'}):
                 return None
             if saved['phase'] == 'ready':
-                if (saved.get('parked_tool') or not _matches_history(saved, value, _history_key(history))
+                if (saved.get('parked_tool') or not _matches_history(saved, value, _history_key(history), history=history)
                         or (point['session'], point['step']) != (saved['session'], saved['step'])):
                     return None
             elif (saved['phase'] != 'empty' or not saved.get('parked_tool')
@@ -2374,10 +2489,15 @@ class TuiSupervisor:
         if type(prefix_count) is not int or last_model_index != prefix_count:
             return False
         prefix = history[:prefix_count]
+        gemini_prefix = parked.get('gemini_prefix_key')
         prefix_ok = (
             _history_key(prefix) == parked.get('prefix_key')
-            or (isinstance(parked.get('gemini_prefix_key'), str)
-                and parked['gemini_prefix_key'] == _parked_prefix_key(prefix, messages=False))
+            or (isinstance(gemini_prefix, str)
+                and (
+                    (gemini_prefix == _parked_prefix_key(prefix, messages=False)
+                     and _bare_model_calls_untampered(prefix, parked.get('gemini_bare_call_turns')))
+                    or gemini_prefix == _parked_prefix_key(prefix, messages=False, strip_model_call_text=False)
+                ))
         )
         if not prefix_ok:
             return False
@@ -2407,7 +2527,14 @@ class TuiSupervisor:
         if not routes.is_dir():
             return scope
         exact_anchors = [_history_key(history)]
-        fuzzy_anchors = [] if messages else [_parked_prefix_key(history, messages=False)]
+        fuzzy_anchors = []
+        if not messages:
+            for candidate_key in (
+                _parked_prefix_key(history, messages=False),
+                _parked_prefix_key(history, messages=False, strip_model_call_text=False),
+            ):
+                if candidate_key not in fuzzy_anchors:
+                    fuzzy_anchors.append(candidate_key)
         last_model_index = None
         for index in range(len(history) - 1, -1, -1):
             if history[index].get('role') == 'model':
@@ -2415,7 +2542,12 @@ class TuiSupervisor:
                     last_model_index = index
                     exact_anchors.append(_history_key(history[:index + 1]))
                     if not messages:
-                        fuzzy_anchors.append(_parked_prefix_key(history[:index + 1], messages=False))
+                        for candidate_key in (
+                            _parked_prefix_key(history[:index + 1], messages=False),
+                            _parked_prefix_key(history[:index + 1], messages=False, strip_model_call_text=False),
+                        ):
+                            if candidate_key not in fuzzy_anchors:
+                                fuzzy_anchors.append(candidate_key)
                 break
 
         def resolve(keys, *, check_model):
@@ -2463,13 +2595,20 @@ class TuiSupervisor:
                 for part in history[last_model_index].get('parts', ())
                 if isinstance(part, dict) and isinstance(part.get('functionCall'), dict)
             ]
-            park_id_prefix = (
-                _history_key(history[:last_model_index])
+            park_id_prefixes = (
+                (_history_key(history[:last_model_index]),)
                 if messages
-                else _parked_prefix_key(history[:last_model_index], messages=False)
+                else (
+                    _parked_prefix_key(history[:last_model_index], messages=False),
+                    _parked_prefix_key(history[:last_model_index], messages=False, strip_model_call_text=False),
+                )
             )
-            parked_id_key = _parked_id_route_key(park_id_prefix, model_calls)
-            if parked_id_key is not None:
+            seen_id_keys = set()
+            for park_id_prefix in park_id_prefixes:
+                parked_id_key = _parked_id_route_key(park_id_prefix, model_calls)
+                if parked_id_key is None or parked_id_key in seen_id_keys:
+                    continue
+                seen_id_keys.add(parked_id_key)
                 if model:
                     found = resolve([_digest(['model', model, parked_id_key])], check_model=False)
                     if found is not None:
@@ -2911,6 +3050,11 @@ class TuiSupervisor:
         value['input_prefix'] = (len(value['body']['contents']), key)
         if not value['messages_history']:
             value['gemini_input_prefix'] = _parked_prefix_key(value['body']['contents'], messages=False)
+            # 沿监督器实际交付的 original.is_bare_call 递推真实裸调用下标，防止中转剥离正文后误将有正文轮记成裸调用。
+            inherited_bare = list(original.value.get('gemini_bare_call_turns') or ())
+            if getattr(original, 'is_bare_call', False):
+                inherited_bare.append(original.value['input_prefix'][0])
+            value['gemini_bare_call_turns'] = inherited_bare
         following = TurnJob(original.api_token_id, original.cancelled, value, until, scope, revision,
                             checkpoint_scope=original.checkpoint_scope, has_prior_history=True)
         self.jobs[value['request_id']] = following
@@ -2982,6 +3126,7 @@ class TuiSupervisor:
                         body, prefix, job.calls, job.model_key,
                         text_followup=job.text_followup,
                         call_arg_schemas=getattr(job, 'call_arg_schemas', None),
+                        messages_history=bool(job.value.get('messages_history', True)),
                     )
                     if 'tools' in body or 'toolConfig' in body:
                         incoming_tools = interactive.tool_definitions(body)
@@ -3130,10 +3275,15 @@ class TuiSupervisor:
             elif not verified_history and previous and previous.get('history_prompt_key') is True:
                 full_key = _history_key(value['body']['contents'])
                 known_history = previous.get('history_key') or previous.get('stop_history_key')
-                if history and known_history and _matches_history(previous, value, _history_key(history)):
-                    # 只有衔接当前检查点的完整历史能区分字面相同的新问题。
-                    keys = [full_key]
-                    value['prompt_sha256'] = full_key
+                if history and known_history and _matches_history(previous, value, _history_key(history), history=history):
+                    # 仅对含新增尾轮的等价前缀锚定至检查点主历史摘要，防止剥离变体绕过取消防重；
+                    # 冷回填（len(history) == len(contents)）保持原 full_key，避免破坏 tool_recovery_key 核对。
+                    if not value.get('cold_tool_receipt') and len(history) < len(value['body']['contents']):
+                        canonical_key = _history_key(value['body']['contents'][len(history):], known_history)
+                    else:
+                        canonical_key = full_key
+                    keys = [canonical_key] if canonical_key == full_key else [canonical_key, full_key]
+                    value['prompt_sha256'] = canonical_key
                 else:
                     # 缺少当前前缀的请求仍受旧版短指令回执保护。
                     keys.append(full_key)
@@ -3307,6 +3457,8 @@ class TuiSupervisor:
                 turn['input_prefix'] = (len(contents), _history_key(contents))
             if turn['tool_definitions'] and not turn['messages_history'] and 'gemini_input_prefix' not in turn:
                 turn['gemini_input_prefix'] = _parked_prefix_key(contents, messages=False)
+                if 'gemini_bare_call_turns' not in turn:
+                    turn['gemini_bare_call_turns'] = _bare_model_call_indices(contents)
             if scoped:
                 if saved_input is None:
                     saved_input = input_stream()
@@ -3374,6 +3526,13 @@ class TuiSupervisor:
                     recovery_input.writelines(tui_history.json_parts(history))
             del history
             submitted_count = len(value['body']['contents'])
+            if (not value['messages_history'] and not imported and ready
+                    and submitted_count > 1 and 'gemini_bare_call_turns' not in value):
+                bare_prior = recovered or prior
+                if (isinstance(bare_prior.get('gemini_bare_call_turns'), list)
+                        and bare_prior.get('gemini_turn_count') == submitted_count - 1):
+                    # 完整历史续用已核验 ready/升级检查点时沿用权威裸调用下标，防止中转剥离前导文本后误覆写。
+                    value['gemini_bare_call_turns'] = list(bare_prior['gemini_bare_call_turns'])
             plain_input = all(interactive.plain_text(part) is not None
                               for part in value['body']['contents'][-1]['parts'])
             if 'timed_out_input' in prior:
@@ -3625,8 +3784,50 @@ class TuiSupervisor:
                                                 or current is not value or has_reminder or mcp_upgrade
                                                 or value.get('lazy_hint_injected') or value.get('cwd_hint_injected')
                                                 or ready and ready.get('structured_history')), history_key=public['key'])
-                    if not current['messages_history'] and (alternate := _astrbot_history_key(contents, last)):
-                        checkpoint.update(astrbot_history_key=alternate, structured_history=True)
+                    if not current['messages_history']:
+                        # 与 _save_visible_history 共用增量/全量边界：增量 [Q] 延续前序归一化前缀与真实裸调用下标；
+                        # 优先采用热续/停放继承的权威裸调用索引，缺少前序轮次偏移证据时 fail-closed 不写宽松键。
+                        prior = previous or {}
+                        full_segment = [*contents, last]
+                        segment_bare = (
+                            list(current['gemini_bare_call_turns'])
+                            if isinstance(current.get('gemini_bare_call_turns'), list)
+                            else _bare_model_call_indices(full_segment)
+                        )
+                        if submitted_count == 1:
+                            prior_norm = (prior.get('gemini_history_key')
+                                          or prior.get('history_key')
+                                          or prior.get('stop_history_key')
+                                          or '')
+                            gemini_key = _parked_prefix_key(full_segment, messages=False, seed=prior_norm)
+                            prior_count = prior.get('gemini_turn_count')
+                            prior_bare = prior.get('gemini_bare_call_turns')
+                            if type(prior_count) is int and prior_count >= 0 and isinstance(prior_bare, list):
+                                bare_turns = [
+                                    *prior_bare,
+                                    *(prior_count + i for i in segment_bare),
+                                ]
+                                turn_count = prior_count + len(full_segment)
+                            elif not prior_norm:
+                                bare_turns = segment_bare
+                                turn_count = len(full_segment)
+                            else:
+                                bare_turns = None
+                                turn_count = None
+                        else:
+                            gemini_key = _parked_prefix_key(full_segment, messages=False)
+                            bare_turns = segment_bare
+                            turn_count = len(full_segment)
+                        if type(turn_count) is int:
+                            checkpoint['gemini_turn_count'] = turn_count
+                        if bare_turns is not None:
+                            # 空列表 [] 显式表示“已核验无裸调用”，与旧检查点缺失字段（None）严格区分；
+                            # 即使本轮提交本身已归一化（gemini_key == public['key']），仍须写入
+                            # gemini_history_key，保证后续恢复非裸工具轮正文或带回 ID 时继续复用检查点。
+                            checkpoint['gemini_bare_call_turns'] = bare_turns
+                            checkpoint['gemini_history_key'] = gemini_key
+                        if alternate := _astrbot_history_key(contents, last):
+                            checkpoint.update(astrbot_history_key=alternate, structured_history=True)
                     if not legacy_history:
                         checkpoint['restart'] = restart_point(answer['session'], answer['step'])
                     if has_reminder and type(reminder_step) is int:
@@ -3660,6 +3861,9 @@ class TuiSupervisor:
                         self._remember_history_workspace(value, folder.name, public['key'])
                         if 'astrbot_history_key' in checkpoint:
                             self._remember_history_workspace(value, folder.name, checkpoint['astrbot_history_key'])
+                        if ('gemini_history_key' in checkpoint
+                                and checkpoint['gemini_history_key'] != public['key']):
+                            self._remember_history_workspace(value, folder.name, checkpoint['gemini_history_key'])
                         self._clear_dialogue_guard(value)
                         self._clear_recovered_dialogue_guard(value, previous, folder.name)
                 self.jobs[current['request_id']].cancellable = False
@@ -3969,6 +4173,7 @@ class TuiSupervisor:
                 model_parts = ([{'text': full_text}] if full_text else []) + [{'functionCall': c} for c in calls]
                 model_turn = [{'role': 'model', 'parts': model_parts}]
                 original.model_key = _history_key(model_turn)
+                original.is_bare_call = not full_text.strip()
                 original.calls = calls
                 original.call_arg_schemas = _extract_call_arg_schemas(value['tool_definitions'], calls)
                 original.can_add_tools = getattr(actor, 'can_add_tools', False) is True
@@ -4065,6 +4270,8 @@ class TuiSupervisor:
                             parked_payload['frozen_tool_names'] = [item['name'] for item in parked_frozen]
                         if not value['messages_history'] and value.get('gemini_input_prefix'):
                             parked_payload['gemini_prefix_key'] = value['gemini_input_prefix']
+                            if isinstance(value.get('gemini_bare_call_turns'), list):
+                                parked_payload['gemini_bare_call_turns'] = value['gemini_bare_call_turns']
                         raise ParkToolTurn(parked_payload, park_key, gemini_park_key, park_id_key)
                     # 非停放异常退出（如进程提前退出或取消）同样先在条件锁内封口，防止锁外关进程期间误挂载跟随轮。
                     original.closing = True
@@ -4318,6 +4525,11 @@ class TuiSupervisor:
                             else 'upgrade' if source.name == 'upgrade.db' else 'parked_tool')
                         if recovered.get('frozen_tools'):
                             value['tool_definitions'] = [*recovered['frozen_tools'], *(recovered.get('extra_tools') or [])]
+                        if not saved.get('parked_tool'):
+                            if isinstance(saved.get('gemini_bare_call_turns'), list):
+                                recovered['gemini_bare_call_turns'] = list(saved['gemini_bare_call_turns'])
+                            if type(saved.get('gemini_turn_count')) is int:
+                                recovered['gemini_turn_count'] = saved['gemini_turn_count']
                         value['recovered_ready'] = recovered
                     elif not staged:
                         bad_workspace = self.sessions / scope / 'workspaces' / recovered['workspace']
@@ -4395,7 +4607,7 @@ class TuiSupervisor:
                             value['client_history'] = archive
                             del archive
                     elif previous_key is not None and chosen[0].get('structured_history'):
-                        if not _matches_history(chosen[0], value, _history_key(history)):
+                        if not _matches_history(chosen[0], value, _history_key(history), history=history):
                             raise InputError('agy_tui_history_mismatch')
                     else:
                         _, texts = interactive.text_turn({'contents': [*history, {'parts': [{'text': '核对历史前缀'}]}]})
