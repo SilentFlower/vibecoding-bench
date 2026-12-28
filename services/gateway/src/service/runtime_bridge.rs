@@ -755,11 +755,27 @@ fn browser_path_allowed(method: &Method, path: &str) -> bool {
     let Some(api_path) = path.strip_prefix("/api/") else {
         return false;
     };
-    if let Some(account) = api_path.strip_prefix("gateway-accounts/").or_else(|| {
-        api_path
-            .strip_prefix("accounts/")
-            .filter(|value| value.ends_with("/work-control"))
-    }) {
+    if let Some(account) = api_path.strip_prefix("gateway-accounts/") {
+        if let Some(id) = account.strip_suffix("/work-control") {
+            return !id.is_empty()
+                && id.bytes().all(|value| value.is_ascii_digit())
+                && id.parse::<i64>().is_ok_and(|value| value > 0)
+                && matches!(*method, Method::GET | Method::PUT);
+        }
+        if let Some(id) = account.strip_suffix("/oauth-credentials/recover-refresh") {
+            // 仅放行规范正整数网关账号 ID 的 POST 解锁重试刷新，拒绝 0、前导零与非 POST。
+            return *method == Method::POST
+                && id
+                    .parse::<i64>()
+                    .ok()
+                    .is_some_and(|value| value > 0 && value.to_string() == id);
+        }
+        return false;
+    }
+    if let Some(account) = api_path
+        .strip_prefix("accounts/")
+        .filter(|value| value.ends_with("/work-control"))
+    {
         return account.strip_suffix("/work-control").is_some_and(|id| {
             !id.is_empty()
                 && id.bytes().all(|value| value.is_ascii_digit())
@@ -1761,6 +1777,44 @@ mod tests {
             "/api/projects/%2e%2e/internal/v3/session",
         ] {
             assert!(!browser_path_allowed(&Method::GET, path), "{path}");
+        }
+    }
+
+    #[test]
+    fn gateway_account_recover_refresh_whitelist_and_timeout() {
+        let valid = "/api/gateway-accounts/30/oauth-credentials/recover-refresh";
+        assert!(browser_path_allowed(&Method::POST, valid));
+        assert_eq!(status_timeout(&Method::POST, valid), None);
+        for (method, path) in [
+            (Method::GET, valid),
+            (Method::PUT, valid),
+            (Method::DELETE, valid),
+            (
+                Method::POST,
+                "/api/gateway-accounts/0/oauth-credentials/recover-refresh",
+            ),
+            (
+                Method::POST,
+                "/api/gateway-accounts/030/oauth-credentials/recover-refresh",
+            ),
+            (
+                Method::POST,
+                "/api/gateway-accounts/-1/oauth-credentials/recover-refresh",
+            ),
+            (
+                Method::POST,
+                "/api/gateway-accounts/abc/oauth-credentials/recover-refresh",
+            ),
+            (
+                Method::POST,
+                "/api/gateway-accounts/30/oauth-credentials/recover-refresh/extra",
+            ),
+            (
+                Method::POST,
+                "/api/gateway-accounts/30/oauth-credentials/import",
+            ),
+        ] {
+            assert!(!browser_path_allowed(&method, path), "{method} {path}");
         }
     }
 }

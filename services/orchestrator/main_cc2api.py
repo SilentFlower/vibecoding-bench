@@ -90,7 +90,7 @@ class Cc2ApiClient:
                     or re.fullmatch(r'/admin/runtime/accounts/[0-9]+/proxy-selection', path)
                     or re.fullmatch(r'/admin/accounts/[0-9]+/work-control', path)
                     or re.fullmatch(r'/admin/runtime/task-proxy-operations/[a-f0-9]{32}/claim', path)
-                    or re.fullmatch(r"/admin/accounts/[0-9]+/(?:oauth-ownership|oauth-credentials/import(?:/[a-f0-9]{32})?|cli-process/import)", path) else {}),
+                    or re.fullmatch(r"/admin/accounts/[0-9]+/(?:oauth-ownership|oauth-credentials/(?:import(?:/[a-f0-9]{32})?|recover-refresh)|cli-process/import)", path) else {}),
             },
         )
         try:

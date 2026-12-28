@@ -1232,12 +1232,20 @@ class AccountRuntime:
                 if self._native_notified.get(int(account_id)) == key:
                     self._native_notified.pop(int(account_id), None)
 
-    def existing_transport(self, account: dict, *, rollout_only: bool = False, placement_check=None) -> dict | None:
+    def existing_transport(
+        self,
+        account: dict,
+        *,
+        rollout_only: bool = False,
+        placement_check=None,
+        ownership_source: str | None = None,
+    ) -> dict | None:
         """只读取当前运行绑定，保持休眠和停止环境的生命周期。
 
         :param account: 唯一绑定的 bench 账号
         :param rollout_only: 只采用宿主授权且正在运行的旧发送器。
         :param placement_check: 中央只读入口核对迁移排空中的原分配。
+        :param ownership_source: 可选的受限凭据维护来源（仅活跃恢复或原登录租约）。
         :return: 已运行环境的受限绑定；停止或休眠时为空
         """
         placement = placement_check or self.placement
@@ -1260,7 +1268,7 @@ class AccountRuntime:
             if rollout_only and not compatible_account_origin(self, row, account['cc2api_account_id']):
                 return None
             if self.credential_ownership:
-                self.credential_ownership.guard(account)
+                self.credential_ownership.guard(account, ownership_source)
             try:
                 for role in ("network", "sender"):
                     container = role_container(self, row, role)
@@ -1580,23 +1588,38 @@ class AccountRuntime:
                 shutil.copy2(profile / ".claude.json", home / ".claude.json")
                 os.chown(home / ".claude.json", 1000, 1000, follow_symlinks=False)
 
-    def transport(self, account: dict, version: str, *, prepare_tui: bool = False) -> dict:
+    def transport(
+        self,
+        account: dict,
+        version: str,
+        *,
+        prepare_tui: bool = False,
+        ownership_source: str | None = None,
+    ) -> dict:
         """返回只用于服务间调用的当前传输绑定。
 
         :param account: 绑定的 bench 账号
         :param version: 兼容旧调用方的 CLI 版本，不参与 API 环境准备
         :param prepare_tui: 网关已请求准备固定交互 CLI。
+        :param ownership_source: 可选的受限凭据维护来源（仅活跃恢复或原登录租约）。
         :return: 当前账号传输绑定，含受限服务秘密
         """
         # 旧发送器只在宿主明确授权期间复用，重建始终使用当前配置的目标镜像；
         # 远端节点（node_key 非空）跨账号发行逐号滚动期间，CC V2 新轮（prepare_tui=True）同样优先复用
         # 仍在运行且获宿主授权的旧发送器（未运行或本机旧发行仍沿用原 prepare_tui 准备路径）。
         if os.environ.get('V3_UPDATE_GATE_DIR') and (not prepare_tui or self.node_key is not None):
-            binding = self.existing_transport(account, rollout_only=True)
+            binding = self.existing_transport(
+                account, rollout_only=True, ownership_source=ownership_source
+            )
             if binding:
                 return binding
         # API 已持有自己的并发许可，不能在这里等待排空自己；它也不读取 CLI 的额度文件。
-        row, _ = self.ensure(account, require_quota_mount=False, prepare_tui=prepare_tui)
+        row, _ = self.ensure(
+            account,
+            ownership_source=ownership_source,
+            require_quota_mount=False,
+            prepare_tui=prepare_tui,
+        )
         config_path = self._sender_config(row)
         config = _read_json(config_path)
         binding = config["binding"]

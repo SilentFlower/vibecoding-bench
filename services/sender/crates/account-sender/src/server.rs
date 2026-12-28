@@ -50,7 +50,7 @@ use sender_protocol::wire::{
     REQUEST_BUDGET_MS, SENDER_BODY_LIMIT, SenderConfig, TUI_ACCOUNT_EXPIRY, TUI_ACCOUNT_MODEL,
     TUI_CAPTURE, TUI_PREPARE_DETAIL, TUI_PREPARE_REASON, TuiReceiptProbe, TuiSenderStatus,
     TuiV2Unavailable, agy_tui_session, decode_agy_client_cwd, now_ms, record_headers,
-    record_response_headers, send_direct, send_with_client, tui_binding_present,
+    record_response_headers, send_background_with_client, send_direct, tui_binding_present,
     tui_projection_marker, tui_source_deadline, tui_v2_sender_status, validate_request,
     validate_request_budget,
 };
@@ -492,21 +492,44 @@ async fn forward(State(state): State<SenderState>, headers: HeaderMap, body: Byt
             let deadline = validate_request(&prepared, &config)?;
             state.active.fetch_add(1, Ordering::SeqCst);
             let guard = ActiveRequest(state.active.clone());
-            submitted = true;
-            let upstream = timeout_at(deadline, async {
-                if purpose.is_some() {
-                    let client = get_background_request_client_for_profile(
-                        &config.proxy_url,
-                        prepared.tls_profile,
-                    )
-                    .map_err(|_| AppError::BadGateway("后台账号客户端不可用".into()))?;
-                    send_with_client(&client, &prepared, body.to_vec()).await
-                } else {
-                    send_direct(&config.proxy_url, &prepared, body.to_vec()).await
+            let upstream = if purpose.is_some() {
+                // 后台通道（如 OAuth 刷新）在确定零 HTTP 字节写出的客户端构造与建连前失败时保留 before-send，
+                // 避免代理瞬断误锁一次性 RT；外层超时或写后异常仍保守置位 submitted=true 签发 uncertain。
+                let client = get_background_request_client_for_profile(
+                    &config.proxy_url,
+                    prepared.tls_profile,
+                )
+                .map_err(|_| AppError::ServiceUnavailable("后台账号客户端不可用".into()))?;
+                match timeout_at(
+                    deadline,
+                    send_background_with_client(&client, &prepared, body.to_vec()),
+                )
+                .await
+                {
+                    Ok(Ok(upstream)) => {
+                        submitted = true;
+                        upstream
+                    }
+                    Ok(Err(error @ (AppError::BadRequest(_) | AppError::ServiceUnavailable(_)))) => {
+                        return Err(error);
+                    }
+                    Ok(Err(error)) => {
+                        submitted = true;
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        submitted = true;
+                        return Err(AppError::BadGateway(
+                            "upstream submission status unknown".into(),
+                        ));
+                    }
                 }
-            })
-            .await
-            .map_err(|_| AppError::BadGateway("upstream submission status unknown".into()))??;
+            } else {
+                submitted = true;
+                timeout_at(deadline, send_direct(&config.proxy_url, &prepared, body.to_vec()))
+                    .await
+                    .map_err(|_| AppError::BadGateway("upstream submission status unknown".into()))??
+            };
             let code = upstream.status();
             {
                 let _lock = state.evidence_lock.lock().unwrap();

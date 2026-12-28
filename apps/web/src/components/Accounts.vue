@@ -17,6 +17,15 @@ import SchedulingDetails from './SchedulingDetails.vue';
 import { subscriptionLabel, fiveHourLabel, usageBarTone } from '../lib/subscription';
 import { agyModelGroups, formatSchedulingScore, schedulingReasonLabel } from '../lib/scheduling';
 import { accountUpdateDelta } from '../lib/accountUpdate';
+import {
+  OAUTH_REFRESH_RECOVER_CONFIRM_MESSAGE,
+  OAUTH_REFRESH_RECOVER_CONFIRM_TITLE,
+  accountCredentialHealthTone,
+  accountOverallWorkBlockedNote,
+  canRecoverOAuthRefresh,
+  credentialOwnershipNote,
+  credentialStatusLabel,
+} from '../lib/credentialHealth';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { PageHeader } from '@/components/ui/page-header';
@@ -275,9 +284,7 @@ function overallWorkNote(account: Account): string {
   }
   if (phase === 'reconcile') return '状态待核对';
   if (phase === 'disabled') return '账号已停用';
-  if (phase === 'enabled' && (account.status !== 'active'
-    || account.credential_state && account.credential_state.phase !== 'ready'
-    || account.credential_ownership && account.credential_ownership.phase !== 'ready')) return '请先恢复账号资格或重新授权';
+  if (phase === 'enabled') return accountOverallWorkBlockedNote(account);
   return '';
 }
 
@@ -1464,7 +1471,11 @@ function statusStyle(a: Account): { label: string } {
     if ((a.disable_reason || '').includes('短冷却')) return { label: '短冷却' };
     return { label: '限流中' };
   }
-  if (a.status === 'active') return { label: '活跃' };
+  if (a.status === 'active') {
+    const credentialLabel = credentialStatusLabel(a);
+    if (credentialLabel) return { label: credentialLabel };
+    return { label: '活跃' };
+  }
   if (a.status === 'error') return { label: '异常' };
   return { label: '停用' };
 }
@@ -1491,10 +1502,10 @@ function agyQuotaNote(a: Account): string {
  * @return NoticeStrip 色调
  */
 function accountHealthTone(a: Account): 'success' | 'warning' | 'danger' | 'neutral' {
-  if (a.status === 'disabled') return 'neutral';
-  if (a.status === 'error' || a.auth_error) return 'danger';
-  if (isRateLimited(a) || a.v3_scheduling_error || agyQuotaNote(a) || a.usage_data?.platform_quota?.eligibility_error) return 'warning';
-  return 'success';
+  return accountCredentialHealthTone(a, {
+    rateLimited: isRateLimited(a),
+    agyQuotaNote: agyQuotaNote(a),
+  });
 }
 
 /**
@@ -1811,6 +1822,59 @@ function agyFirstFailure(account: Account): string | undefined {
   return stages[account.credential_state?.first_failure ?? ''];
 }
 
+const recoveringOAuth = reactive(new Set<number>());
+const recoverTarget = ref<Account | null>(null);
+const recoverError = ref('');
+const recoverConfirmMessage = computed(() => {
+  const target = recoverTarget.value;
+  const label = target ? (target.name || target.email || `#${target.id}`) : '';
+  return label ? `账号 ${label}：${OAUTH_REFRESH_RECOVER_CONFIRM_MESSAGE}` : OAUTH_REFRESH_RECOVER_CONFIRM_MESSAGE;
+});
+
+/** 打开受控「解锁并重试刷新」的二次确认弹窗。@param account 目标账号。@return 无。 */
+function openRecoverOAuthConfirm(account: Account): void {
+  if (recoveringOAuth.has(account.id)) return;
+  recoverTarget.value = account;
+  recoverError.value = '';
+}
+
+/** 经编排器协同或独立网关执行一次受控「解锁并重试刷新」，并回读最新账号快照。@return 完成。 */
+async function executeRecoverOAuth(): Promise<void> {
+  const target = recoverTarget.value;
+  if (!target || recoveringOAuth.has(target.id)) return;
+  const id = target.id;
+  recoveringOAuth.add(id);
+  recoverError.value = '';
+  try {
+    let res;
+    if (target.work_control?.coordinated) {
+      await api.openRuntime();
+      res = await api.recoverOAuthRefreshCoordinated(id);
+    } else {
+      res = await api.recoverOAuthRefreshStandalone(id);
+    }
+    if (!accountAlive) return;
+    recoverTarget.value = null;
+    await load();
+    if (accountAlive && detailAccountId.value === id && !accounts.value.some(item => item.id === id)) {
+      const refreshed = await api.accountById(id).catch(() => null);
+      if (accountAlive && refreshed) accounts.value.push(refreshed);
+    }
+    emit('refresh');
+    if (accountAlive) {
+      const ok = res.outcome === 'recovered' || res.outcome === 'already_ready';
+      toast(res.message || (ok ? '已解锁并恢复就绪' : '刷新恢复未完成'), ok ? 'success' : 'error');
+    }
+  } catch (cause) {
+    if (accountAlive) {
+      recoverError.value = (cause as Error).message || '解锁并重试刷新失败，请稍后重试或在运行环境页核对';
+      void load();
+    }
+  } finally {
+    recoveringOAuth.delete(id);
+  }
+}
+
 /** 对账当前账号的原凭据操作。@param id 冻结账号。@return 无。 */
 async function recoverAgy(id:number): Promise<void> {
   try { await api.recoverAgyCredentials(id); await load(); toast('原凭据操作已核对', 'success'); }
@@ -2007,7 +2071,10 @@ async function copyText(text: string, event?: MouseEvent) {
           <NoticeStrip v-if="a.auth_error" tone="danger" role="alert" class="account-strip-text">{{ a.auth_error }}</NoticeStrip>
           <p v-if="a.platform === 'antigravity' && a.credential_state && a.credential_state.phase !== 'ready'" class="account-note" role="status">{{ agyPhaseLabel(a) }}<template v-if="agyFirstFailure(a)"> · 首次失败阶段 {{ agyFirstFailure(a) }}</template></p>
           <NoticeStrip v-if="a.v3_scheduling_error" tone="warning" class="account-strip-text">{{ a.v3_scheduling_error }}，调度观测待更新。</NoticeStrip>
-          <p v-if="a.credential_ownership" class="account-note" role="status">{{ a.credential_ownership.phase === 'ready' ? (a.credential_ownership.owner === 'local' ? '本地管理凭据 · 网关已暂停' : '网关管理凭据') : (a.credential_ownership.phase === 'reauth' ? '重新授权中 · 上游活动暂停' : '凭据交接待确认 · 请在账号环境页对账') }}</p>
+          <div v-if="credentialOwnershipNote(a)" class="account-work-status" role="status">
+            <p class="account-note">{{ credentialOwnershipNote(a) }}</p>
+            <Button v-if="canRecoverOAuthRefresh(a)" size="sm" variant="outline" :disabled="recoveringOAuth.has(a.id)" @click="openRecoverOAuthConfirm(a)">{{ recoveringOAuth.has(a.id) ? '恢复中…' : '解锁并重试刷新' }}</Button>
+          </div>
           <EntityBlock v-if="!a.platform || a.platform === 'claude_code' || a.platform === 'antigravity'" class="account-routing">
             <div>
               <span>{{ a.platform === 'antigravity' ? '请求内核' : '转发方式' }}</span>
@@ -2141,7 +2208,9 @@ async function copyText(text: string, event?: MouseEvent) {
         <div class="account-overview-actions">
           <OperationFeedback label="测试连接" button-variant="outline" :status="testStates.get(detailAccount.id)?.status" :message="testStates.get(detailAccount.id)?.message" :identity="detailAccount.name || detailAccount.email" @action="test(detailAccount.id)" />
           <Button type="button" variant="outline" @click="refreshUsage(detailAccount.id)" :disabled="refreshingUsage.has(detailAccount.id)"><RefreshCw :size="14" />{{ refreshingUsage.has(detailAccount.id) ? '刷新中' : '刷新用量' }}</Button>
+          <Button v-if="canRecoverOAuthRefresh(detailAccount)" type="button" variant="outline" :disabled="recoveringOAuth.has(detailAccount.id)" @click="openRecoverOAuthConfirm(detailAccount)">{{ recoveringOAuth.has(detailAccount.id) ? '恢复中…' : '解锁并重试刷新' }}</Button>
         </div>
+        <p v-if="credentialOwnershipNote(detailAccount)" class="account-overview-note" role="status">{{ credentialOwnershipNote(detailAccount) }}</p>
         <section class="account-overview-control"><header><h3>账号控制</h3><InfoTooltip label="账号控制说明"><template #trigger><span>控制说明</span></template><p>关闭接收请求后，已接纳的请求正常收尾。</p><p>停用账号会停止全部新工作，并等待已接纳的请求收尾。</p></InfoTooltip></header><div class="account-overview-control-row"><label class="account-admission"><span>接收请求</span><Switch class="account-status-switch" :model-value="detailAccount.work_control?.api_accepting === true" :disabled="!detailAccount.work_control || workPending.has(detailAccount.id)" :label="`${detailAccount.work_control?.api_accepting ? '关闭' : '开启'}接收请求 ${detailAccount.name || detailAccount.email}`" @update:model-value="toggleScheduling(detailAccount)" /></label><Button v-if="detailAccount.status !== 'active' || isRateLimited(detailAccount)" type="button" size="sm" variant="outline" :disabled="workPending.has(detailAccount.id)" @click="restoreAvailability(detailAccount)">恢复资格</Button><Button type="button" size="sm" :variant="overallEnabled(detailAccount) ? 'destructive' : 'secondary'" :class="{'account-stop-action':overallEnabled(detailAccount)}" :disabled="!detailAccount.work_control || workPending.has(detailAccount.id)" @click="changeOverall(detailAccount, !overallEnabled(detailAccount))">{{ overallEnabled(detailAccount) ? '停用账号' : '启用账号' }}</Button></div><p v-if="overallWorkNote(detailAccount)" class="account-overview-note" role="status">{{ overallWorkNote(detailAccount) }}</p></section>
         <p v-if="overallStates.get(detailAccount.id)?.message" class="account-overview-note" role="status">{{ overallStates.get(detailAccount.id)?.message }}</p>
       </div>
@@ -2367,6 +2436,7 @@ async function copyText(text: string, event?: MouseEvent) {
     </ModalDialog>
 
     <ConfirmationDialog :open="showDeleteConfirm" title="确认删除账号" message="此操作不可撤销，确认要删除此账号吗？" confirm-label="删除" danger :busy="deletingAccount" :error="deleteError" @confirm="executeDelete" @cancel="showDeleteConfirm=false" />
+    <ConfirmationDialog :open="!!recoverTarget" :title="OAUTH_REFRESH_RECOVER_CONFIRM_TITLE" :message="recoverConfirmMessage" confirm-label="确认解锁并重试" danger :busy="!!recoverTarget && recoveringOAuth.has(recoverTarget.id)" :error="recoverError" @confirm="executeRecoverOAuth" @cancel="recoverTarget = null; recoverError = ''" />
 
     <!-- 授权登录：三步表单，真实会话与凭据交接保持原接口；底栏按钮经 form 属性提交当前步骤。 -->
     <ModalDialog v-model:open="showOAuthFlow" class="account-oauth-dialog approved-oauth-dialog" title="授权登录" :description="oauthStep === 'generate' ? '将账号接入工作空间' : oauthStep === 'exchange' ? '完成浏览器授权后，填写返回的授权码' : '授权成功'" :width="440">

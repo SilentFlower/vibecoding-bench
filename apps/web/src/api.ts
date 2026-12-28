@@ -75,6 +75,17 @@ export interface OverallWorkStatus {
   message?: string | null
 }
 
+/** 受控「解锁并重试刷新」的脱敏结构化结果。 */
+export interface OAuthRefreshRecoveryResult {
+  ok?: boolean
+  protocol?: number
+  outcome: 'recovered' | 'already_ready' | 'permanent_credential_error' | 'before_send' | 'uncertain'
+  unlocked: boolean
+  refreshed: boolean
+  oauth_refresh_pending?: boolean
+  message: string
+}
+
 export type RequestBackend = 'legacy' | 'native293' | 'tui_v2'
 export type ClientSystemPromptPolicy = 'append' | 'replace' | 'independent' | 'user_reminder' | 'ignore' | 'native_with_extensions'
 /** AGY 账号的进度提示位置，off 表示关闭。 */
@@ -111,6 +122,7 @@ export interface Account {
   oauth_refreshed_at?: string
   auth_error?: string
   credential_ownership?: { protocol: number; owner: string; phase: string } | null
+  oauth_refresh_pending?: boolean
   proxy_url: string
   proxy_id?: string
   proxy_name?: string
@@ -1031,6 +1043,10 @@ export const api = {
   overallWork: (id: number) => request<OverallWorkStatus>('GET', `/runtime/api/gateway-accounts/${id}/work-control`),
   /** 沿账号原关联协调整体启停。@param id 网关账号。@param enabled 目标。@return 实际收口状态。 */
   setOverallWork: (id: number, enabled: boolean) => request<OverallWorkStatus>('PUT', `/runtime/api/gateway-accounts/${id}/work-control`, {enabled}),
+  /** v3 协同部署下经编排器受控解锁并重试一次 OAuth 刷新。@param id 网关账号。@return 脱敏恢复结果。 */
+  recoverOAuthRefreshCoordinated: (id: number) => request<OAuthRefreshRecoveryResult>('POST', `/runtime/api/gateway-accounts/${id}/oauth-credentials/recover-refresh`),
+  /** 独立网关部署下受控解锁并重试一次 OAuth 刷新。@param id 网关账号。@return 脱敏恢复结果。 */
+  recoverOAuthRefreshStandalone: (id: number) => request<OAuthRefreshRecoveryResult>('POST', `/admin/accounts/${id}/oauth-credentials/recover-refresh`, {}),
   listAccounts: (page = 1, pageSize = 12, query = '', status = '', signal?: AbortSignal, platform?: string) =>
     request<PagedResult<Account> & {
       account_counts?: {total:number;active:number;error:number;disabled:number}

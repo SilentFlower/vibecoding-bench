@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -164,6 +166,29 @@ impl AccountStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// 批量读取当前 RT 处于待确认刷新（`pending=1`）的 OAuth 账号集合，供列表与调度摘要复用。
+    /// @return 处于待确认刷新状态的账号 ID 集合。
+    pub(crate) async fn pending_tui_oauth_refresh_ids(&self) -> Result<HashSet<i64>, AppError> {
+        let rows = sqlx::query(
+            "SELECT a.id, a.refresh_token, r.refresh_sha256
+             FROM accounts a
+             JOIN tui_oauth_refresh r ON r.account_id = a.id
+             WHERE r.pending = 1 AND a.auth_type = 'oauth'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut ids = HashSet::new();
+        for row in rows {
+            let id: i64 = row.try_get("id")?;
+            let refresh_token: String = row.try_get("refresh_token")?;
+            let refresh_sha256: String = row.try_get("refresh_sha256")?;
+            if token_sha256(&refresh_token) == refresh_sha256 {
+                ids.insert(id);
+            }
+        }
+        Ok(ids)
     }
 
     /// 同一次读取返回生效值和切换意向。@param id 账号。@return 持久快照。
@@ -1078,6 +1103,32 @@ impl AccountStore {
         refresh_token: &str,
         expires_at: DateTime<Utc>,
     ) -> Result<bool, AppError> {
+        self.update_oauth_tokens_if_current_owned(
+            expected,
+            access_token,
+            refresh_token,
+            expires_at,
+            None,
+        )
+        .await
+    }
+
+    /// 在单事务内条件更新 OAuth 凭据、清理 `tui_oauth_refresh` 并可选执行归属 CAS，杜绝换票与解锁撕裂。
+    ///
+    /// @param expected 刷新开始时的账号快照。
+    /// @param access_token 新 AT。
+    /// @param refresh_token 新 RT。
+    /// @param expires_at 新有效期。
+    /// @param ownership 可选的归属恢复条件变更（`reconcile -> ready`）。
+    /// @return 是否更新了同一份凭据并提交全部归属变更。
+    pub(crate) async fn update_oauth_tokens_if_current_owned(
+        &self,
+        expected: &Account,
+        access_token: &str,
+        refresh_token: &str,
+        expires_at: DateTime<Utc>,
+        ownership: Option<&CredentialOwnershipChange>,
+    ) -> Result<bool, AppError> {
         let query = format!(
             "UPDATE accounts SET access_token=$1,refresh_token=$2,
             oauth_expires_at={},oauth_refreshed_at={},auth_error='',updated_at={}
@@ -1099,16 +1150,69 @@ impl AccountStore {
             .await?
             .rows_affected()
             == 1;
-        if changed {
-            // 与新凭据一起提交，覆盖上游刷新成功但复用同一 RT 的情况。
-            sqlx::query("DELETE FROM tui_oauth_refresh WHERE account_id=$1 AND refresh_sha256=$2")
-                .bind(expected.id)
-                .bind(token_sha256(&expected.refresh_token))
-                .execute(&mut *transaction)
-                .await?;
+        if !changed {
+            return Ok(false);
+        }
+        // 与新凭据及归属恢复一起提交，覆盖上游刷新成功但复用同一 RT 的情况，防止崩溃残留 reconcile。
+        sqlx::query("DELETE FROM tui_oauth_refresh WHERE account_id=$1 AND refresh_sha256=$2")
+            .bind(expected.id)
+            .bind(token_sha256(&expected.refresh_token))
+            .execute(&mut *transaction)
+            .await?;
+        if let Some(change) = ownership {
+            credential_ownership::apply_ownership_change(&mut transaction, change).await?;
         }
         transaction.commit().await?;
-        Ok(changed)
+        Ok(true)
+    }
+
+    /// 在单事务内处理确认的永久凭据失效：条件停用账号、清理 `tui_oauth_refresh.pending` 并可选恢复归属 `ready`。
+    ///
+    /// @param expected 刷新开始时的账号快照（要求当前仍为 `active` 且凭据未变）。
+    /// @param reason 精确的脱敏永久失效原因（须保持 `oauth_import_restores_auth` 可识别）。
+    /// @param clear_tui_pending 是否清理当前 RT 的 `pending` 标记。
+    /// @param ownership 可选的归属恢复条件变更（`reconcile -> ready`）。
+    /// @return 条件停用命中且单事务提交成功时返回 `true`，凭据或状态已变化时回滚并返回 `false`。
+    pub(crate) async fn finish_permanent_oauth_failure_owned(
+        &self,
+        expected: &Account,
+        reason: &str,
+        clear_tui_pending: bool,
+        ownership: Option<&CredentialOwnershipChange>,
+    ) -> Result<bool, AppError> {
+        let query = format!(
+            "UPDATE accounts SET status='disabled',auth_error=$1,disable_reason=$1,
+            rate_limited_at=NULL,rate_limit_reset_at=NULL,updated_at={}
+            WHERE id=$2 AND status='active' AND auth_type='oauth' AND access_token=$3 AND refresh_token=$4",
+            self.now_expr()
+        );
+        let mut transaction = self.pool.begin().await?;
+        let changed = sqlx::query(&query)
+            .bind(reason)
+            .bind(expected.id)
+            .bind(&expected.access_token)
+            .bind(&expected.refresh_token)
+            .execute(&mut *transaction)
+            .await?
+            .rows_affected()
+            == 1;
+        if !changed {
+            return Ok(false);
+        }
+        if clear_tui_pending {
+            sqlx::query(
+                "UPDATE tui_oauth_refresh SET pending=0 WHERE account_id=$1 AND refresh_sha256=$2",
+            )
+            .bind(expected.id)
+            .bind(token_sha256(&expected.refresh_token))
+            .execute(&mut *transaction)
+            .await?;
+        }
+        if let Some(change) = ownership {
+            credential_ownership::apply_ownership_change(&mut transaction, change).await?;
+        }
+        transaction.commit().await?;
+        Ok(true)
     }
 
     /// 旧刷新失败不能污染已经重新授权的账号。

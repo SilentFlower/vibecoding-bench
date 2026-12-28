@@ -252,7 +252,9 @@ RuntimeGate::begin_oauth_import(owner: &str, generation: &str)
 - 两路导入/对账要求管理 Bearer 和 `x-v3-service-token`；`V3_RUNTIME_URL` 非空，`V3_INTERNAL_TOKEN` 至少 32 字节且恒时比较。浏览器不持内部秘密，不公开凭据快照。
 - DTO 拒绝未知字段。操作 ID 为 32 位十六进制；bench 生成小写 UUID hex。邮箱非空且最多 320 字节；AT/RT 非空、各不超过 16384 字节且只含非空白可见 ASCII。新提交有效期为 UTC 毫秒，至少剩余 60 秒。
 - 原账号须为 OAuth；邮箱、已有非空 UUID/组织按 trim/ASCII 忽略大小写匹配。原 UUID/组织已存在时，新值不可缺失。接口不修改设备、画像、代理或身份字段。
-- 复用 `oauth:refresh:account:{id}` 的 Memory/Redis 锁：TTL 30 秒、500ms 间隔最多 20 次等待。锁内重读回执/账号，首次导入要求未过期、claimed、exclusive 的同代 `login:` 租约，active/importing 均为 0。
+- 复用 `oauth:refresh:account:{id}` 的 Memory/Redis 锁：TTL 180 秒（覆盖 `prepare 120s + headers 30s + body 15s`）、500ms 间隔最多 20 次等待。锁内重读回执/账号，首次导入要求未过期、claimed、exclusive 的同代 `login:` 租约，active/importing 均为 0；`reauth/prepare` 在 `gate.operation` 内先核验该锁空闲，防止在途刷新被提前改代丢新 RT。
+- OAuth 刷新统一使用禁用重定向、10 秒建连超时与零空闲连接池的后台客户端，并在发送前为全部 Claude Code OAuth（含独立无归属 V1/V2）登记 `tui_oauth_refresh.pending=1`。仅客户端/请求构造或无重定向 `is_connect()` 建连前失败返回 `before-send`（`ServiceUnavailable`）并按「先清 `pending`、再开受管门禁」释放；写后断流、响应头/正文超时（独立总期限 30s、v3 正文 15s）与 429/5xx 保守保留 `reconcile` 与 `pending=1`。
+- 受控人工恢复入口 `POST /admin/accounts/:id/oauth-credentials/recover-refresh`（v3 协同模式强制 `x-v3-service-token` 与 `expected_generation`）使用非阻塞 `gate.operation.try_lock()` 与单次抢锁防双击重放，先做同代确定终态只读核对（`Active+ready -> already_ready`，认证失效停用 `+ready -> permanent_credential_error`，零上游请求）支持丢包幂等收口；实际刷新在单事务内原子提交换票或精确 `reason` 停用 + 清 `pending` + 归属 CAS，`before-send`/`uncertain` 保持锁定。
 - 凭据、回执与认证恢复同事务写入；按原 AT/RT、状态、停用原因、邮箱及 UUID/组织做条件更新。冲突回滚回执。SQLite/PostgreSQL 共同幂等建表，回执只存请求 SHA256 与元数据，不额外保存令牌。
 - 同操作、同账号、同载荷返回当前权威快照，不重写首次 RT；载荷/账号冲突拒绝。提交响应包含 `imported:true`、账号/操作 ID、AT/RT/毫秒有效期。对账无回执返回 `imported:false` 与账号/操作 ID；导入仍在途时返回不可确认错误，不能伪报未提交。
 - 导入清旧 auth_error。仅 disabled 且 auth_error 等于 disable_reason、原因属于已有 OAuth 401、缺 RT 或已分类的非 429 客户端 `invalid_grant` 时恢复 active。支持已有 `permanent credential failure: ` 前缀；人工/其他停用、限流及未知配置保持，不调用会清限流的通用 enable。

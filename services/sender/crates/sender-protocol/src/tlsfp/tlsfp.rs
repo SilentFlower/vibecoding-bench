@@ -419,6 +419,9 @@ fn make_request_client_for_profile(
     make_request_client_with_redirects(proxy_url, profile, true)
 }
 
+/// 后台通道建连超时：严格小于网关 30s TTFB 预算，降低代理黑洞挂起碰撞外层超时的概率。
+const BACKGROUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn make_request_client_with_redirects(
     proxy_url: &str,
     profile: TlsProfileId,
@@ -434,7 +437,11 @@ fn make_request_client_with_redirects(
     // HTTP/2 PING 因 craftls 指纹 ALPN 只声明 http/1.1,永远协商不出 h2,故不配置。
     let mut builder = request_client_builder(tls_config);
     if !follow_redirects {
-        builder = builder.redirect(reqwest::redirect::Policy::none());
+        // 后台刷新与用量通道禁用重定向、收窄建连超时并关闭空闲连接池，避免半开复用连接掩盖建连前失败。
+        builder = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(BACKGROUND_CONNECT_TIMEOUT)
+            .pool_max_idle_per_host(0);
     }
 
     if !proxy_url.is_empty() {
@@ -639,6 +646,104 @@ mod tests {
             redirected.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    /// 后台客户端关闭空闲连接池：服务端持续保持首条 keep-alive 连接存活，连续两次请求仍必须建立独立 TCP 连接。@return 无。
+    #[test]
+    fn background_client_disables_idle_connection_reuse() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _state_guard = RequestClientPoolStateGuard::new();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/health", listener.local_addr().unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_server = done.clone();
+        let server = thread::spawn(move || {
+            let mut ports = Vec::new();
+            let mut handlers = Vec::new();
+            while !done_server.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, peer)) => {
+                        ports.push(peer.port());
+                        let done_conn = done_server.clone();
+                        handlers.push(thread::spawn(move || {
+                            stream
+                                .set_read_timeout(Some(Duration::from_millis(50)))
+                                .unwrap();
+                            // 保持每条连接存活并持续接受 keep-alive 复用；若客户端错误复用首条连接，
+                            // listener 不会收到第二次 accept。
+                            while !done_conn.load(Ordering::SeqCst) {
+                                let mut request = Vec::new();
+                                let mut got_byte = false;
+                                while !request.ends_with(b"\r\n\r\n") {
+                                    let mut byte = [0];
+                                    match stream.read(&mut byte) {
+                                        Ok(0) => return,
+                                        Ok(_) => {
+                                            got_byte = true;
+                                            request.extend_from_slice(&byte);
+                                            assert!(request.len() < 8192);
+                                        }
+                                        Err(err)
+                                            if matches!(
+                                                err.kind(),
+                                                std::io::ErrorKind::WouldBlock
+                                                    | std::io::ErrorKind::TimedOut
+                                            ) =>
+                                        {
+                                            if done_conn.load(Ordering::SeqCst) {
+                                                return;
+                                            }
+                                            if !got_byte {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => return,
+                                    }
+                                }
+                                if request.ends_with(b"\r\n\r\n")
+                                    && write!(
+                                        stream,
+                                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+                                    )
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for handle in handlers {
+                let _ = handle.join();
+            }
+            ports
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let client =
+                get_background_request_client_for_profile("", TlsProfileId::ClaudeCode293).unwrap();
+            for _ in 0..2 {
+                let resp = client.get(&url).send().await.unwrap();
+                assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                assert_eq!(resp.text().await.unwrap(), "ok");
+            }
+        });
+        done.store(true, Ordering::SeqCst);
+        let ports = server.join().unwrap();
+        assert_eq!(ports.len(), 2, "后台客户端在服务端保持 keep-alive 时仍须建立 2 条独立 TCP 连接");
+        assert_ne!(ports[0], ports[1], "后台客户端不得复用上一轮的空闲 TCP 连接");
     }
 
     #[test]

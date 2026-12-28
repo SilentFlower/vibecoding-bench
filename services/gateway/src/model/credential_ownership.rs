@@ -98,3 +98,11 @@ pub struct CredentialOwnershipChange {
     pub next: CredentialOwnership,
     pub receipt: CredentialHandoffReceipt,
 }
+
+/// 管理员/编排器发起受控「解锁并重试刷新」的输入载荷，拒绝未知字段。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthRefreshRecoverRequest {
+    pub expected_generation: Option<String>,
+    pub recovery_lease: Option<String>,
+}

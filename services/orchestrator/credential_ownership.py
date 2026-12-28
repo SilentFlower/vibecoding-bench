@@ -4,8 +4,10 @@ from __future__ import annotations
 from database_schema import initialize_ownership_schema
 
 import hashlib
+import hmac
 import json
 import re
+import threading
 import time
 import uuid
 from typing import Callable
@@ -138,6 +140,9 @@ class CredentialOwnership:
         self.transition,self.sync_bound=transition,sync_bound
         self.matched_identity=matched_identity or identity
         self.prepare_initial=prepare_initial
+        self._refresh_recovery_lock = threading.Lock()
+        # 仅驻留内存的当前活跃刷新恢复租约（bench_account_id -> (gateway_id, 32位十六进制租约)），重启即清零。
+        self._active_refresh_recoveries: dict[int, tuple[int, str]] = {}
         with db_lock:
             connection = database()
             try:
@@ -178,7 +183,8 @@ class CredentialOwnership:
                     raise ValueError('原固定环境不匹配')
             except ValueError:
                 result[row['account_id']] = {'owner': 'unknown', 'phase': 'reconcile', 'remote_id': None,
-                    'message': '凭据归属记录损坏，需要核对', 'environment_id': None, 'direction': None}
+                    'message': '凭据归属记录损坏，需要核对', 'environment_id': None, 'direction': None,
+                    'gateway_refresh_pending': False}
                 continue
             messages = {'handoff': '凭据交接中，请重试原操作或对账', 'reauth': '重新授权中',
                 'reconcile': '凭据交接需要核对', 'ready': '本地管理，网关已暂停' if record['owner'] == 'local' else '网关管理凭据'}
@@ -187,12 +193,35 @@ class CredentialOwnership:
             if record.get('refresh_pending'):
                 messages['reconcile'] = '本地刷新结果待确认，请核对或明确重新授权；网关已暂停'
             if record.get('gateway_refresh_pending'):
-                messages['reconcile'] = '网关刷新结果待确认，请重新授权原账号'
+                messages['reconcile'] = '网关刷新结果待确认，请解锁重试刷新或重新授权原账号'
             result[row['account_id']] = {'owner': record['owner'], 'phase': record['phase'],
                 'remote_id': record['remote_id'], 'message': messages[record['phase']],
                 'environment_id': record['input']['identity']['environment_id'],
-                'direction': record['input']['direction']}
+                'direction': record['input']['direction'],
+                'gateway_refresh_pending': bool(record.get('gateway_refresh_pending'))}
         return result
+
+    def active_refresh_recovery_source(
+        self,
+        account_id: int,
+        gateway_id: int | None,
+        lease: str | None,
+    ) -> str | None:
+        """核验当前活跃的网关刷新恢复内存租约，生成仅供本次单账号传输准备使用的受限来源标识。
+
+        :param account_id: 本地任务账号 ID。
+        :param gateway_id: 当前绑定的网关账号 ID。
+        :param lease: 请求头传入的 32 位小写十六进制恢复租约。
+        :return: 匹配当前活跃恢复调用时返回受限 ``source`` 字符串，否则返回 ``None``。
+        """
+        if (type(gateway_id) is not int or gateway_id <= 0
+                or not isinstance(lease, str) or re.fullmatch('[a-f0-9]{32}', lease) is None):
+            return None
+        with self._refresh_recovery_lock:
+            active = self._active_refresh_recoveries.get(account_id)
+        if active is None or active[0] != gateway_id or not hmac.compare_digest(active[1], lease):
+            return None
+        return f'gateway-refresh-recover:{active[0]}:{active[1]}'
 
     def guard(self, account: dict, source: str | None = None) -> None:
         """拒绝未确认归属的执行，原登录会话是维护期唯一例外。
@@ -212,6 +241,14 @@ class CredentialOwnership:
             if (record['phase'] == 'reauth' and source is not None
                     and source == record['input'].get('lease_owner')):
                 return
+            if (is_static_gateway_reconcile(record) and source is not None
+                    and source.startswith('gateway-refresh-recover:')):
+                with self._refresh_recovery_lock:
+                    active = self._active_refresh_recoveries.get(int(account['id']))
+                if (active is not None and active[0] == record['remote_id']
+                        and account.get('cc2api_account_id') == active[0]
+                        and hmac.compare_digest(source, f'gateway-refresh-recover:{active[0]}:{active[1]}')):
+                    return
             raise ValueError('账号凭据正在交接、重授权或需要对账，请先完成原操作')
         if record.get('retired') and not (source and source.startswith('login:')):
             raise ValueError('原账号删除时已暂停凭据，请先明确重新授权')
@@ -840,6 +877,24 @@ class CredentialOwnership:
             raise ValueError('原节点登录实际停止与暂存清理仍需核对')
         value = self._rpc(record, 'status')
         stage = (value.get('receipt') or {}).get('stage')
+        if stage is None:
+            # begin_reauth 在网关因刷新锁忙返回 503 或网络中断时，远端尚无该操作回执；
+            # 核对远端归属身份与代次未变后，按原操作 ID 幂等补发无凭据 prepare 并立即沿 prepared->cancel 收口，
+            # 若刷新仍在途则网关继续返回 503 保留待办，避免本地账号永久卡死在 reauth。
+            remote = value.get('ownership')
+            expected_generation = record.get('generation')
+            matched_empty = expected_generation is None and remote is None
+            matched_owned = (
+                expected_generation is not None
+                and isinstance(remote, dict)
+                and remote.get('owner') == 'gateway'
+                and remote.get('identity') == record['input']['identity']
+                and remote.get('generation') == expected_generation
+            )
+            if not (matched_empty or matched_owned):
+                raise ValueError('原重授权归属或代次已变化，请继续对账')
+            value = self._rpc(record, 'prepare')
+            stage = (value.get('receipt') or {}).get('stage')
         if stage == 'imported':
             snapshot = self._snapshot(value, record)
             self.mirror(account['name'], snapshot)
@@ -852,7 +907,7 @@ class CredentialOwnership:
             self._save(record)
             value = self._rpc(record, 'finish')
             stage = (value.get('receipt') or {}).get('stage')
-        elif stage == 'prepared':
+        if stage == 'prepared':
             value = self._rpc(record, 'cancel')
             stage = (value.get('receipt') or {}).get('stage')
         if stage == 'committed':
@@ -899,3 +954,86 @@ class CredentialOwnership:
             raise ValueError('远端已导入凭据或结果不明，请继续对账，不能取消')
         record.update(owner='local', phase='ready', stage='ready', generation=value['ownership']['generation'])
         self._save(record)
+
+    def recover_gateway_refresh(self, account: dict) -> dict:
+        """在原账号锁内协调网关执行受控「解锁并重试刷新」，仅做纯归属状态收口。
+
+        仅允许已绑定且处于静态网关刷新待确认（``is_static_gateway_reconcile``）或正常
+        ``gateway/ready``（网关先进入 ``reconcile``、编排器尚未观测到）的账号进入；严格拒绝
+        ``local``、活跃 ``handoff``/``reauth``、``refresh_pending``、``retired`` 与损坏记录。
+        不调用 ``resolve_credentials`` 也不触发远端 ``sync_bound`` 交接，防止幂等收口时隐式刷票
+        或留下远端节点 ``preparing`` 残留。
+
+        :param account: 当前锁内重读的已绑定本地账号。
+        :return: 无令牌与无身份秘密的脱敏恢复结果摘要。
+        """
+        self.idle(account)
+        binding = account.get('cc2api_account_id')
+        if type(binding) is not int or binding <= 0:
+            raise ValueError('当前网关账号未绑定唯一运行环境，请先恢复原环境绑定或重新授权')
+        account_id = int(account['id'])
+        record = self.state(account_id)
+        if not record or record['remote_id'] != binding:
+            raise ValueError('账号绑定与凭据归属不一致，请先在运行环境页核对或重新授权')
+        is_ready_gateway = (
+            record['owner'] == 'gateway'
+            and record['phase'] == 'ready'
+            and record['stage'] == 'ready'
+            and not record.get('refresh_pending')
+            and not record.get('retired')
+            and not record.get('gateway_refresh_pending')
+        )
+        if not (is_static_gateway_reconcile(record) or is_ready_gateway):
+            raise ValueError('当前账号处于本地管理、凭据交接、重授权或停用维护状态，不能通过解锁刷新恢复')
+
+        lease = uuid.uuid4().hex
+        with self._refresh_recovery_lock:
+            self._active_refresh_recoveries[account_id] = (binding, lease)
+        try:
+            payload = {
+                'expected_generation': record['generation'],
+                'recovery_lease': lease,
+            }
+            result = self.gateway._request(
+                'POST',
+                f'/admin/accounts/{binding}/oauth-credentials/recover-refresh',
+                payload,
+                timeout=90.0,
+            )
+        finally:
+            with self._refresh_recovery_lock:
+                current = self._active_refresh_recoveries.get(account_id)
+                if current == (binding, lease):
+                    self._active_refresh_recoveries.pop(account_id, None)
+
+        outcome = result.get('outcome') if isinstance(result, dict) else None
+        remote = result.get('ownership') if isinstance(result, dict) else None
+        if (not isinstance(result, dict) or result.get('protocol') != 1
+                or outcome not in ('recovered', 'already_ready', 'permanent_credential_error', 'before_send', 'uncertain')
+                or not isinstance(remote, dict)
+                or remote.get('owner') != 'gateway'
+                or remote.get('identity') != record['input']['identity']
+                or remote.get('generation') != record['generation']):
+            raise ValueError('网关解锁恢复回执协议或代次不匹配，请刷新状态后核对')
+
+        if outcome in ('recovered', 'already_ready', 'permanent_credential_error'):
+            if remote.get('phase') != 'ready' or result.get('oauth_refresh_pending') is not False:
+                raise ValueError('网关解锁恢复终态与归属阶段不一致，请刷新状态后核对')
+            if record['phase'] != 'ready' or record.get('gateway_refresh_pending'):
+                record.update(phase='ready', gateway_refresh_pending=False)
+                self._save(record)
+        else:
+            if remote.get('phase') != 'reconcile':
+                raise ValueError('网关锁定恢复阶段不一致，请刷新状态后核对')
+            if record['phase'] != 'reconcile' or not record.get('gateway_refresh_pending'):
+                record.update(phase='reconcile', gateway_refresh_pending=True)
+                self._save(record)
+
+        return {
+            'ok': outcome in ('recovered', 'already_ready'),
+            'outcome': outcome,
+            'unlocked': bool(result.get('unlocked')),
+            'refreshed': bool(result.get('refreshed')),
+            'oauth_refresh_pending': bool(result.get('oauth_refresh_pending')),
+            'message': str(result.get('message') or ''),
+        }

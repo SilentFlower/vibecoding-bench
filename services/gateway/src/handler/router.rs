@@ -38,7 +38,9 @@ use crate::model::account::{
     TuiSystemPromptPolicy, normalize_agy_auto_compact,
 };
 use crate::model::api_token::{self, ApiToken};
-use crate::model::credential_ownership::CredentialOwnershipInput;
+use crate::model::credential_ownership::{
+    CredentialOwnershipInput, CredentialOwnershipSummary, OAuthRefreshRecoverRequest,
+};
 use crate::model::request_diagnostics::{
     AgyRequestUsage, DiagnosticDetail, DiagnosticPage, DiagnosticQuery, RequestLogMode,
 };
@@ -264,6 +266,10 @@ pub fn build_router(
         .route(
             "/admin/accounts/:id/oauth-credentials/import/:operation_id",
             get(oauth_import_status),
+        )
+        .route(
+            "/admin/accounts/:id/oauth-credentials/recover-refresh",
+            post(recover_oauth_refresh),
         )
         .route("/admin/tokens", get(list_tokens).post(create_token))
         .route(
@@ -734,6 +740,7 @@ async fn list_accounts(
     let binding_counts = account_binding_counts(&state.account_svc, &ids).await;
 
     let credential_ownerships = state.account_svc.credential_ownerships().await?;
+    let pending_refresh_ids = state.account_svc.pending_tui_oauth_refresh_ids().await?;
     let connections = accounts
         .iter()
         .filter_map(|account| {
@@ -790,10 +797,13 @@ async fn list_accounts(
             continue;
         }
 
-        obj["credential_ownership"] = credential_ownerships
-            .get(&a.id)
+        let ownership = credential_ownerships.get(&a.id);
+        let oauth_refresh_pending =
+            a.auth_type == AccountAuthType::Oauth && pending_refresh_ids.contains(&a.id);
+        obj["credential_ownership"] = ownership
             .map(|value| json!({"owner":value.owner,"phase":value.phase,"protocol":value.protocol}))
             .unwrap_or(Value::Null);
+        obj["oauth_refresh_pending"] = json!(oauth_refresh_pending);
         obj["request_usage"] = request_usage
             .as_ref()
             .and_then(|stats| stats.get(&a.id))
@@ -801,11 +811,13 @@ async fn list_accounts(
             .unwrap_or_default();
         // 附加实时调度评分和并发/排队状态
         let si = append_account_live_metrics(&state.account_svc, a, &mut obj).await;
-        append_scheduling_view(
+        append_scheduling_view_with_credential_state(
             &state.account_svc,
             a,
             &si,
             binding_counts.as_ref(),
+            ownership,
+            oauth_refresh_pending,
             &mut obj,
         )
         .await;
@@ -1468,6 +1480,39 @@ async fn append_scheduling_view(
     }
 }
 
+/// 复用列表批量读取的凭据归属与刷新待确认状态写入调度摘要，避免逐账号查询。
+/// @param service 账号服务。@param account 当前账号。@param capacity 当前容量。
+/// @param binding_counts 有效绑定数。@param ownership 脱敏归属摘要。@param oauth_refresh_pending 是否刷新待确认。
+/// @param view 响应对象。@return 无。
+async fn append_scheduling_view_with_credential_state(
+    service: &AccountService,
+    account: &Account,
+    capacity: &AccountCapacityInfo,
+    binding_counts: Option<&HashMap<i64, i64>>,
+    ownership: Option<&CredentialOwnershipSummary>,
+    oauth_refresh_pending: bool,
+    view: &mut Value,
+) {
+    if service.scheduler().is_none() {
+        return;
+    }
+    if let Some(counts) = binding_counts
+        && let Ok(summary) = service
+            .v3_summary_with_credential_state(
+                account,
+                capacity,
+                counts.get(&account.id).copied().unwrap_or(0),
+                ownership,
+                oauth_refresh_pending,
+            )
+            .await
+    {
+        view["v3_scheduling"] = json!(summary);
+    } else {
+        view["v3_scheduling_error"] = json!("调度观测不可用");
+    }
+}
+
 /// 读取反重力模型组的真实账本统计。
 /// @param state 网关状态。@param accounts 当前管理视图账号。@return 按账号索引的统计。
 async fn agy_account_group_usage(
@@ -1518,6 +1563,18 @@ async fn get_account(
         let counts = account_binding_counts(&state.account_svc, &[id]).await;
         append_agy_account_metrics(&state.account_svc, &account, counts.as_ref(), &mut value).await;
     } else if account.is_claude_code() {
+        value["credential_ownership"] = state
+            .account_svc
+            .credential_ownership_summary(id)
+            .await?
+            .map(|item| json!({"owner":item.owner,"phase":item.phase,"protocol":item.protocol}))
+            .unwrap_or(Value::Null);
+        value["oauth_refresh_pending"] = json!(
+            state
+                .account_svc
+                .is_oauth_refresh_pending(&account)
+                .await?
+        );
         value["request_usage"] = cc_account_request_usage(&state, &account).await;
     }
     value["work_control"] =
@@ -2635,6 +2692,31 @@ async fn credential_handoff(
     require_v3_credential_service(&headers)?;
     Ok(Json(
         state.account_svc.credential_handoff(id, &input).await?,
+    ))
+}
+
+/// 受控「解锁并重试刷新」管理接口；v3 协同部署下必须经编排器携带内部服务令牌调用，防止双端归属分裂。
+///
+/// @param state 服务状态。
+/// @param id 目标网关账号 ID。
+/// @param headers 请求头（v3 协同模式校验 `x-v3-service-token`）。
+/// @param input 可选的期望代次与恢复租约（空体等价于默认空对象）。
+/// @return 无凭据秘密的结构化恢复结果。
+async fn recover_oauth_refresh(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    input: Option<Json<OAuthRefreshRecoverRequest>>,
+) -> Result<Json<Value>, AppError> {
+    if std::env::var("V3_RUNTIME_URL").is_ok_and(|value| !value.is_empty()) {
+        require_v3_credential_service(&headers)?;
+    }
+    let body = input.map(|Json(value)| value).unwrap_or_default();
+    Ok(Json(
+        state
+            .account_svc
+            .recover_oauth_refresh(id, &body)
+            .await?,
     ))
 }
 
@@ -7635,5 +7717,174 @@ mod tests {
             counts.push(input_tokens);
         }
         assert_eq!(counts[0], counts[1]);
+    }
+
+    #[tokio::test]
+    async fn list_get_and_scheduling_reflect_credential_ownership_and_refresh_pending() {
+        use sha2::{Digest, Sha256};
+
+        let (app, _gateway, _settings, pool, svc) = test_router_with_scheduling(true).await;
+        let expires_at = (Utc::now() + ChronoDuration::hours(2)).timestamp_millis();
+        let (status, created) = account_admin_json(
+            &app,
+            Method::POST,
+            "/admin/accounts",
+            json!({
+                "name": "reconcile-view-test",
+                "email": "reconcile-view@example.invalid",
+                "auth_type": "oauth",
+                "access_token": "at-view",
+                "refresh_token": "rt-view",
+                "expires_at": expires_at
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body={created}");
+        let id = created["id"].as_i64().unwrap();
+        let account = svc.get_account(id).await.unwrap();
+
+        let fetch_json = |uri: String| {
+            let app = app.clone();
+            async move {
+                let (status, value) = account_admin_json(&app, Method::GET, &uri, Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "uri={uri} body={value}");
+                value
+            }
+        };
+
+        // 1. 初始无归属且无 pending：三端均为 ready。
+        let sched = fetch_json(format!("/admin/accounts/{id}/scheduling")).await;
+        assert_eq!(sched["summary"]["capacity"]["reason"], "ready");
+        let single = fetch_json(format!("/admin/accounts/{id}")).await;
+        assert!(single["credential_ownership"].is_null());
+        assert_eq!(single["oauth_refresh_pending"], false);
+
+        // 2. 写入 tui_oauth_refresh.pending=1（独立账号）：列表、单账号与调度均反映 pending 与 account_unavailable。
+        let rt_hash = hex::encode(Sha256::digest(account.refresh_token.as_bytes()));
+        sqlx::query(
+            "INSERT INTO tui_oauth_refresh (account_id,refresh_sha256,rejected_access_sha256,pending) VALUES ($1,$2,'',1)",
+        )
+        .bind(id)
+        .bind(&rt_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let list = fetch_json("/admin/accounts?page=1&page_size=12".into()).await;
+        let row = list["data"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(row["oauth_refresh_pending"], true);
+        assert_eq!(row["v3_scheduling"]["capacity"]["reason"], "account_unavailable");
+        assert_eq!(row["v3_scheduling"]["capacity"]["immediate"], false);
+        assert_eq!(row["v3_scheduling"]["capacity"]["can_queue"], false);
+        let single = fetch_json(format!("/admin/accounts/{id}")).await;
+        assert_eq!(single["oauth_refresh_pending"], true);
+        let sched = fetch_json(format!("/admin/accounts/{id}/scheduling")).await;
+        assert_eq!(sched["summary"]["capacity"]["reason"], "account_unavailable");
+        sqlx::query("DELETE FROM tui_oauth_refresh WHERE account_id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 3. 覆盖受管归属各阶段（reconcile / handoff / reauth / local / 损坏记录）与恢复 ready。
+        let op = "a".repeat(32);
+        let identity = json!({
+            "deployment_id": "test-deploy",
+            "environment_id": "c".repeat(32),
+            "bench_account_id": 24,
+            "device_id": "b".repeat(64),
+            "email": account.email,
+            "account_uuid": Uuid::new_v4().to_string(),
+            "organization_uuid": Value::Null
+        });
+        for (owner, phase) in [
+            ("gateway", "reconcile"),
+            ("gateway", "handoff"),
+            ("gateway", "reauth"),
+            ("local", "ready"),
+        ] {
+            let record = json!({
+                "protocol": 1,
+                "account_id": id,
+                "identity": identity,
+                "owner": owner,
+                "phase": phase,
+                "generation": op,
+                "operation_id": op,
+                "direction": "attach",
+                "lease_owner": Value::Null
+            });
+            sqlx::query(
+                "INSERT INTO oauth_account_ownerships(account_id,record_json) VALUES($1,$2)
+                 ON CONFLICT(account_id) DO UPDATE SET record_json=excluded.record_json",
+            )
+            .bind(id)
+            .bind(record.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+            let list = fetch_json("/admin/accounts?page=1&page_size=12".into()).await;
+            let row = list["data"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap();
+            assert_eq!(row["credential_ownership"]["owner"], owner);
+            assert_eq!(row["credential_ownership"]["phase"], phase);
+            assert_eq!(row["v3_scheduling"]["capacity"]["reason"], "account_unavailable");
+            let single = fetch_json(format!("/admin/accounts/{id}")).await;
+            assert_eq!(single["credential_ownership"]["owner"], owner);
+            assert_eq!(single["credential_ownership"]["phase"], phase);
+            let sched = fetch_json(format!("/admin/accounts/{id}/scheduling")).await;
+            assert_eq!(sched["summary"]["capacity"]["reason"], "account_unavailable");
+        }
+
+        // 损坏记录：单账号读取与列表同构降级，且调度不可用。
+        sqlx::query("UPDATE oauth_account_ownerships SET record_json='broken-json' WHERE account_id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let single = fetch_json(format!("/admin/accounts/{id}")).await;
+        assert_eq!(single["credential_ownership"]["protocol"], 0);
+        assert_eq!(single["credential_ownership"]["owner"], "unknown");
+        assert_eq!(single["credential_ownership"]["phase"], "reconcile");
+        let sched = fetch_json(format!("/admin/accounts/{id}/scheduling")).await;
+        assert_eq!(sched["summary"]["capacity"]["reason"], "account_unavailable");
+
+        // 恢复 gateway/ready 后重新变为 ready，并验证独立模式 recover-refresh 路由返回 already_ready。
+        let ready = json!({
+            "protocol": 1,
+            "account_id": id,
+            "identity": identity,
+            "owner": "gateway",
+            "phase": "ready",
+            "generation": op,
+            "operation_id": op,
+            "direction": "attach",
+            "lease_owner": Value::Null
+        });
+        sqlx::query("UPDATE oauth_account_ownerships SET record_json=$1 WHERE account_id=$2")
+            .bind(ready.to_string())
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sched = fetch_json(format!("/admin/accounts/{id}/scheduling")).await;
+        assert_eq!(sched["summary"]["capacity"]["reason"], "ready");
+
+        let (recover_status, recover_body) = account_admin_json(
+            &app,
+            Method::POST,
+            &format!("/admin/accounts/{id}/oauth-credentials/recover-refresh"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(recover_status, StatusCode::OK);
+        assert_eq!(recover_body["outcome"], "already_ready");
+
+        let (bad_gen_status, _) = account_admin_json(
+            &app,
+            Method::POST,
+            &format!("/admin/accounts/{id}/oauth-credentials/recover-refresh"),
+            json!({"expected_generation": "not-hex"}),
+        )
+        .await;
+        assert_eq!(bad_gen_status, StatusCode::BAD_REQUEST);
     }
 }

@@ -987,6 +987,56 @@ def gateway_account_work(gateway_id: int, request: Request, body: Optional[Accou
         raise HTTPException(503, '网关整体工作状态待核对') from None
 
 
+def gateway_account_recover_refresh(gateway_id: int) -> dict:
+    """按唯一绑定协调网关与编排器执行受控「解锁并重试刷新」。
+
+    :param gateway_id: 网关账号正整数 ID。
+    :return: 不含凭据秘密的结构化恢复结果摘要。
+    """
+    if gateway_id <= 0:
+        raise HTTPException(400, '网关账号编号无效')
+    if not _m().credential_ownership:
+        raise HTTPException(409, '当前部署未启用 v3 凭据归属协同')
+    try:
+        # 复用已受理的管理请求准入，避免平台切换维护瞬间重复登记被拒。
+        with nullcontext() if _m().UPDATE_GATE.continuing() else _m().UPDATE_GATE.admission('oauth-refresh-recover'):
+            connection = _m().get_db()
+            try:
+                rows = connection.execute(
+                    'SELECT * FROM accounts WHERE cc2api_account_id=? AND deleted_at IS NULL',
+                    (gateway_id,),
+                ).fetchall()
+            finally:
+                connection.close()
+            if len(rows) != 1:
+                raise HTTPException(409, '当前网关账号未绑定唯一运行环境，请先恢复原环境绑定或重新授权')
+            account = dict(rows[0])
+            owner_lock = _m()._oauth_owner_lock(str(account['name']))
+            # 非阻塞获取账号归属锁，避免同一账号两次并发恢复排队后依次重放同一份一次性 RT。
+            if not owner_lock.acquire(blocking=False):
+                raise HTTPException(409, '当前账号正在执行凭据交接或解锁恢复，请等待完成后核对状态')
+            try:
+                connection = _m().get_db()
+                try:
+                    current_row = connection.execute(
+                        'SELECT * FROM accounts WHERE id=? AND deleted_at IS NULL',
+                        (account['id'],),
+                    ).fetchone()
+                finally:
+                    connection.close()
+                if not current_row or current_row['cc2api_account_id'] != gateway_id:
+                    raise HTTPException(409, '账号绑定已变化，请刷新页面后核对')
+                return _m().credential_ownership.recover_gateway_refresh(dict(current_row))
+            finally:
+                owner_lock.release()
+    except HTTPException:
+        raise
+    except (ValueError, RuntimeBusy) as error:
+        raise HTTPException(409, _m()._redact_cc2api_error(error)) from None
+    except (ConnectionError, OSError):
+        raise HTTPException(503, '解锁并重试刷新结果待核对，请稍后重试') from None
+
+
 def list_accounts():
     """读取账号、OAuth 状态和已保存节点归属。
 
@@ -1890,6 +1940,7 @@ def register_routes(app: FastAPI) -> None:
     app.put('/api/accounts/{aid}/work-control')(change_account_work)
     app.put('/api/gateway-accounts/{gateway_id}/work-control')(gateway_account_work)
     app.get('/api/gateway-accounts/{gateway_id}/work-control')(gateway_account_work)
+    app.post('/api/gateway-accounts/{gateway_id}/oauth-credentials/recover-refresh')(gateway_account_recover_refresh)
     app.get("/api/accounts")(list_accounts)
     app.get("/api/cc2api/accounts")(list_cc2api_accounts)
     app.post("/api/accounts/{aid}/cc2api/sync")(sync_account_to_cc2api)

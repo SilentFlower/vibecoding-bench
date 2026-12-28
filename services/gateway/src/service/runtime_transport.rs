@@ -814,13 +814,28 @@ pub async fn prepare(
     account: &Account,
     preparation_timeout: Duration,
 ) -> Result<PreparedTransport, AppError> {
-    prepare_transport(account, preparation_timeout, false).await
+    prepare_transport(account, preparation_timeout, false, None).await
+}
+
+/// 携带人工刷新恢复内存租约准备传输绑定，仅用于 `recover_oauth_refresh` 回调编排器。
+///
+/// @param account 目标账号。
+/// @param preparation_timeout 环境准备最长等待时间。
+/// @param recovery_lease 可选的 32 位十六进制一次性恢复租约。
+/// @return 已校验的私有传输绑定。
+pub(crate) async fn prepare_with_recovery_lease(
+    account: &Account,
+    preparation_timeout: Duration,
+    recovery_lease: Option<&str>,
+) -> Result<PreparedTransport, AppError> {
+    prepare_transport(account, preparation_timeout, false, recovery_lease).await
 }
 
 async fn prepare_transport(
     account: &Account,
     preparation_timeout: Duration,
     prepare_tui: bool,
+    recovery_lease: Option<&str>,
 ) -> Result<PreparedTransport, AppError> {
     let base = std::env::var("V3_RUNTIME_URL").unwrap_or_default();
     if base.is_empty() {
@@ -879,6 +894,7 @@ async fn prepare_transport(
         &release,
         preparation_timeout,
         prepare_tui,
+        recovery_lease,
     )
     .await
 }
@@ -1196,7 +1212,7 @@ async fn tui_transport(
     }
     let fixture = tui_fixture(account);
     let transport = if let Some(wait) = wake_wait {
-        prepare_transport(account, wait, !fixture).await.map(Some)
+        prepare_transport(account, wait, !fixture, None).await.map(Some)
     } else {
         prepare_existing_binding(account, registered, include_profile).await
     }
@@ -2944,6 +2960,7 @@ fn agy_auto_compact(account: &Account, protocol: u32, backend: Option<&str>) -> 
 /// @param preparation_timeout 剩余准备期限。
 /// @param prepare_tui 是否准备本账号的正式交互 CLI。
 /// @return 身份验证后的发送通道。
+#[allow(clippy::too_many_arguments)]
 async fn prepare_from_runtime(
     account: &Account,
     client: Client,
@@ -2953,6 +2970,7 @@ async fn prepare_from_runtime(
     release: &str,
     preparation_timeout: Duration,
     prepare_tui: bool,
+    recovery_lease: Option<&str>,
 ) -> Result<PreparedTransport, AppError> {
     let request = client
         .get(format!(
@@ -2962,6 +2980,12 @@ async fn prepare_from_runtime(
         ))
         .query(&[("tui_oauth_profile", wants_tui_oauth_profile(account))]);
     let request = if prepare_tui { request.query(&[("prepare_tui", true)]) } else { request };
+    // 恢复租约经私有请求头透传，避免出现在访问日志 URL 查询串中。
+    let request = if let Some(lease) = recovery_lease {
+        request.header("x-v3-recovery-lease", lease)
+    } else {
+        request
+    };
     let response = request
         .bearer_auth(secret)
         .timeout(preparation_timeout.min(Duration::from_secs(120)))
@@ -3445,7 +3469,14 @@ impl PreparedTransport {
         let response = timeout(ttfb_timeout, request.send())
             .await
             .map_err(|_| AppError::BadGateway("account submission status unknown".into()))?
-            .map_err(|_| AppError::BadGateway("account submission status unknown".into()))?;
+            .map_err(|err| {
+                // 后台通道连内网发送器或编排中继在 TCP 建连阶段即被拒，确保零字节到达远端。
+                if purpose.is_some() && err.is_connect() {
+                    AppError::ServiceUnavailable("account request rejected before submission".into())
+                } else {
+                    AppError::BadGateway("account submission status unknown".into())
+                }
+            })?;
         if let Some(error) = response.headers().get(ERROR_HEADER) {
             return Err(if error == "before-send" {
                 AppError::ServiceUnavailable("account request rejected before submission".into())
@@ -6043,6 +6074,7 @@ mod tests {
                     release,
                     Duration::from_secs(5),
                     false,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -6687,6 +6719,7 @@ mod tests {
                 release,
                 Duration::from_millis(60),
                 true,
+                None,
             )
             .await
             .err()
@@ -7208,6 +7241,7 @@ mod tests {
                 release,
                 Duration::from_secs(5),
                 false,
+                None,
             )
             .await
             .unwrap();

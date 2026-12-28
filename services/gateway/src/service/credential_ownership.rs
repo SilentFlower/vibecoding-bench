@@ -1,6 +1,6 @@
 //! 长期归属与上游活动许可；交接排空不持有同步锁跨网络等待。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,15 +9,21 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tracing::{info, warn};
+use uuid::Uuid;
 
-use super::{AccountService, oauth_import_restores_auth, oauth_import_snapshot};
+use super::{
+    AccountService, OAUTH_LOCK_TTL, OAUTH_MISSING_REFRESH_TOKEN_REASON, oauth_import_restores_auth,
+    oauth_import_snapshot,
+};
 use crate::error::AppError;
-use crate::model::account::{Account, AccountAuthType, OAuthCredentialImport};
+use crate::model::account::{Account, AccountAuthType, AccountStatus, OAuthCredentialImport};
 use crate::model::credential_ownership::{
     CredentialHandoffReceipt, CredentialMaterial, CredentialOwnership, CredentialOwnershipChange,
-    CredentialOwnershipInput, CredentialOwnershipSummary,
+    CredentialOwnershipInput, CredentialOwnershipSummary, OAuthRefreshRecoverRequest,
 };
 use crate::service::runtime_lease::node_migration_owner;
+use crate::store::account_store::TuiOAuthRefreshState;
 
 /// 账号短期活动计数，关闭后只允许既有活动收口。
 pub(super) struct CredentialGate {
@@ -320,6 +326,11 @@ impl AccountService {
         self.notify_native_change(change.next.account_id, true);
         Ok(())
     }
+    /// 仅在数据库归属事务已提交 `ready` 后开放内存门禁。@param id 账号 ID。@return 无。
+    pub(super) fn open_credential_gate(&self, id: i64) {
+        self.credential_gate(id).close(false);
+    }
+
     fn credential_gate(&self, id: i64) -> Arc<CredentialGate> {
         self.credential_gates
             .lock()
@@ -417,6 +428,417 @@ impl AccountService {
         self.store.credential_ownerships().await
     }
 
+    /// 读取单账号无身份归属摘要，坏记录与列表保持同构降级。@param id 账号。@return 归属摘要或 None。
+    pub async fn credential_ownership_summary(
+        &self,
+        id: i64,
+    ) -> Result<Option<CredentialOwnershipSummary>, AppError> {
+        self.store.credential_ownership_summary(id).await
+    }
+
+    /// 批量提供当前 RT 处于 `tui_oauth_refresh.pending = 1` 的账号集合。@return 账号 ID 集合。
+    pub async fn pending_tui_oauth_refresh_ids(&self) -> Result<HashSet<i64>, AppError> {
+        self.store.pending_tui_oauth_refresh_ids().await
+    }
+
+    /// 判断单账号当前 RT 是否处于待确认刷新状态。@param account 当前账号。@return 待确认时为真。
+    pub async fn is_oauth_refresh_pending(&self, account: &Account) -> Result<bool, AppError> {
+        if !account.is_claude_code() || account.auth_type != AccountAuthType::Oauth {
+            return Ok(false);
+        }
+        Ok(self.store.tui_oauth_refresh_state(account).await? == TuiOAuthRefreshState::Pending)
+    }
+
+    /// 受控「解锁并重试刷新」入口：在保持锁定与门禁关闭前提下发起单次刷新，仅在拿到确定结果时单事务提交解锁。
+    ///
+    /// @param id 目标网关账号 ID。
+    /// @param input 可选的协同期望代次与一次性内存恢复租约。
+    /// @return 不含凭据秘密的结构化恢复结果（`recovered`/`already_ready`/`permanent_credential_error`/`before_send`/`uncertain`）。
+    pub async fn recover_oauth_refresh(
+        &self,
+        id: i64,
+        input: &OAuthRefreshRecoverRequest,
+    ) -> Result<Value, AppError> {
+        let coordinated = std::env::var("V3_RUNTIME_URL").is_ok_and(|value| !value.is_empty());
+        self.recover_oauth_refresh_for_mode(id, input, coordinated)
+            .await
+    }
+
+    pub(super) async fn recover_oauth_refresh_for_mode(
+        &self,
+        id: i64,
+        input: &OAuthRefreshRecoverRequest,
+        coordinated: bool,
+    ) -> Result<Value, AppError> {
+        if input
+            .expected_generation
+            .as_deref()
+            .is_some_and(|value| !hex_id(value, 32))
+        {
+            return Err(AppError::BadRequest("凭据归属代次格式无效".into()));
+        }
+        if input
+            .recovery_lease
+            .as_deref()
+            .is_some_and(|value| !hex_id(value, 32))
+        {
+            return Err(AppError::BadRequest("恢复租约格式无效".into()));
+        }
+        let gate = self.credential_gate(id);
+        // 与 credential_handoff 严格保持 `gate.operation -> oauth:refresh:account:{id}` 同序，杜绝死锁；
+        // 采用非阻塞 try_lock，避免两个并发人工恢复排队依次重放同一份一次性 RT。
+        let Ok(_operation) = gate.operation.try_lock() else {
+            return Err(AppError::ServiceUnavailable(
+                "账号当前已有凭据交接或解锁恢复正在执行，请等待完成后核对状态".into(),
+            ));
+        };
+        let lock_key = format!("oauth:refresh:account:{id}");
+        let lock_owner = Uuid::new_v4().to_string();
+        // 单次非阻塞抢锁：若当前已有普通刷新或凭据导入在途，立即拒绝避免并发重放一次性 RT。
+        if !self
+            .cache
+            .acquire_lock(&lock_key, &lock_owner, OAUTH_LOCK_TTL)
+            .await?
+        {
+            return Err(AppError::ServiceUnavailable(
+                "账号当前正在执行 OAuth 刷新或凭据导入，请稍后重试".into(),
+            ));
+        }
+        let result = self
+            .recover_oauth_refresh_locked(id, input, &gate, coordinated)
+            .await;
+        self.cache.release_lock(&lock_key, &lock_owner).await;
+        result
+    }
+
+    async fn recover_oauth_refresh_locked(
+        &self,
+        id: i64,
+        input: &OAuthRefreshRecoverRequest,
+        gate: &Arc<CredentialGate>,
+        coordinated: bool,
+    ) -> Result<Value, AppError> {
+        let latest = self.store.get_by_id(id).await?;
+        if !latest.is_claude_code() {
+            return Err(AppError::BadRequest(
+                "此刷新恢复入口仅适用于 Claude Code 账号".into(),
+            ));
+        }
+        if latest.auth_type != AccountAuthType::Oauth {
+            return Err(AppError::BadRequest("账号不是 OAuth 类型".into()));
+        }
+        let ownership = self.store.credential_ownership(id).await?;
+        if let Some(expected) = input.expected_generation.as_deref() {
+            if ownership.as_ref().map(|item| item.generation.as_str()) != Some(expected) {
+                return Err(AppError::ServiceUnavailable(
+                    "凭据归属或代次已变化，请刷新状态后核对".into(),
+                ));
+            }
+        } else if coordinated {
+            // v3 协同部署下刷新必须走唯一绑定的环境通道，且须带期望代次防止旁路或分裂。
+            return Err(AppError::BadRequest(
+                "协同部署下必须由已绑定运行环境的归属代次发起解锁恢复".into(),
+            ));
+        }
+
+        let tui_state = self.store.tui_oauth_refresh_state(&latest).await?;
+        // 同代确定终态只读核对置于 Active/work_enabled 之前，解决换票或永久停用后回包丢失导致的编排器卡死。
+        if ownership.as_ref().is_none_or(CredentialOwnership::gateway_ready)
+            && tui_state != TuiOAuthRefreshState::Pending
+        {
+            if latest.status == AccountStatus::Disabled && oauth_import_restores_auth(&latest) {
+                gate.close(false);
+                return Ok(json!({
+                    "protocol": 1,
+                    "outcome": "permanent_credential_error",
+                    "unlocked": true,
+                    "refreshed": false,
+                    "ownership": ownership,
+                    "oauth_refresh_pending": false,
+                    "message": "账号已因 OAuth 凭据永久失效停用且归属已就绪，请在任务账号页重新授权"
+                }));
+            }
+            if latest.status == AccountStatus::Active {
+                gate.close(false);
+                return Ok(json!({
+                    "protocol": 1,
+                    "outcome": "already_ready",
+                    "unlocked": true,
+                    "refreshed": false,
+                    "ownership": ownership,
+                    "oauth_refresh_pending": false,
+                    "message": "凭据归属已就绪，无需解锁"
+                }));
+            }
+            return Err(AppError::BadRequest(
+                "账号不是 active 状态，请先恢复账号资格或重新授权".into(),
+            ));
+        }
+
+        if latest.status != AccountStatus::Active {
+            return Err(AppError::BadRequest(
+                "账号不是 active 状态，请先恢复账号资格或重新授权".into(),
+            ));
+        }
+        if !self.work_controls.snapshot(id).await?.work_enabled {
+            return Err(AppError::BadRequest(
+                "账号已整体停用，请先启用账号后再解锁重试刷新".into(),
+            ));
+        }
+        let queue = self.get_or_create_queue(id, latest.concurrency).await;
+        if queue.runtime_gate.snapshot()["lease"]
+            .as_object()
+            .is_some_and(|lease| lease.get("exclusive").and_then(Value::as_bool).unwrap_or(true))
+        {
+            return Err(AppError::ServiceUnavailable(
+                "账号正在维护排空，请稍后再试".into(),
+            ));
+        }
+
+        // 无归属账号不依赖 ownership.phase 封门，退出前必须归还内存门禁，仅靠持久 tui_oauth_refresh.pending=1 防止重放。
+        struct UnownedGateGuard<'a>(&'a Arc<CredentialGate>, bool);
+        impl Drop for UnownedGateGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.close(false);
+                }
+            }
+        }
+        let mut unowned_gate_guard = UnownedGateGuard(gate, false);
+
+        let ownership_restore = match ownership {
+            Some(current) if current.gateway_ready() && tui_state == TuiOAuthRefreshState::Pending => {
+                // 兼容历史上“先开归属后清 pending”崩溃残留：在锁内重新切入 reconcile 并排空在途活动。
+                let restore = self.begin_owned_refresh(id).await?;
+                gate.drained().await?;
+                restore
+            }
+            Some(current)
+                if current.protocol == 1
+                    && current.owner == "gateway"
+                    && current.phase == "reconcile" =>
+            {
+                let receipt = self
+                    .store
+                    .credential_handoff_receipt(&current.operation_id)
+                    .await?
+                    .ok_or_else(|| AppError::ServiceUnavailable("缺少凭据归属回执，需要核对".into()))?;
+                if receipt.account_id != id
+                    || receipt.identity != current.identity
+                    || receipt.generation != current.generation
+                    || !matches!(receipt.stage.as_str(), "committed" | "cancelled")
+                {
+                    return Err(AppError::BadRequest(
+                        "存在未收口的凭据交接或重授权回执，请先在账号环境页对账".into(),
+                    ));
+                }
+                gate.close(true);
+                gate.drained().await?;
+                let mut ready = current.clone();
+                ready.phase = "ready".into();
+                Some(CredentialOwnershipChange {
+                    expected: Some(current),
+                    next: ready,
+                    receipt,
+                })
+            }
+            Some(_) => {
+                return Err(AppError::BadRequest(
+                    "当前账号处于凭据交接、重授权或本地管理状态，不能通过解锁刷新恢复".into(),
+                ));
+            }
+            None => {
+                gate.close(true);
+                unowned_gate_guard.1 = true;
+                gate.drained().await?;
+                None
+            }
+        };
+
+        // 排空结束后重新读取最新凭据与归属状态，确保排空期间未发生并发换票或归属切换。
+        let latest = self.store.get_by_id(id).await?;
+        if !latest.is_claude_code() || latest.auth_type != AccountAuthType::Oauth {
+            return Err(AppError::BadRequest("账号认证配置已变化，请刷新后核对".into()));
+        }
+        if latest.status != AccountStatus::Active {
+            return Err(AppError::BadRequest(
+                "账号状态已变化，请刷新状态后核对".into(),
+            ));
+        }
+        let tui_state = self.store.tui_oauth_refresh_state(&latest).await?;
+        if let Some(change) = &ownership_restore {
+            let current = self.store.credential_ownership(id).await?;
+            if current.as_ref() != change.expected.as_ref() {
+                return Err(AppError::ServiceUnavailable(
+                    "凭据归属已变化，请刷新状态后核对".into(),
+                ));
+            }
+        } else if tui_state != TuiOAuthRefreshState::Pending {
+            unowned_gate_guard.1 = false;
+            gate.close(false);
+            return Ok(json!({
+                "protocol": 1,
+                "outcome": "already_ready",
+                "unlocked": true,
+                "refreshed": false,
+                "ownership": Value::Null,
+                "oauth_refresh_pending": false,
+                "message": "凭据归属已就绪，无需解锁"
+            }));
+        }
+
+        if latest.refresh_token.is_empty() {
+            let updated = self
+                .store
+                .finish_permanent_oauth_failure_owned(
+                    &latest,
+                    OAUTH_MISSING_REFRESH_TOKEN_REASON,
+                    true,
+                    ownership_restore.as_ref(),
+                )
+                .await?;
+            if !updated {
+                return Err(AppError::ServiceUnavailable(
+                    "账号凭据已变化，请刷新状态后核对".into(),
+                ));
+            }
+            unowned_gate_guard.1 = false;
+            gate.close(false);
+            self.notify_native_change(id, true);
+            let next_ownership = ownership_restore.as_ref().map(|change| &change.next);
+            return Ok(json!({
+                "protocol": 1,
+                "outcome": "permanent_credential_error",
+                "unlocked": true,
+                "refreshed": false,
+                "ownership": next_ownership,
+                "oauth_refresh_pending": false,
+                "message": "账号缺少 Refresh Token，已停用账号，请在任务账号页重新授权"
+            }));
+        }
+
+        // 人工恢复统一为当前 RT 登记 pending=1（同时覆盖受管 V1 与 V2），确保再次遇未知结果时具备持久保护。
+        if tui_state != TuiOAuthRefreshState::Pending
+            && !self.store.begin_tui_oauth_refresh(&latest).await?
+        {
+            return Err(AppError::ServiceUnavailable(
+                "当前凭据已变化或正在刷新，请稍后核对".into(),
+            ));
+        }
+
+        match crate::service::oauth::refresh_account_oauth_token_with_recovery_lease(
+            &latest,
+            &self.oauth_token_url,
+            Duration::from_secs(30),
+            input.recovery_lease.as_deref(),
+        )
+        .await
+        {
+            Ok(tokens) => {
+                let updated = self
+                    .store
+                    .update_oauth_tokens_if_current_owned(
+                        &latest,
+                        &tokens.access_token,
+                        &tokens.refresh_token,
+                        tokens.expires_at,
+                        ownership_restore.as_ref(),
+                    )
+                    .await?;
+                if !updated {
+                    return Err(AppError::ServiceUnavailable(
+                        "刷新期间账号凭据已变化，请刷新页面核对".into(),
+                    ));
+                }
+                unowned_gate_guard.1 = false;
+                gate.close(false);
+                self.notify_native_change(id, true);
+                info!(account_id = id, "oauth refresh recovery succeeded");
+                let next_ownership = ownership_restore.as_ref().map(|change| &change.next);
+                Ok(json!({
+                    "protocol": 1,
+                    "outcome": "recovered",
+                    "unlocked": true,
+                    "refreshed": true,
+                    "ownership": next_ownership,
+                    "oauth_refresh_pending": false,
+                    "message": "已解锁并刷新出新凭据，账号恢复就绪"
+                }))
+            }
+            Err(AppError::PermanentCredential(reason)) => {
+                // 使用原精确 reason 停用，保证后续重授权时 oauth_import_restores_auth() 返回 true 并自动恢复 active。
+                let updated = self
+                    .store
+                    .finish_permanent_oauth_failure_owned(
+                        &latest,
+                        &reason,
+                        true,
+                        ownership_restore.as_ref(),
+                    )
+                    .await?;
+                if !updated {
+                    return Err(AppError::ServiceUnavailable(
+                        "刷新期间账号凭据已变化，请刷新页面核对".into(),
+                    ));
+                }
+                unowned_gate_guard.1 = false;
+                gate.close(false);
+                self.notify_native_change(id, true);
+                warn!(
+                    account_id = id,
+                    "oauth refresh recovery confirmed permanent credential failure"
+                );
+                let next_ownership = ownership_restore.as_ref().map(|change| &change.next);
+                Ok(json!({
+                    "protocol": 1,
+                    "outcome": "permanent_credential_error",
+                    "unlocked": true,
+                    "refreshed": false,
+                    "ownership": next_ownership,
+                    "oauth_refresh_pending": false,
+                    "message": "旧 Refresh Token 已失效（invalid_grant），账号已停用，请在任务账号页重新授权"
+                }))
+            }
+            Err(AppError::ServiceUnavailable(_)) => {
+                warn!(
+                    account_id = id,
+                    "oauth refresh recovery rejected before-send; keeping reconcile lock"
+                );
+                // 前序未知刷新风险尚未解除，保持 reconcile 与 pending=1 锁定，等待修复代理后再次重试。
+                let current_ownership = ownership_restore
+                    .as_ref()
+                    .and_then(|change| change.expected.as_ref());
+                Ok(json!({
+                    "protocol": 1,
+                    "outcome": "before_send",
+                    "unlocked": false,
+                    "refreshed": false,
+                    "ownership": current_ownership,
+                    "oauth_refresh_pending": true,
+                    "message": "代理或上游在发送前建连失败，未向 Anthropic 发送刷新请求；已保持待确认锁定，请修复代理后再次重试"
+                }))
+            }
+            Err(_) => {
+                warn!(
+                    account_id = id,
+                    "oauth refresh recovery remained uncertain; keeping reconcile lock"
+                );
+                let current_ownership = ownership_restore
+                    .as_ref()
+                    .and_then(|change| change.expected.as_ref());
+                Ok(json!({
+                    "protocol": 1,
+                    "outcome": "uncertain",
+                    "unlocked": false,
+                    "refreshed": false,
+                    "ownership": current_ownership,
+                    "oauth_refresh_pending": true,
+                    "message": "重试刷新结果仍未确认，已保持待确认锁定，请稍后再试或重新授权"
+                }))
+            }
+        }
+    }
+
     /// 查询受管状态且不解析令牌。@param id 账号。@return 归属或 None。
     pub async fn credential_ownership(
         &self,
@@ -466,11 +888,38 @@ impl AccountService {
             }
         }
         if input.action == "prepare" && receipt.is_none() {
-            let change = self
-                .prepare_credential_handoff(id, input, ownership, hash)
-                .await?;
-            gate.close(true);
-            self.store.change_credential_ownership(&change).await?;
+            // reauth 允许从 reconcile 启动；在推进归属代次前按 `gate.operation -> OAuth 锁` 同序确认无在途刷新，
+            // 防止普通刷新尚未收到上游回包时被提前改代，导致新签发的 RT 因 CAS 失配回滚丢失。
+            let refresh_lock = if input.direction == "reauth" {
+                let lock_key = format!("oauth:refresh:account:{id}");
+                let lock_owner = Uuid::new_v4().to_string();
+                if !self
+                    .cache
+                    .acquire_lock(&lock_key, &lock_owner, Duration::from_secs(30))
+                    .await?
+                {
+                    return Err(AppError::ServiceUnavailable(
+                        "账号当前正在执行 OAuth 刷新，请等待收口后再发起重授权".into(),
+                    ));
+                }
+                ownership = self.store.credential_ownership(id).await?;
+                Some((lock_key, lock_owner))
+            } else {
+                None
+            };
+            let prepare_result = async {
+                let change = self
+                    .prepare_credential_handoff(id, input, ownership.clone(), hash)
+                    .await?;
+                gate.close(true);
+                self.store.change_credential_ownership(&change).await?;
+                Ok::<_, AppError>(change)
+            }
+            .await;
+            if let Some((lock_key, lock_owner)) = refresh_lock {
+                self.cache.release_lock(&lock_key, &lock_owner).await;
+            }
+            let change = prepare_result?;
             ownership = Some(change.next);
             receipt = Some(change.receipt);
         }

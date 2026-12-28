@@ -20,7 +20,7 @@ use crate::model::account::{
     MAX_UPSTREAM_SESSION_TTL_MINUTES, MIN_UPSTREAM_SESSION_TTL_MINUTES, OAuthCredentialImport,
     UsageQuotaState,
 };
-use crate::model::credential_ownership::CredentialOwnershipInput;
+use crate::model::credential_ownership::{CredentialOwnershipInput, CredentialOwnershipSummary};
 use crate::model::window_anchor::{
     CC_DROP_THRESHOLD_PCT, CC_ZERO_FROM_PCT, UsageAnchorWindow, apply_manual_anchor,
     bootstrap_cc_track, find_agy_group_window_in_groups, observe_window_cycle, read_window_track,
@@ -63,10 +63,12 @@ use credential_ownership::CredentialGate;
 
 const STICKY_SESSION_TTL: Duration = Duration::from_secs(60 * 60);
 const OAUTH_REFRESH_BUFFER_SECONDS: i64 = 5 * 60;
-const OAUTH_MISSING_REFRESH_TOKEN_REASON: &str = "OAuth refresh unavailable: missing refresh token";
+pub(super) const OAUTH_MISSING_REFRESH_TOKEN_REASON: &str =
+    "OAuth refresh unavailable: missing refresh token";
 const TUI_OAUTH_REFRESH_UNKNOWN: &str = "OAuth 刷新结果未知，请核对或重新授权原账号";
 pub(super) const NATIVE_OAUTH_REVOKED_REASON: &str = "401 OAuth 访问令牌已撤销";
-const OAUTH_LOCK_TTL: Duration = Duration::from_secs(30);
+// 必须严格大于 v3 刷新完整生命周期（prepare 120s + submit 30s + 落库），防止在途刷新期间锁提前过期导致并发重放 RT。
+pub(super) const OAUTH_LOCK_TTL: Duration = Duration::from_secs(180);
 const OAUTH_WAIT_RETRY: Duration = Duration::from_millis(500);
 const OAUTH_WAIT_ATTEMPTS: usize = 20;
 const RPM_KEY_TTL: Duration = Duration::from_secs(120);
@@ -2059,6 +2061,41 @@ impl AccountService {
         score: &AccountCapacityInfo,
         bound_sessions: i64,
     ) -> Result<SchedulingAccountSummary, AppError> {
+        let (ownership, oauth_refresh_pending) = if account.is_claude_code() {
+            let ownership = self.store.credential_ownership_summary(account.id).await?;
+            let pending = account.auth_type == AccountAuthType::Oauth
+                && self.store.tui_oauth_refresh_state(account).await?
+                    == TuiOAuthRefreshState::Pending;
+            (ownership, pending)
+        } else {
+            (None, false)
+        };
+        self.v3_summary_with_credential_state(
+            account,
+            score,
+            bound_sessions,
+            ownership.as_ref(),
+            oauth_refresh_pending,
+        )
+        .await
+    }
+
+    /// 复用批量读取的凭据归属与刷新待确认快照生成 v3 调度摘要，避免列表逐账号查询。
+    ///
+    /// @param account 当前账号。
+    /// @param score 当前容量快照。
+    /// @param bound_sessions 当前有效会话绑定数。
+    /// @param ownership 脱敏凭据归属摘要（无受管记录时为 `None`）。
+    /// @param oauth_refresh_pending 当前 RT 是否处于 `tui_oauth_refresh.pending = 1`。
+    /// @return v3 调度摘要。
+    pub async fn v3_summary_with_credential_state(
+        &self,
+        account: &Account,
+        score: &AccountCapacityInfo,
+        bound_sessions: i64,
+        ownership: Option<&CredentialOwnershipSummary>,
+        oauth_refresh_pending: bool,
+    ) -> Result<SchedulingAccountSummary, AppError> {
         let scheduler = self
             .scheduler
             .as_ref()
@@ -2093,7 +2130,11 @@ impl AccountService {
                     .is_none_or(|reset| reset <= observed_at)
                 && self.store.agy_credential_state(account.id).await?.phase == "ready"
         } else {
-            account.is_schedulable() && !account_usage_limit_reached(account)
+            // 与选号准入同口径：受管账号非 gateway/ready 或处于刷新待确认态时不可接受新请求。
+            account.is_schedulable()
+                && !account_usage_limit_reached(account)
+                && ownership.is_none_or(CredentialOwnershipSummary::gateway_ready)
+                && !oauth_refresh_pending
         };
         let available = available && control.api_accepting && control.work_enabled;
         if !available {
@@ -3321,9 +3362,9 @@ impl AccountService {
             .unwrap_or(false);
 
         let ownership_restore = self.begin_owned_refresh(id).await?;
-        let guard_rt = policy.require_determinate_refresh
-            || latest.request_backend == TUI_V2
-            || state == TuiOAuthRefreshState::Rejected;
+        // 全部 Claude Code OAuth 刷新（含独立无归属 V1/V2）统一在发送前登记当前 RT 待确认，
+        // 避免写后断流或超时后自动重放一次性旧 RT；确定发送前失败（before-send）仍会自动释放。
+        let guard_rt = true;
         if guard_rt && !self.store.begin_tui_oauth_refresh(&latest).await? {
             if let Some(change) = &ownership_restore {
                 self.finish_owned_refresh(change).await?;
@@ -3337,39 +3378,58 @@ impl AccountService {
             .await
         {
             Ok(tokens) => {
-                self.store
-                    .update_oauth_tokens_if_current(
+                // 换票、清理 tui_oauth_refresh 与归属恢复 CAS 在单事务内原子提交，避免崩溃残留 reconcile。
+                let updated = self
+                    .store
+                    .update_oauth_tokens_if_current_owned(
                         &latest,
                         &tokens.access_token,
                         &tokens.refresh_token,
                         tokens.expires_at,
+                        ownership_restore.as_ref(),
                     )
                     .await?;
-                if let Some(change) = &ownership_restore {
-                    self.finish_owned_refresh(change).await?;
+                if updated {
+                    if let Some(change) = &ownership_restore {
+                        self.open_credential_gate(change.next.account_id);
+                    }
+                    self.notify_native_change(id, true);
                 }
-                self.notify_native_change(id, true);
                 self.store.get_by_id(id).await
             }
             Err(err) => {
                 if matches!(&err, AppError::Internal(_))
                     && (guard_rt || ownership_restore.is_some())
                 {
+                    warn!(
+                        account_id = id,
+                        owned = ownership_restore.is_some(),
+                        guard_rt,
+                        "oauth refresh outcome unknown; keeping reconcile protection"
+                    );
                     // 结果未知时让持久记录跨 Gateway 重启继续保护同一份 RT。
                     return Err(AppError::ServiceUnavailable(
                         TUI_OAUTH_REFRESH_UNKNOWN.into(),
                     ));
                 }
-                if let Some(change) = &ownership_restore {
-                    self.finish_owned_refresh(change).await?;
-                }
+                warn!(
+                    account_id = id,
+                    owned = ownership_restore.is_some(),
+                    guard_rt,
+                    permanent = matches!(&err, AppError::PermanentCredential(_)),
+                    "oauth refresh failed deterministically; releasing refresh protection"
+                );
                 let msg = err.to_string();
+                // 必须先释放 tui_oauth_refresh.pending 再打开受管门禁，避免崩溃残留 gateway/ready + pending=1。
+                if guard_rt {
+                    self.store.finish_tui_oauth_refresh_failure(&latest).await?;
+                }
                 let error_is_current = self
                     .store
                     .update_auth_error_if_current(&latest, &msg)
                     .await?;
-                if guard_rt {
-                    self.store.finish_tui_oauth_refresh_failure(&latest).await?;
+                if let Some(change) = &ownership_restore {
+                    self.finish_owned_refresh(change).await?;
                 }
                 if !error_is_current {
                     // 锁 TTL 可能已到期；迟到失败不能停用或污染新登录凭据。
@@ -7595,5 +7655,635 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    async fn spawn_mock_oauth_server(
+        responses: Vec<(u16, String, Duration)>,
+    ) -> (
+        String,
+        Arc<AtomicU64>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::collections::VecDeque;
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_clone = hits.clone();
+        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+        // 持续监听直至测试显式 abort，确保幂等回放与并发拦截若误发任何额外请求都会被真实计入 hits。
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_req = hits_clone.clone();
+                let queue_req = queue.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 4096];
+                    let _ = stream.read(&mut req).await;
+                    hits_req.fetch_add(1, Ordering::SeqCst);
+                    let (status, body, delay) = queue_req
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| (500, r#"{"error":"unexpected_extra_request"}"#.into(), Duration::ZERO));
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let reason = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        429 => "Too Many Requests",
+                        _ => "Internal Server Error",
+                    };
+                    let wire = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(wire.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}/v1/oauth/token"), hits, handle)
+    }
+
+    async fn attach_gateway_ownership(
+        service: &AccountService,
+        account: &Account,
+        mut input: CredentialOwnershipInput,
+    ) -> CredentialOwnershipInput {
+        input.direction = "attach".into();
+        input.action = "prepare".into();
+        input.source_refresh_sha256 = Some(hex::encode(Sha256::digest(
+            account.refresh_token.as_bytes(),
+        )));
+        service.credential_handoff(account.id, &input).await.unwrap();
+        input.action = "commit".into();
+        service.credential_handoff(account.id, &input).await.unwrap();
+        input.action = "finish".into();
+        service.credential_handoff(account.id, &input).await.unwrap();
+        input
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_preconnect_releases_and_uncertain_retains_across_v1_v2_and_unowned() {
+        use std::net::Ipv4Addr;
+        use tokio::net::TcpListener;
+
+        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let closed_url = format!("http://{}/v1/oauth/token", closed.local_addr().unwrap());
+        drop(closed);
+
+        // 覆盖全部四种组合：受管 V1、受管 V2、独立无归属 V1、独立无归属 V2（含 P0-3 保护闭环）。
+        for (managed, backend) in [
+            (true, "legacy"),
+            (true, TUI_V2),
+            (false, "legacy"),
+            (false, TUI_V2),
+        ] {
+            let (store, settings, service, mut account, input) = ownership_fixture().await;
+            account.request_backend = backend.into();
+            account.expires_at = Some(Utc::now() - ChronoDuration::minutes(5));
+            store.update(&account).await.unwrap();
+            if managed {
+                attach_gateway_ownership(&service, &account, input).await;
+            }
+
+            // 1. 建连前失败（before-send）必须释放 reconcile 与 tui_oauth_refresh.pending=0。
+            let preconnect_svc = AccountService::new_with_oauth_token_url(
+                store.clone(),
+                Arc::new(MemoryStore::new()),
+                settings.clone(),
+                closed_url.clone(),
+            );
+            let err = preconnect_svc
+                .resolve_upstream_token(account.id)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AppError::ServiceUnavailable(_)),
+                "managed={managed} backend={backend} err={err:?}"
+            );
+            let refreshed_row = store.get_by_id(account.id).await.unwrap();
+            assert!(
+                store.tui_oauth_refresh_state(&refreshed_row).await.unwrap()
+                    == TuiOAuthRefreshState::Ready,
+                "建连前失败必须清零 pending: managed={managed} backend={backend}"
+            );
+            if managed {
+                assert_eq!(
+                    store
+                        .credential_ownership(account.id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .phase,
+                    "ready"
+                );
+                drop(preconnect_svc.upstream_activity(account.id).await.unwrap());
+            }
+
+            // 2. 修复通道后同一份 RT 必须可直接刷新成功并清空 auth_error。
+            let (ok_url, ok_hits, ok_server) = spawn_mock_oauth_server(vec![(
+                200,
+                json!({
+                    "access_token": "at-after-preconnect",
+                    "refresh_token": "rt-after-preconnect",
+                    "expires_in": 3600
+                })
+                .to_string(),
+                Duration::ZERO,
+            )])
+            .await;
+            let ok_svc = AccountService::new_with_oauth_token_url(
+                store.clone(),
+                Arc::new(MemoryStore::new()),
+                settings.clone(),
+                ok_url,
+            );
+            let token = ok_svc.resolve_upstream_token(account.id).await.unwrap();
+            ok_server.abort();
+            assert_eq!(token, "at-after-preconnect");
+            assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
+            let saved = store.get_by_id(account.id).await.unwrap();
+            assert!(saved.auth_error.is_empty());
+
+            // 3. 再次过期后遇上游 500（uncertain）必须保留 reconcile 与 pending=1（覆盖全部四种组合）。
+            let mut expired = saved;
+            expired.expires_at = Some(Utc::now() - ChronoDuration::minutes(5));
+            store.update(&expired).await.unwrap();
+            let (fail_url, fail_hits, fail_server) = spawn_mock_oauth_server(vec![(
+                500,
+                r#"{"error":"server_error"}"#.to_string(),
+                Duration::ZERO,
+            )])
+            .await;
+            let fail_svc = AccountService::new_with_oauth_token_url(
+                store.clone(),
+                Arc::new(MemoryStore::new()),
+                settings.clone(),
+                fail_url,
+            );
+            let uncertain = fail_svc
+                .resolve_upstream_token(account.id)
+                .await
+                .unwrap_err();
+            assert!(matches!(uncertain, AppError::ServiceUnavailable(_)));
+            assert_eq!(fail_hits.load(Ordering::SeqCst), 1);
+            let locked = store.get_by_id(account.id).await.unwrap();
+            if managed {
+                assert_eq!(
+                    store
+                        .credential_ownership(account.id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .phase,
+                    "reconcile"
+                );
+                assert!(fail_svc.upstream_activity(account.id).await.is_err());
+            }
+            assert!(
+                store.tui_oauth_refresh_state(&locked).await.unwrap()
+                    == TuiOAuthRefreshState::Pending,
+                "写后未知结果必须在所有组合上持久化 pending=1: managed={managed} backend={backend}"
+            );
+            // 后续再次解析凭据绝不得自动重放同一 RT（持续监听的服务端计数仍为 1）。
+            assert!(fail_svc.resolve_upstream_token(account.id).await.is_err());
+            assert_eq!(fail_hits.load(Ordering::SeqCst), 1);
+            fail_server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn recover_oauth_refresh_covers_all_outcomes_atomicity_and_rejections() {
+        use crate::model::credential_ownership::OAuthRefreshRecoverRequest;
+        use std::net::Ipv4Addr;
+        use tokio::net::TcpListener;
+
+        // A. 受管 reconcile（含 reauth 取消后回执 stage=cancelled）成功恢复 + 幂等 already_ready 零上游调用。
+        let (store, settings, service, account, input) = ownership_fixture().await;
+        let attached = attach_gateway_ownership(&service, &account, input).await;
+        service.begin_owned_refresh(account.id).await.unwrap();
+        // 模拟在 reconcile 期间发起并取消 reauth，使最新回执 stage="cancelled"。
+        let mut reauth = attached.clone();
+        reauth.expected_generation = Some(attached.operation_id.clone());
+        reauth.operation_id = Uuid::new_v4().simple().to_string();
+        reauth.direction = "reauth".into();
+        reauth.action = "prepare".into();
+        reauth.source_refresh_sha256 = None;
+        reauth.lease_owner = Some("login:test-cancel".into());
+        service.credential_handoff(account.id, &reauth).await.unwrap();
+        // 活跃 reauth（stage=prepared）必须严格拒绝解锁。
+        let active_reauth_err = service
+            .recover_oauth_refresh_for_mode(
+                account.id,
+                &OAuthRefreshRecoverRequest {
+                    expected_generation: Some(reauth.operation_id.clone()),
+                    recovery_lease: None,
+                },
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(active_reauth_err, AppError::BadRequest(_)));
+        reauth.action = "cancel".into();
+        let cancelled = service.credential_handoff(account.id, &reauth).await.unwrap();
+        assert_eq!(cancelled["ownership"]["phase"], "reconcile");
+        assert_eq!(cancelled["receipt"]["stage"], "cancelled");
+
+        // 协同模式缺 expected_generation 或错代次必须拒绝。
+        assert!(
+            service
+                .recover_oauth_refresh_for_mode(
+                    account.id,
+                    &OAuthRefreshRecoverRequest::default(),
+                    true,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .recover_oauth_refresh_for_mode(
+                    account.id,
+                    &OAuthRefreshRecoverRequest {
+                        expected_generation: Some("f".repeat(32)),
+                        recovery_lease: None,
+                    },
+                    true,
+                )
+                .await
+                .is_err()
+        );
+
+        let (ok_url, ok_hits, ok_server) = spawn_mock_oauth_server(vec![(
+            200,
+            json!({
+                "access_token": "at-recovered-1",
+                "refresh_token": "rt-recovered-1",
+                "expires_in": 3600
+            })
+            .to_string(),
+            Duration::ZERO,
+        )])
+        .await;
+        let rec_svc = AccountService::new_with_oauth_token_url(
+            store.clone(),
+            Arc::new(MemoryStore::new()),
+            settings.clone(),
+            ok_url,
+        );
+        let recovered = rec_svc
+            .recover_oauth_refresh_for_mode(
+                account.id,
+                &OAuthRefreshRecoverRequest {
+                    expected_generation: Some(reauth.operation_id.clone()),
+                    recovery_lease: None,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered["outcome"], "recovered");
+        assert_eq!(recovered["unlocked"], true);
+        assert_eq!(recovered["refreshed"], true);
+        assert_eq!(recovered["oauth_refresh_pending"], false);
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store
+                .credential_ownership(account.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            "ready"
+        );
+        drop(rec_svc.upstream_activity(account.id).await.unwrap());
+
+        // 幂等再次调用：持续监听的 mock 服务端仍保持 hits == 1，证实零上游请求。
+        let already = rec_svc
+            .recover_oauth_refresh_for_mode(
+                account.id,
+                &OAuthRefreshRecoverRequest {
+                    expected_generation: Some(reauth.operation_id.clone()),
+                    recovery_lease: None,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        ok_server.abort();
+        assert_eq!(already["outcome"], "already_ready");
+        assert_eq!(already["refreshed"], false);
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
+
+        // B. 存量崩溃残留 gateway/ready + Pending + 永久失效 invalid_grant 原子停用 + 丢包后二次幂等收口（持续监听下零上游调用）。
+        let (store, settings, service, account, input) = ownership_fixture().await;
+        let attached = attach_gateway_ownership(&service, &account, input).await;
+        assert!(store.begin_tui_oauth_refresh(&account).await.unwrap());
+        let (inv_url, inv_hits, inv_server) = spawn_mock_oauth_server(vec![(
+            400,
+            r#"{"error":"invalid_grant","error_description":"revoked"}"#.to_string(),
+            Duration::ZERO,
+        )])
+        .await;
+        let inv_svc = AccountService::new_with_oauth_token_url(
+            store.clone(),
+            Arc::new(MemoryStore::new()),
+            settings.clone(),
+            inv_url,
+        );
+        let perm = inv_svc
+            .recover_oauth_refresh_for_mode(
+                account.id,
+                &OAuthRefreshRecoverRequest {
+                    expected_generation: Some(attached.operation_id.clone()),
+                    recovery_lease: None,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(perm["outcome"], "permanent_credential_error");
+        assert_eq!(perm["unlocked"], true);
+        assert_eq!(perm["refreshed"], false);
+        assert_eq!(inv_hits.load(Ordering::SeqCst), 1);
+        let disabled = store.get_by_id(account.id).await.unwrap();
+        assert_eq!(disabled.status, AccountStatus::Disabled);
+        assert!(oauth_import_restores_auth(&disabled));
+        assert_eq!(
+            store
+                .credential_ownership(account.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            "ready"
+        );
+        // 丢包后二次幂等收口：持续监听的 mock 服务端仍保持 hits == 1，不因 status=Disabled 报错。
+        let perm_replay = inv_svc
+            .recover_oauth_refresh_for_mode(
+                account.id,
+                &OAuthRefreshRecoverRequest {
+                    expected_generation: Some(attached.operation_id.clone()),
+                    recovery_lease: None,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        inv_server.abort();
+        assert_eq!(perm_replay["outcome"], "permanent_credential_error");
+        assert_eq!(perm_replay["unlocked"], true);
+        assert_eq!(perm_replay["refreshed"], false);
+        assert_eq!(inv_hits.load(Ordering::SeqCst), 1);
+
+        // C. before_send 与 uncertain 均保持 reconcile + 统一写入 pending=1（即使受管 V1）。
+        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let closed_url = format!("http://{}/v1/oauth/token", closed.local_addr().unwrap());
+        drop(closed);
+        let (store, settings, service, account, input) = ownership_fixture().await;
+        let attached = attach_gateway_ownership(&service, &account, input).await;
+        service.begin_owned_refresh(account.id).await.unwrap();
+        let bs_svc = AccountService::new_with_oauth_token_url(
+            store.clone(),
+            Arc::new(MemoryStore::new()),
+            settings.clone(),
+            closed_url,
+        );
+        let before_send = bs_svc
+            .recover_oauth_refresh_for_mode(
+                account.id,
+                &OAuthRefreshRecoverRequest {
+                    expected_generation: Some(attached.operation_id.clone()),
+                    recovery_lease: None,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(before_send["outcome"], "before_send");
+        assert_eq!(before_send["unlocked"], false);
+        assert_eq!(
+            store
+                .credential_ownership(account.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            "reconcile"
+        );
+        assert!(
+            store
+                .tui_oauth_refresh_state(&store.get_by_id(account.id).await.unwrap())
+                .await
+                .unwrap()
+                == TuiOAuthRefreshState::Pending
+        );
+        assert!(bs_svc.upstream_activity(account.id).await.is_err());
+
+        // D. 锁预算断言 + 并发在途刷新期间人工恢复与 reauth/prepare 均立即被拒，新凭据安全落库（P0-1 / P2-2）。
+        assert!(
+            OAUTH_LOCK_TTL >= Duration::from_secs(180),
+            "刷新锁 TTL 必须覆盖完整准备+响应头+正文读取周期"
+        );
+        let (store, settings, service, mut account, input) = ownership_fixture().await;
+        account.request_backend = TUI_V2.into();
+        account.expires_at = Some(Utc::now() - ChronoDuration::minutes(5));
+        store.update(&account).await.unwrap();
+        let attached = attach_gateway_ownership(&service, &account, input).await;
+        let (slow_url, slow_hits, slow_server) = spawn_mock_oauth_server(vec![(
+            200,
+            json!({
+                "access_token": "at-concurrent-single",
+                "refresh_token": "rt-concurrent-single",
+                "expires_in": 3600
+            })
+            .to_string(),
+            Duration::from_millis(250),
+        )])
+        .await;
+        let shared_cache = Arc::new(MemoryStore::new());
+        let concurrent_svc = Arc::new(AccountService::new_with_oauth_token_url(
+            store.clone(),
+            shared_cache,
+            settings.clone(),
+            slow_url,
+        ));
+        let svc_bg = concurrent_svc.clone();
+        let bg = tokio::spawn(async move { svc_bg.resolve_upstream_token(account.id).await });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let busy_err = concurrent_svc
+            .recover_oauth_refresh_for_mode(
+                account.id,
+                &OAuthRefreshRecoverRequest {
+                    expected_generation: Some(attached.operation_id.clone()),
+                    recovery_lease: None,
+                },
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(busy_err, AppError::ServiceUnavailable(_)));
+        // 在途刷新尚未收口时，并发 reauth/prepare 必须被拒，避免提前改代导致新 RT 因 CAS 回滚丢失。
+        let mut racing_reauth = attached.clone();
+        racing_reauth.expected_generation = Some(attached.operation_id.clone());
+        racing_reauth.operation_id = Uuid::new_v4().simple().to_string();
+        racing_reauth.direction = "reauth".into();
+        racing_reauth.action = "prepare".into();
+        racing_reauth.source_refresh_sha256 = None;
+        racing_reauth.lease_owner = Some("login:racing-reauth".into());
+        let reauth_busy = concurrent_svc
+            .credential_handoff(account.id, &racing_reauth)
+            .await
+            .unwrap_err();
+        assert!(matches!(reauth_busy, AppError::ServiceUnavailable(_)));
+        assert_eq!(bg.await.unwrap().unwrap(), "at-concurrent-single");
+        slow_server.abort();
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(store.get_by_id(account.id).await.unwrap().refresh_token, "rt-concurrent-single");
+        assert_eq!(
+            store.credential_ownership(account.id).await.unwrap().unwrap().phase,
+            "ready"
+        );
+
+        // D2. 双击/双标签并发人工恢复：第二个请求不得排队在首个 uncertain 后重复提交 RT（P0-2）。
+        let (store, settings, service, account, input) = ownership_fixture().await;
+        let attached = attach_gateway_ownership(&service, &account, input).await;
+        service.begin_owned_refresh(account.id).await.unwrap();
+        let (dbl_url, dbl_hits, dbl_server) = spawn_mock_oauth_server(vec![(
+            500,
+            r#"{"error":"server_error"}"#.to_string(),
+            Duration::from_millis(250),
+        )])
+        .await;
+        let dbl_svc = Arc::new(AccountService::new_with_oauth_token_url(
+            store.clone(),
+            Arc::new(MemoryStore::new()),
+            settings.clone(),
+            dbl_url,
+        ));
+        let req_input = OAuthRefreshRecoverRequest {
+            expected_generation: Some(attached.operation_id.clone()),
+            recovery_lease: None,
+        };
+        let s1 = dbl_svc.clone();
+        let i1 = req_input.clone();
+        let t1 = tokio::spawn(async move {
+            s1.recover_oauth_refresh_for_mode(account.id, &i1, false).await
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let second_err = dbl_svc
+            .recover_oauth_refresh_for_mode(account.id, &req_input, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(second_err, AppError::ServiceUnavailable(_)));
+        let first_res = t1.await.unwrap().unwrap();
+        dbl_server.abort();
+        assert_eq!(first_res["outcome"], "uncertain");
+        assert_eq!(dbl_hits.load(Ordering::SeqCst), 1);
+
+        // D3. 单事务 CAS 冲突回滚测试：归属在中途被外部篡改时，换票与归属整事务回滚、凭据不变且门禁保持关闭（P2-2）。
+        let (store, settings, service, account, input) = ownership_fixture().await;
+        let attached = attach_gateway_ownership(&service, &account, input).await;
+        let restore = service.begin_owned_refresh(account.id).await.unwrap().unwrap();
+        assert!(store.begin_tui_oauth_refresh(&account).await.unwrap());
+        let mut stale_change = restore;
+        stale_change.expected.as_mut().unwrap().generation = "0".repeat(32);
+        let cas_err = store
+            .update_oauth_tokens_if_current_owned(
+                &account,
+                "at-must-rollback",
+                "rt-must-rollback",
+                Utc::now() + ChronoDuration::hours(1),
+                Some(&stale_change),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(cas_err, AppError::ServiceUnavailable(_)));
+        let after_rollback = store.get_by_id(account.id).await.unwrap();
+        assert_eq!(after_rollback.access_token, account.access_token);
+        assert_eq!(after_rollback.refresh_token, account.refresh_token);
+        assert!(
+            store.tui_oauth_refresh_state(&after_rollback).await.unwrap()
+                == TuiOAuthRefreshState::Pending
+        );
+        assert_eq!(
+            store.credential_ownership(account.id).await.unwrap().unwrap().phase,
+            "reconcile"
+        );
+        assert!(service.upstream_activity(account.id).await.is_err());
+
+        // E. 拒绝矩阵：local 归属、坏 JSON、整体停用、无归属独立账号恢复与门禁归还。
+        let (store, settings, service, account, mut input) = ownership_fixture().await;
+        // detach 到 local/ready 必须拒绝。
+        service.credential_handoff(account.id, &input).await.unwrap();
+        input.action = "commit".into();
+        service.credential_handoff(account.id, &input).await.unwrap();
+        assert!(
+            service
+                .recover_oauth_refresh_for_mode(
+                    account.id,
+                    &OAuthRefreshRecoverRequest {
+                        expected_generation: Some(input.operation_id.clone()),
+                        recovery_lease: None,
+                    },
+                    false,
+                )
+                .await
+                .is_err()
+        );
+        // 损坏 JSON 必须 fail-closed 拒绝。
+        sqlx::query("UPDATE oauth_account_ownerships SET record_json='corrupted' WHERE account_id=$1")
+            .bind(account.id)
+            .execute(&settings.database_pool())
+            .await
+            .unwrap();
+        assert!(
+            service
+                .recover_oauth_refresh_for_mode(
+                    account.id,
+                    &OAuthRefreshRecoverRequest::default(),
+                    false,
+                )
+                .await
+                .is_err()
+        );
+        // 无归属独立账号：pending=1 遇 uncertain 后保留 pending=1 且内存门禁归还。
+        sqlx::query("DELETE FROM oauth_account_ownerships WHERE account_id=$1")
+            .bind(account.id)
+            .execute(&settings.database_pool())
+            .await
+            .unwrap();
+        assert!(store.begin_tui_oauth_refresh(&account).await.unwrap());
+        let (err500_url, _hits, err500_server) = spawn_mock_oauth_server(vec![(
+            500,
+            r#"{"error":"server_error"}"#.to_string(),
+            Duration::ZERO,
+        )])
+        .await;
+        let standalone_svc = AccountService::new_with_oauth_token_url(
+            store.clone(),
+            Arc::new(MemoryStore::new()),
+            settings.clone(),
+            err500_url,
+        );
+        let standalone_uncertain = standalone_svc
+            .recover_oauth_refresh_for_mode(
+                account.id,
+                &OAuthRefreshRecoverRequest::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        err500_server.abort();
+        assert_eq!(standalone_uncertain["outcome"], "uncertain");
+        assert_eq!(standalone_uncertain["oauth_refresh_pending"], true);
+        drop(standalone_svc.upstream_activity(account.id).await.unwrap());
     }
 }

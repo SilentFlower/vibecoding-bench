@@ -66,8 +66,10 @@ POST /api/accounts/{aid}/cc2api/create
 POST /api/accounts/{aid}/cc2api/bind
 DELETE /api/accounts/{aid}/cc2api-binding
 POST /api/environments/{environment_id}/maintenance
+POST /api/gateway-accounts/{gateway_id}/oauth-credentials/recover-refresh
 CredentialOwnership.record_local_authorization(account_id, version=None) -> None
 CredentialOwnership.guard(account, source=None) -> None
+CredentialOwnership.recover_gateway_refresh(account: dict) -> dict
 check_credential_compatibility(root: Path, manifest: dict) -> None
 ```
 
@@ -76,14 +78,14 @@ check_credential_compatibility(root: Path, manifest: dict) -> None
 
 ### 3. Contracts
 
-- 内部接口同时要求管理 Bearer 与 `x-v3-service-token`；能力返回 `{credential_ownership_protocol:1}`。交接响应含 `protocol:1/ownership/receipt`，完整凭据快照只向受信任内部调用方返回。浏览器仅接收无身份秘密的 `owner/phase/message/remote_id/environment_id/direction` 摘要；列表批量读取，不逐账号刷新或扫描 HOME。
+- 内部接口同时要求管理 Bearer 与 `x-v3-service-token`；能力返回 `{credential_ownership_protocol:1}`。交接响应含 `protocol:1/ownership/receipt`，完整凭据快照只向受信任内部调用方返回。浏览器仅接收无身份秘密的 `owner/phase/message/remote_id/environment_id/direction/gateway_refresh_pending` 与网关 `oauth_refresh_pending` 摘要；列表批量读取，非 `gateway/ready` 或待确认刷新在 `v3_summary` 中一律标记 `account_unavailable`。
 - 输入为 `protocol/operation_id/action/direction/identity/expected_generation/source_refresh_sha256/lease_owner/credentials`，拒绝未知字段；action 为 prepare/commit/finish/cancel/status，direction 为 create/attach/return/authorize/detach/reauth/retire。操作和代次为 32 位小写十六进制；identity 固定 deployment_id、environment_id、bench_account_id、device_id、email、account_uuid、organization_uuid，device_id 为 64 位十六进制。凭据为 access_token/refresh_token/expires_at（UTC 毫秒），不保存到待办、回执或证明表。
 - owner 为 gateway/local；phase 为 ready/handoff/reauth/reconcile。仅 gateway/ready 允许网关新上游活动；无所有权记录的普通账号沿用原行为。坏记录只隔离所属账号，不影响整个账号列表或其他账号调度。
 - prepare 先关闭新准入、持久归属并排空最多 8 秒。活动许可必须覆盖实际网络发送至结束，SSE 持有到流释放；模型、count_tokens、Hello/bootstrap、预热、额度、测试、遥测、OAuth/401 共用门禁。作用域允许的原 sticky 账号暂停时返回维护，保留绑定；不跨号绕过。归属拒绝不应触发认证停用，RPM/并发/优先级等普通配置仍可热编辑。
 - detach 在本地空闲、网关排空后取当前权威快照，镜像/解绑并发布完整 HOME，远端提交 local/ready 后完成。return 必须有原本地接管回执、原 ID 与代次；由本地所有者按需刷新后交回当前 HOME，绑定并恢复 AT-only，再 finish 为 gateway/ready。root profile 落后时不能作为当前 HOME 的来源证明。
 - attach 仅在当前 RT 摘要及设备/账号证明一致时认可远端当前凭据；来源不明拒绝。成功本地强制重授权可记录无令牌证明：原环境/设备/身份、RT 摘要及本次登录冻结的 `session.version`；关联时再次按该版本核验当前 HOME 后使用 authorize。独立登录未具备设备来源时允许保存本地账号、清除旧证明；不能据此解除 retired/refresh_pending 或跳过后续关联校验。
-- reauth 保留原绑定及原 `login:` 租约；凭据导入回执 `import_operation_id` 与所有权回执关联，确认实际新授权导入后才允许 finish。回执保存 source_phase，取消返回原阶段，原 reconcile 不能被取消变 ready。普通执行不得冒用登录来源；未完成原操作不能开启另一个交接。
-- 受管刷新发送前落库待确认；确定结果保存且 HOME 收口后才恢复 ready。断线/解析失败/崩溃不重试未经确认的旧 RT。finish 已提交而响应丢失时查同操作回执；若同代已提交后又进入远端 reconcile，确认原绑定完成并保持 `gateway_refresh_pending`，允许明确重授权，仍不放开普通执行。
+- reauth 保留原绑定及原 `login:` 租约；凭据导入回执 `import_operation_id` 与所有权回执关联，确认实际新授权导入后才允许 finish。回执保存 source_phase，取消返回原阶段，原 reconcile 不能被取消变 ready；若 `begin_reauth` 遇网关刷新锁忙 503 未生成回执，`close_reauth` 核对同代后按原操作 ID 幂等补发 `prepare -> cancel` 收口。普通执行不得冒用登录来源；未完成原操作不能开启另一个交接。
+- 受管刷新发送前落库待确认；确定结果单事务保存后才恢复 ready，建连前零字节写出失败（`before-send`）安全释放，写后断流/超时/解析失败/崩溃严禁自动重试旧 RT。`finish` 已提交而响应丢失查同操作回执；静态 `gateway_refresh_pending` 仅可通过显式二次确认入口 `POST /api/gateway-accounts/{gateway_id}/oauth-credentials/recover-refresh` 协调恢复：非阻塞取 `_oauth_owner_lock`，生成内存级一次性 `x-v3-recovery-lease` 供单账号 `v3_transport`/`guard` 放行，仅做纯归属收口（禁止 `resolve_credentials` 与远端 `sync_bound`），活跃 `handoff`/`reauth`/`local`/`retired`/未绑定/坏记录一律拒绝。
 - retire 无需有效 RT：先暂停原网关账号再本地删除，保留原 ID/HOME/历史；本地 retired 继续关闭普通执行，明确且身份核验成功的本地重授权才可恢复。远端明确删除仍须原绑定完整缺失证明，不能将新目标 404 当成成功。
 - 两角色镜像标签 `vibebench.credential-ownership-protocol=1`，联合清单 `credential_ownership_protocol:1`；已有任一所有权记录时，只读兼容检查拒绝旧清单回退。US 沿用现有资源参数、不做生产备份、不重新计算内存；最终同批发布及健康验收由部署流程承接。
 

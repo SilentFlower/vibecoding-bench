@@ -65,6 +65,35 @@ impl AccountStore {
         .transpose()
     }
 
+    /// 读取单账号无身份归属摘要；损坏记录与批量查询保持同构降级，仅隔离该账号不阻断读取。
+    /// @param id 账号 ID。@return 脱敏归属摘要或 `None`。
+    pub async fn credential_ownership_summary(
+        &self,
+        id: i64,
+    ) -> Result<Option<CredentialOwnershipSummary>, AppError> {
+        let row =
+            sqlx::query("SELECT record_json FROM oauth_account_ownerships WHERE account_id=$1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let record: String = row.try_get("record_json")?;
+        Ok(Some(match decode_ownership(&record, id) {
+            Ok(value) => CredentialOwnershipSummary {
+                protocol: value.protocol,
+                owner: value.owner,
+                phase: value.phase,
+            },
+            Err(_) => CredentialOwnershipSummary {
+                protocol: 0,
+                owner: "unknown".into(),
+                phase: "reconcile".into(),
+            },
+        }))
+    }
+
     /// 一次读取受管账号摘要，避免列表和选号逐账号查询。@return 按账号索引的归属。
     pub async fn credential_ownerships(
         &self,

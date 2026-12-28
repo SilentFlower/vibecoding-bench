@@ -6,17 +6,25 @@ use crate::service::version_profile::{
     OAUTH_BETA_TOKEN, claude_cli_user_agent, claude_code_user_agent, normalize_version,
     profile_for_version, tls_profile_for_version,
 };
-use crate::tlsfp::{TlsProfileId, configured_default_tls_profile, get_request_client_for_profile};
+use crate::tlsfp::{
+    TlsProfileId, configured_default_tls_profile, get_background_request_client_for_profile,
+    get_request_client_for_profile,
+};
 use chrono::{DateTime, Utc};
 use reqwest::{Client, Request};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::env;
+use std::time::Duration;
 
 pub(crate) const OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const OAUTH_ERROR_BODY_LIMIT: usize = 4 * 1024;
 const OAUTH_ERROR_CODE_LIMIT: usize = 64;
+/// 独立部署 OAuth 刷新发送与响应正文读取共享的总期限（秒）。
+const OAUTH_REFRESH_STANDALONE_TIMEOUT: Duration = Duration::from_secs(30);
+/// v3 通道拿到上游响应头后读取完整 JSON 正文的最长期限（严格小于 180s 锁周期与 90s 恢复预算）。
+const OAUTH_REFRESH_BODY_TIMEOUT: Duration = Duration::from_secs(15);
 const OAUTH_SCOPES: &[&str] = &[
     "user:profile",
     "user:inference",
@@ -24,6 +32,21 @@ const OAUTH_SCOPES: &[&str] = &[
     "user:mcp_servers",
     "user:file_upload",
 ];
+
+/// OAuth 刷新专用客户端：禁用重定向与空闲连接池、收窄建连超时，杜绝首跳 3xx 后二跳建连失败误判 `is_connect()`。
+/// @param proxy_url 代理。@param profile TLS 标识。@return 客户端或发送前不可用错误。
+fn oauth_refresh_client_for_profile(
+    proxy_url: &str,
+    profile: TlsProfileId,
+) -> Result<reqwest::Client, AppError> {
+    validate_oauth_proxy(
+        proxy_url,
+        &env::var("V3_RUNTIME_URL").unwrap_or_default(),
+        &env::var("V3_DEPLOYMENT_ID").unwrap_or_default(),
+    )?;
+    get_background_request_client_for_profile(proxy_url, profile)
+        .map_err(|_| AppError::ServiceUnavailable("OAuth request client unavailable".into()))
+}
 
 /// 版本探针和默认 OAuth 共用同一代理保护。@param proxy_url 代理。@param profile TLS 标识。@return 客户端或错误。
 fn oauth_request_client_for_profile(
@@ -264,7 +287,17 @@ pub(crate) async fn refresh_oauth_token_at(
     proxy_url: &str,
     token_url: &str,
 ) -> Result<RefreshedOAuthTokens, AppError> {
-    refresh_oauth_token_with_account(refresh_token, proxy_url, token_url, None).await
+    refresh_oauth_token_with_account(
+        refresh_token,
+        proxy_url,
+        token_url,
+        None,
+        Duration::from_secs(120),
+        None,
+        OAUTH_REFRESH_STANDALONE_TIMEOUT,
+        OAUTH_REFRESH_BODY_TIMEOUT,
+    )
+    .await
 }
 
 /// 由原唯一刷新所有者通过账号所属节点发送原RT。
@@ -280,18 +313,53 @@ pub(crate) async fn refresh_account_oauth_token_at(
         &account.proxy_url,
         token_url,
         Some(account),
+        Duration::from_secs(120),
+        None,
+        OAUTH_REFRESH_STANDALONE_TIMEOUT,
+        OAUTH_REFRESH_BODY_TIMEOUT,
     )
     .await
 }
 
+/// 携带人工恢复租约与有界准备超时发送单次 OAuth 刷新，仅用于受控解锁恢复入口。
+///
+/// @param account 锁内最新原账号。
+/// @param token_url OAuth 刷新端点。
+/// @param preparation_timeout v3 环境准备最长等待时间。
+/// @param recovery_lease 可选的 32 位十六进制一次性恢复租约。
+/// @return 新凭据或明确边界错误。
+pub(crate) async fn refresh_account_oauth_token_with_recovery_lease(
+    account: &Account,
+    token_url: &str,
+    preparation_timeout: Duration,
+    recovery_lease: Option<&str>,
+) -> Result<RefreshedOAuthTokens, AppError> {
+    refresh_oauth_token_with_account(
+        &account.refresh_token,
+        &account.proxy_url,
+        token_url,
+        Some(account),
+        preparation_timeout,
+        recovery_lease,
+        OAUTH_REFRESH_STANDALONE_TIMEOUT,
+        OAUTH_REFRESH_BODY_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn refresh_oauth_token_with_account(
     refresh_token: &str,
     proxy_url: &str,
     token_url: &str,
     account: Option<&Account>,
+    preparation_timeout: Duration,
+    recovery_lease: Option<&str>,
+    standalone_timeout: Duration,
+    body_timeout: Duration,
 ) -> Result<RefreshedOAuthTokens, AppError> {
     let profile = configured_default_tls_profile();
-    let client = oauth_request_client_for_profile(proxy_url, profile)?;
+    let client = oauth_refresh_client_for_profile(proxy_url, profile)?;
     let body = serde_json::json!({
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
@@ -304,14 +372,19 @@ async fn refresh_oauth_token_with_account(
         .header("Content-Type", "application/json")
         .json(&body)
         .build()
-        .map_err(|_| AppError::Internal("OAuth 刷新请求构造失败".into()))?;
+        .map_err(|_| AppError::ServiceUnavailable("OAuth 刷新请求构造失败".into()))?;
+    let standalone_deadline = tokio::time::Instant::now() + standalone_timeout;
+    let is_v3_env = !env::var("V3_RUNTIME_URL").unwrap_or_default().is_empty()
+        || !env::var("V3_DEPLOYMENT_ID").unwrap_or_default().is_empty();
     let resp = if let Some(account) = account {
-        runtime_background::execute(
+        runtime_background::execute_with_recovery_lease(
             account,
             client,
             request,
             BackgroundPurpose::OAuthRefresh,
             profile,
+            preparation_timeout,
+            recovery_lease,
         )
         .await
         .map_err(|error| match error {
@@ -322,20 +395,46 @@ async fn refresh_oauth_token_with_account(
             other => other,
         })?
     } else {
-        client.execute(request).await.map_err(|_| {
-            AppError::Internal("oauth refresh request failed: 刷新提交结果未知".into())
-        })?
+        tokio::time::timeout_at(standalone_deadline, client.execute(request))
+            .await
+            .map_err(|_| {
+                AppError::Internal("oauth refresh request failed: 刷新提交结果未知".into())
+            })?
+            .map_err(|err| {
+                // 无重定向客户端下，is_connect() 确保零 HTTP 字节已写出。
+                if err.is_connect() {
+                    AppError::ServiceUnavailable(
+                        "oauth refresh connect failed before submission".into(),
+                    )
+                } else {
+                    AppError::Internal("oauth refresh request failed: 刷新提交结果未知".into())
+                }
+            })?
+    };
+
+    // 独立模式与发送阶段共用同一总截止，v3 模式在拿到响应头后对正文施加有界超时，防止响应体停滞拖垮锁周期。
+    let body_deadline = if account.is_none() || !is_v3_env {
+        standalone_deadline
+    } else {
+        tokio::time::Instant::now() + body_timeout
     };
 
     if resp.status() != 200 {
         let status = resp.status();
-        let body = read_oauth_error_body(resp).await;
+        let body = tokio::time::timeout_at(body_deadline, read_oauth_error_body(resp))
+            .await
+            .map_err(|_| {
+                AppError::Internal(format!(
+                    "oauth refresh error body timeout: status {}",
+                    status.as_u16()
+                ))
+            })?;
         return Err(classify_oauth_refresh_error(status, &body));
     }
 
-    let data: OAuthRefreshResponse = resp
-        .json()
+    let data: OAuthRefreshResponse = tokio::time::timeout_at(body_deadline, resp.json())
         .await
+        .map_err(|_| AppError::Internal("oauth refresh body timeout: 刷新响应结果未知".into()))?
         .map_err(|e| AppError::Internal(format!("oauth refresh parse failed: {}", e)))?;
 
     let expires_in = if data.expires_in > 0 {
@@ -840,5 +939,104 @@ mod tests {
             claude_code_user_agent("")
         );
         assert_eq!(usage_user_agent_for_account(None), claude_code_user_agent(""));
+    }
+
+    #[tokio::test]
+    async fn standalone_refresh_does_not_follow_redirect_to_unreachable_target() {
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{closed_port}/v1/oauth/token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let err = refresh_oauth_token_at(
+            "synthetic-rt",
+            "",
+            &format!("http://127.0.0.1:{origin_port}/v1/oauth/token"),
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+        assert!(
+            matches!(err, AppError::Internal(_)),
+            "首跳 307 绝不能跟随到第二跳建连失败而被误判为 ServiceUnavailable，实际={err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn standalone_refresh_classifies_preconnect_as_service_unavailable() {
+        use std::net::Ipv4Addr;
+        use tokio::net::TcpListener;
+
+        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let err = refresh_oauth_token_at(
+            "synthetic-rt",
+            "",
+            &format!("http://127.0.0.1:{closed_port}/v1/oauth/token"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, AppError::ServiceUnavailable(_)),
+            "未监听端口建连前失败应归类为 ServiceUnavailable，实际={err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_oauth_token_times_out_when_response_body_stalls() {
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req).await;
+                // 立即返回 200 响应头并故意停滞正文，验证响应体读取受同一总期限约束且按 uncertain 收口。
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 128\r\n\r\n{\"access_",
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+
+        let err = refresh_oauth_token_with_account(
+            "synthetic-rt",
+            "",
+            &format!("http://127.0.0.1:{port}/v1/oauth/token"),
+            None,
+            Duration::from_secs(5),
+            None,
+            Duration::from_millis(150),
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        server.abort();
+        assert!(
+            matches!(err, AppError::Internal(_)),
+            "响应正文停滞超时必须保守归类为 Internal (uncertain)，实际={err:?}"
+        );
     }
 }

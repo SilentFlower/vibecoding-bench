@@ -71,6 +71,12 @@ export interface RuntimeEnvironment {
   native_kernel?: EnvironmentKernel | null;
   native_kernels?: Partial<Record<'2.1.293', EnvironmentKernel | null>>;
   native_preparation?: NativePreparationSnapshot | null;
-  credential_ownership?: { phase?: string; direction?: string; message?: string } | null;
+  credential_ownership?: {
+    phase?: string;
+    direction?: string;
+    message?: string;
+    remote_id?: number | null;
+    gateway_refresh_pending?: boolean;
+  } | null;
   physical_features?: { message?: string; observed_at?: number; fields: { key: string; label: string; configured?: string | number | boolean | null; observed?: string | number | boolean | null; status: string }[] };
 }

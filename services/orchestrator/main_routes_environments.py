@@ -20,6 +20,7 @@ from cpu_resources import read_resources as read_cpu_resources
 from cpu_resources import set_resources as set_cpu_resources
 from docker.errors import DockerException
 from docker.errors import NotFound
+from fastapi import Header
 from fastapi import HTTPException
 from fastapi import Query
 from fastapi import Request
@@ -604,12 +605,14 @@ def _transport_install_blocked(account: dict) -> bool:
 
 def v3_transport(account_id: int, wake: bool = True, tui_previous_release: bool = False,
                  tui_oauth_profile: bool = False, prepare_tui: bool = False,
-                 tui_rollback_generation: Annotated[int | None, Query(ge=0)] = None):
+                 tui_rollback_generation: Annotated[int | None, Query(ge=0)] = None,
+                 recovery_lease: Annotated[str | None, Header(alias='x-v3-recovery-lease')] = None):
     """解析唯一绑定账号并返回受限发送实例。
     :param account_id: Gateway 账号。:param wake: 是否唤醒环境。
     :param tui_previous_release: 是否接受原版回执绑定。:param tui_oauth_profile: 是否读取 V2 OAuth 画像。
     :param prepare_tui: 从 V2 保存或准备入口准备当前账号的交互 CLI。
     :param tui_rollback_generation: 仅回切时使用的旧登记代次，零表示历史无代次格式。
+    :param recovery_lease: 仅人工刷新恢复期间有效的一次性内存租约请求头。
     :return: 私有传输绑定、回切核验或空值。
     """
     if not _m().account_runtime:
@@ -639,6 +642,14 @@ def v3_transport(account_id: int, wake: bool = True, tui_previous_release: bool 
         raise HTTPException(409, "账号没有唯一的 v3 环境绑定")
     account = dict(rows[0])
     preparation = {'prepare_tui': True} if prepare_tui else {}
+    # 仅当请求头携带与当前活跃恢复调用匹配的一次性内存租约时，才放行单账号静态对账态传输准备。
+    ownership_source = (
+        _m().credential_ownership.active_refresh_recovery_source(
+            int(account['id']), account.get('cc2api_account_id'), recovery_lease
+        )
+        if _m().credential_ownership and recovery_lease
+        else None
+    )
     try:
         if tui_rollback_generation is None and _m()._transport_install_blocked(account):
             raise HTTPException(503, '账号环境正在安装系统更新')
@@ -648,14 +659,18 @@ def v3_transport(account_id: int, wake: bool = True, tui_previous_release: bool 
                     allow_previous_release=(tui_previous_release and configuration.get('request_backend') == 'tui_v2'))
             else:
                 if _m().credential_ownership:
-                    _m().credential_ownership.guard(account)
+                    _m().credential_ownership.guard(account, ownership_source)
                 binding = _m().cluster_service.prepare_remote(account, _m().account_runtime, _m().cc2api_client, _m()._quota_identity(account),
                                                          **preparation)
         elif not wake:
             placement = (lambda current: _m().cluster_service.admit_local(current, allow_node_drain=True)) if _m().cluster_service else None
-            binding = _m().account_runtime.existing_transport(account, placement_check=placement)
+            binding = _m().account_runtime.existing_transport(
+                account, placement_check=placement, ownership_source=ownership_source
+            )
         else:
-            binding = _m().account_runtime.transport(account, _m().effective_claude_code_version(), **preparation)
+            binding = _m().account_runtime.transport(
+                account, _m().effective_claude_code_version(), ownership_source=ownership_source, **preparation
+            )
         if tui_rollback_generation is not None:
             return _m().cluster_service.tui_rollback_status(account, _m().account_runtime, binding, tui_rollback_generation)
         if binding and configuration.get('request_backend') == 'tui_v2':

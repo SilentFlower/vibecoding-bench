@@ -626,11 +626,51 @@ pub async fn send_direct(
 }
 
 /// 使用已创建的 HTTP/TLS 客户端发送冻结请求。
+///
+/// @param client 已创建的请求客户端。
+/// @param prepared 冻结的请求元信息。
+/// @param body 最终上游请求体。
+/// @return 上游响应；普通转发统一将传输异常映射为未知提交 `BadGateway`。
 pub async fn send_with_client(
     client: &Client,
     prepared: &PreparedRequest,
     body: impl Into<RequestBody>,
 ) -> Result<reqwest::Response, AppError> {
+    build_upstream_request(client, prepared, body)?
+        .send()
+        .await
+        .map_err(|_| AppError::BadGateway("upstream submission status unknown".into()))
+}
+
+/// 使用禁用重定向的后台客户端发送受限后台请求，区分建连前零字节写出失败与写后未知状态。
+///
+/// @param client 禁用重定向与空闲连接池的后台 HTTP/TLS 客户端。
+/// @param prepared 冻结的请求元信息。
+/// @param body 最终上游请求体。
+/// @return 上游响应；仅代理/TCP/TLS 建连阶段失败（`is_connect()`）返回 `ServiceUnavailable`，其余维持 `BadGateway`。
+pub async fn send_background_with_client(
+    client: &Client,
+    prepared: &PreparedRequest,
+    body: impl Into<RequestBody>,
+) -> Result<reqwest::Response, AppError> {
+    build_upstream_request(client, prepared, body)?
+        .send()
+        .await
+        .map_err(|err| {
+            // 在客户端禁用重定向前提下，hyper-util 的 ErrorKind::Connect 位于 try_send_request 写出任何 HTTP 字节之前。
+            if err.is_connect() {
+                AppError::ServiceUnavailable("upstream connect failed before submission".into())
+            } else {
+                AppError::BadGateway("upstream submission status unknown".into())
+            }
+        })
+}
+
+fn build_upstream_request(
+    client: &Client,
+    prepared: &PreparedRequest,
+    body: impl Into<RequestBody>,
+) -> Result<reqwest::RequestBuilder, AppError> {
     let method = Method::from_bytes(prepared.method.as_bytes())
         .map_err(|_| AppError::BadRequest("invalid upstream method".into()))?;
     let mut request = client.request(method, &prepared.target_url);
@@ -653,11 +693,7 @@ pub async fn send_with_client(
             request = request.header(name, value);
         }
     }
-    request
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| AppError::BadGateway("upstream submission status unknown".into()))
+    Ok(request.body(body))
 }
 
 /// 解析私有头中的 V2 就绪截止时间。
@@ -1173,5 +1209,70 @@ mod tests {
             HeaderValue::from_static("!!!not-base64!!!"),
         );
         assert_eq!(decode_agy_client_cwd(&headers), None);
+    }
+
+    #[tokio::test]
+    async fn send_background_distinguishes_preconnect_from_post_write_disconnect() {
+        use std::net::Ipv4Addr;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let client = crate::tlsfp::get_background_request_client_for_profile(
+            "",
+            TlsProfileId::ClaudeCode293,
+        )
+        .unwrap();
+
+        // 1. 建连阶段未监听端口 -> 必须归类为可安全释放的 ServiceUnavailable (before-send)。
+        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let preconnect_req = PreparedRequest {
+            account_id: 1,
+            environment_id: "a".repeat(32),
+            generation: 1,
+            request_id: Uuid::new_v4().to_string(),
+            deadline_unix_ms: now_ms() + 10_000,
+            method: "POST".into(),
+            target_url: format!("http://127.0.0.1:{closed_port}/v1/oauth/token"),
+            headers: vec![("content-type".into(), "application/json".into())],
+            preserve_header_casing: false,
+            tls_profile: TlsProfileId::ClaudeCode293,
+        };
+        let preconnect_err =
+            send_background_with_client(&client, &preconnect_req, b"{}".to_vec())
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(preconnect_err, AppError::ServiceUnavailable(_)),
+            "未监听端口建连失败必须返回 ServiceUnavailable，实际={preconnect_err:?}"
+        );
+
+        // 2. 服务端读完请求字节后直接断连（写后断流） -> 必须保守归类为 BadGateway (uncertain)。
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "服务端必须实际收到请求字节后再断连");
+            drop(stream);
+        });
+        let post_write_req = PreparedRequest {
+            target_url: format!("http://127.0.0.1:{port}/v1/oauth/token"),
+            ..preconnect_req
+        };
+        let post_write_err = send_background_with_client(
+            &client,
+            &post_write_req,
+            br#"{"grant_type":"refresh_token"}"#.to_vec(),
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+        assert!(
+            matches!(post_write_err, AppError::BadGateway(_)),
+            "写后断连必须保守返回 BadGateway，实际={post_write_err:?}"
+        );
     }
 }
