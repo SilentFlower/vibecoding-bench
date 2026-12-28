@@ -20,25 +20,26 @@ AccountRuntime.read_cli_identity(row: dict, version: str) -> dict
 AccountRuntime.identity_import(account: dict, version: str) -> dict
 source = cli:/v1/messages:metadata.user_id.device_id
        | cli:2.1.293:config.userID
+       | cli:2.1.354:config.userID
 CLI payload: device_id, environment_id, source, canonical_env, canonical_prompt,
              canonical_process（可选，实测格式见下方独立动作契约）
 ```
 
 ### 3. Contracts
 
-- 官方 2.1.293 经无外网实际请求验证：`metadata.user_id.device_id` 等于 `.claude.json.userID`，与独立 `machineID` 区分。只有该精确版本开放本地来源；新版本须另做隔离验证，不根据同名字段猜测。
+- 官方 2.1.293 与 2.1.354 经实证确认：`metadata.user_id.device_id` 等于 `.claude.json.userID`，与独立 `machineID` 区分。仅对已验证精确版本开放本地来源；其他新版本须另做隔离验证，不根据同名字段猜测。
 - 固定 HOME 的 userID 必须为 64 位小写 hex，账号 UUID 必须非空且与管理 profile 一致。不能生成新设备、只按邮箱匹配或回退 Linux machine-id。已完成登录无需额外模型任务或完整抓包。
 - 外部既有 profile 迁入新固定环境时，`identity_import` 只 ensure 并读取身份，不替代登录对 HOME 的初始化。只允许对本次新建、未绑定且无任务历史的环境在空闲停止后创建缺失的 `home/.claude.json` 与 `home/.claude/.credentials.json`，保留原 userID/UUID；已有内容不匹配时拒绝覆盖。随后仍经正式创建/关联校验，绑定后三份运行快照只保留 AT。不能为让校验通过而生成新设备或削弱冲突检查。
 - 已有 `runtime/identity.json` 的 JSON、来源、冲突标记、设备格式及账号归属均须校验；已验证版本的本地设备与旧观察不同仍阻止同步，不能覆盖证据。未知版本只接受已有正式请求观察。
 - 同步按 owner → profile → environment 锁序读取；环境 GET 尝试非阻塞取得同序锁，维护时返回待核对状态，不创建／唤醒环境、不生成证据文件。身份状态必须反映实际校验，不只检查文件存在。
-- cc2api 仍要求内部服务证明及合法环境；本地来源必须与 canonical_env.version 和 version_base 均为 2.1.293 精确匹配。已有设备不自动替换。
+- cc2api 仍要求内部服务证明及合法环境；本地来源必须与 `canonical_env.version` 和 `version_base` 同为 `2.1.293` 或同为 `2.1.354` 精确匹配。已有设备不自动替换。
 - 已绑定重授权成功返回 `credentials_synced:true` 与原绑定 ID；未绑定 v3 保存返回 `credentials_synced:false, cc2api_account_id:null`。浏览器授权完成不代表保存成功，首次绑定仍须显式同步。
 
 ### 4. Validation & Error Matrix
 
 | 条件 | 结果 |
 |---|---|
-| 2.1.293 登录产物齐全，无任务／无 Recorder 文件 | 可导出原设备并同步 |
+| 2.1.293 / 2.1.354 登录产物齐全，无任务／无 Recorder 文件 | 可导出原设备并同步 |
 | 只有管理 profile、固定 HOME 登录文件缺失 | 409；新建空环境按迁移前置初始化，已有环境拒绝盲目覆盖 |
 | userID 缺失／类型错误／非 64 位小写 hex，或 UUID 不符 | 409，准确错误，不替代身份 |
 | 历史观察损坏、未知来源、冲突或账号不符 | 409，保留原观察 |

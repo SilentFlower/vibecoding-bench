@@ -145,14 +145,19 @@ class RemoteCredentialRefreshTests(unittest.TestCase):
         def read(container,payload,operation):
             """生成明确原归属的受信资料响应。:return: 当前节点资料。"""
             field='material' if operation=='credential-material' else 'identity'
+            source_version=payload.get('version') if payload.get('version') in ('2.1.293','2.1.354') else '2.1.293'
             value=material if field=='material' else {'device_id':'a'*64,'account_uuid':'node-uuid',
-                'environment_id':payload['environment_id'],'source':'cli:2.1.293:config.userID'}
+                'environment_id':payload['environment_id'],'source':f'cli:{source_version}:config.userID'}
             return {'protocol':1,'node_key':payload['node_key'],'credentials':{'protocol':1,**payload,field:value}}
         self.peer.execution_environment=Mock(side_effect=read)
         self.assertEqual(material,self.coordinator.read_material(self.account))
         identity=self.coordinator.read_identity(self.account,'2.1.293')
         self.assertEqual('a'*64,identity['device_id'])
         self.assertEqual('2.1.293',self.peer.execution_environment.call_args.args[1]['version'])
+        identity_354=self.coordinator.read_identity(self.account,'2.1.354')
+        self.assertEqual('a'*64,identity_354['device_id'])
+        self.assertEqual('cli:2.1.354:config.userID',identity_354['source'])
+        self.assertEqual('2.1.354',self.peer.execution_environment.call_args.args[1]['version'])
         self.assertEqual({},self.coordinator.observations)
         with self.assertRaisesRegex(ValueError,'版本来源'):
             self.coordinator.read_identity(self.account,'2.1.303')

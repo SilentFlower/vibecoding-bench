@@ -71,7 +71,10 @@ from system_profile import (MAX_CPUINFO_BYTES, generate_computer_profile, genera
 
 NETWORK_INSPECTION_MODES = {"passthrough", "quota", "capture"}
 V3_DEFAULT_TIMEZONE = "America/Los_Angeles"
-CLI_CONFIG_IDENTITY_SOURCES = {"2.1.293": "cli:2.1.293:config.userID"}
+CLI_CONFIG_IDENTITY_SOURCES = {
+    "2.1.293": "cli:2.1.293:config.userID",
+    "2.1.354": "cli:2.1.354:config.userID",
+}
 CLI_REQUEST_IDENTITY_SOURCE = "cli:/v1/messages:metadata.user_id.device_id"
 
 

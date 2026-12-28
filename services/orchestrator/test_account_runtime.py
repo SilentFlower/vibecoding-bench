@@ -1147,8 +1147,11 @@ class AccountRuntimeTests(unittest.TestCase):
         self.assertEqual("d" * 64, self.runtime.read_cli_identity(row, "2.1.293")["device_id"])
 
     def test_unverified_cli_version_requires_real_request_evidence(self) -> None:
-        """未知版本不能猜测 userID 映射，但保留已有正式请求观察的兼容。@return None。"""
+        """已验证版本（2.1.293/2.1.354）可直接读取 userID，未知版本须依赖正式请求观察。@return None。"""
         row, _, _ = self._identity_configuration()
+        identity_354 = self.runtime.read_cli_identity(row, "2.1.354")
+        self.assertEqual("d" * 64, identity_354["device_id"])
+        self.assertEqual("cli:2.1.354:config.userID", identity_354["source"])
         with self.assertRaisesRegex(ValueError, "版本.*尚未验证"):
             self.runtime.read_cli_identity(row, "9.9.9")
         observed = {"device_id": "f" * 64, "account_uuid": "synthetic-account",

@@ -969,9 +969,15 @@ impl CliIdentityImport {
     /// @return 来源与版本相符时为 true；未知映射保持拒绝。
     fn has_confirmed_source(&self) -> bool {
         self.source == "cli:/v1/messages:metadata.user_id.device_id"
-            || (self.source == "cli:2.1.293:config.userID"
-                && self.canonical_env.version == "2.1.293"
-                && self.canonical_env.version_base == "2.1.293")
+            || matches!(
+                (
+                    self.source.as_str(),
+                    self.canonical_env.version.as_str(),
+                    self.canonical_env.version_base.as_str(),
+                ),
+                ("cli:2.1.293:config.userID", "2.1.293", "2.1.293")
+                    | ("cli:2.1.354:config.userID", "2.1.354", "2.1.354")
+            )
     }
 }
 
@@ -5848,6 +5854,16 @@ mod tests {
             canonical_process: None,
         };
         assert!(identity.has_confirmed_source());
+        identity.source = "cli:2.1.354:config.userID".into();
+        identity.canonical_env.version = "2.1.354".into();
+        identity.canonical_env.version_base = "2.1.354".into();
+        assert!(identity.has_confirmed_source());
+        identity.canonical_env.version = "2.1.293".into();
+        assert!(!identity.has_confirmed_source());
+        identity.canonical_env.version = "2.1.354".into();
+        identity.canonical_env.version_base = "2.1.293".into();
+        assert!(!identity.has_confirmed_source());
+        identity.source = "cli:2.1.293:config.userID".into();
         identity.canonical_env.version = "2.1.294".into();
         assert!(!identity.has_confirmed_source());
         identity.canonical_env.version = "2.1.293".into();

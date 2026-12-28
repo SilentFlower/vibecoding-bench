@@ -90,7 +90,7 @@ AccountService::create_cli_account(&mut Account) -> Result<(), AppError>
 ### 3. Contracts
 
 - 仅在既有管理 Bearer 与有效 `x-v3-service-token` 校验后导入；普通管理密码不能代替内部服务证明。
-- 原 `cli:/v1/messages:metadata.user_id.device_id` 来源继续支持。新增 `cli:2.1.293:config.userID` 仅接受 canonical_env.version / version_base 同为 `2.1.293`，依据独立官方 CLI 禁网请求实证，不开放任意版本或配置字段。
+- 原 `cli:/v1/messages:metadata.user_id.device_id` 来源继续支持。`cli:2.1.293:config.userID` 与 `cli:2.1.354:config.userID` 仅分别接受 `canonical_env.version` / `version_base` 同为 `2.1.293` 或 `2.1.354` 的精确匹配，依据已验证官方 CLI 映射，不开放任意版本或配置字段。
 - 服务层继续校验设备 ID、Linux 运行环境和 prompt 环境并直接保存已确认身份，不随机生成替代设备；已有账号通过绑定流程检查，不能借首次导入覆盖旧设备。
 
 ### 4. Validation & Error Matrix
@@ -103,7 +103,7 @@ AccountService::create_cli_account(&mut Account) -> Result<(), AppError>
 
 ### 5. Scenarios and Examples
 
-- 正常：bench 读取 2.1.293 固定 HOME 的有效 userID，并以准确来源创建账号；保持同一设备。
+- 正常：bench 读取 2.1.293 / 2.1.354 固定 HOME 的有效 userID，并以准确来源创建账号；保持同一设备。
 - 基础：旧正式请求观察仍走原来源，未验证版本不得假称已验证本地映射。
 - 错误用法：只放开 source 字符串而不绑定版本。正确处理：白名单来源与 version / version_base 同时匹配，并保留内部鉴权及服务层校验。
 
