@@ -709,7 +709,7 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
                 images[role]['tui_kernel'] = paired_kernel
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     with manifest_path.open("x") as output:
-        json.dump({"schema": 3, "bridge_protocol": 1, "credential_ownership_protocol": 1, "system_update_protocol": 1, "layout_version": 2, "default_cli_version": "2.1.293",
+        json.dump({"schema": 3, "bridge_protocol": 1, "credential_ownership_protocol": 1, "system_update_protocol": 1, "layout_version": 2, "default_cli_version": "2.1.354",
             "release": release, "parent_revision": parent, "gateway_revision": gateway,
             "dirty_worktree": dirty, "source_content_sha256": source_hash, "native_runtime": native_runtime, "agy_auth": agy_auth,
             **({'agy_native_161_candidate': candidate_161} if candidate_161 else {}), "images": images}, output, indent=2)

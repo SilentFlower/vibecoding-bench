@@ -3543,7 +3543,7 @@ class AccountRuntime:
         :param flows: 当前续聊证据目录
         :return: 当前执行 token 的兼容二元组
         """
-        version = run.get("claude_code_version") or os.environ.get("CLAUDE_CODE_VERSION", "2.1.293")
+        version = run.get("claude_code_version") or os.environ.get("CLAUDE_CODE_VERSION", "2.1.354")
         with self._cli_setup(account, context["QUOTA_SOURCE"], version) as (row, container, job):
             try:
                 self.sync_credentials(row, account)

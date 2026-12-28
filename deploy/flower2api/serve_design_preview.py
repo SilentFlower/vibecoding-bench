@@ -42,7 +42,7 @@ class PreviewWorkspaceFixture(CaptureFixture):
             version=account.get('claude_code_version')
             return await self.respond(route,{'account_id':account['id'],
                 'display_name':account.get('display_name') or account['name'],
-                'claude_code_version':version,'effective_claude_code_version':version or '2.1.293',
+                'claude_code_version':version,'effective_claude_code_version':version or '2.1.354',
                 'claude_code_version_source':'account' if version else 'global',
                 'projects_capture_enabled':bool(account.get('projects_capture_enabled')),
                 'warmup_capture_enabled':bool(account.get('warmup_capture_enabled'))})

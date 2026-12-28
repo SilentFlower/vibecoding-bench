@@ -21,7 +21,7 @@ triggers: [worker, sidecar, proxychains, 完成判定, managed oauth, Auto默认
 ## 2. Worker 完成判定、凭据同步与卡死恢复
 
 - **范围**：修改 `images/worker/entrypoint.sh` 任务模式时适用。退出码语义：`0 -> success`、`124 -> timeout`、`42 -> auth_failed`、其余非 0 `-> failed`；`/workspace/.bench-status.json` 仅允许将非成功/非停止状态细分为 `auth_failed`。
-- **核心环境变量**：`TASK_PROMPT`、`RUN_ID`、`TIMEOUT_SEC`（默认 1800）、`TIMEOUT_WRAPUP_SEC`（默认 600，0 关）、`OAUTH_CREDENTIAL_SYNC_INTERVAL_SEC`（默认 15，0 关）、`OAUTH_401_PROFILE_WAIT_SEC`（默认 90，0 不等）、`CLAUDE_API_STALL_WATCHDOG_SEC`（默认 400，0 关）、`CLAUDE_API_STALL_MAX_RECOVERIES`（默认 1，0 不恢复）、`CLAUDE_BUSY_INTERRUPT_GRACE_SEC`（默认 8）、`CLAUDE_API_STALL_RECOVERY_PROMPT`、`COMPLETION_IDLE_SEC`（默认 10）、`CLAUDE_CODE_VERSION`（默认 `2.1.293`，版本不符时容器内安装）。
+- **核心环境变量**：`TASK_PROMPT`、`RUN_ID`、`TIMEOUT_SEC`（默认 1800）、`TIMEOUT_WRAPUP_SEC`（默认 600，0 关）、`OAUTH_CREDENTIAL_SYNC_INTERVAL_SEC`（默认 15，0 关）、`OAUTH_401_PROFILE_WAIT_SEC`（默认 90，0 不等）、`CLAUDE_API_STALL_WATCHDOG_SEC`（默认 400，0 关）、`CLAUDE_API_STALL_MAX_RECOVERIES`（默认 1，0 不恢复）、`CLAUDE_BUSY_INTERRUPT_GRACE_SEC`（默认 8）、`CLAUDE_API_STALL_RECOVERY_PROMPT`、`COMPLETION_IDLE_SEC`（默认 10）、`CLAUDE_CODE_VERSION`（默认 `2.1.354`，版本不符时容器内安装）。
 - **完成判定契约**：
   - `TASK_PROMPT` 必须原样注入，禁止拼接完成 sentinel 或额外总结要求。
   - Stop hook 仅记录“停过一轮”的观测信号，禁止写 `/tmp/claude-done` 或直接 `exit 0`；最终成功变量仅在 worker 进程内维护。

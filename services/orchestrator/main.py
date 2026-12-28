@@ -301,9 +301,9 @@ WORKER_HOME = "/home/node"
 WORKER_UID = 1000
 WORKER_GID = 1000
 CLAUDE_CODE_VERSION = _normalize_claude_code_version(
-    os.environ.get("CLAUDE_CODE_VERSION") or "2.1.293",
+    os.environ.get("CLAUDE_CODE_VERSION") or "2.1.354",
     "CLAUDE_CODE_VERSION",
-) or "2.1.293"
+) or "2.1.354"
 CLAUDE_CODE_EFFORT_LEVEL = _normalize_claude_effort_level(
     os.environ.get("CLAUDE_CODE_EFFORT_LEVEL") or "max",
     "CLAUDE_CODE_EFFORT_LEVEL",

@@ -31,7 +31,7 @@ const TOKEN_URL = 'https://platform.claude.com/v1/oauth/token';
 const CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
 const credentialsPath = path.join(os.homedir(), '.claude', '.credentials.json');
 const refreshBufferMs = Number(process.env.OAUTH_REFRESH_BUFFER_SEC || '600') * 1000;
-const claudeCodeVersion = process.env.CLAUDE_CODE_VERSION || '2.1.293';
+const claudeCodeVersion = process.env.CLAUDE_CODE_VERSION || '2.1.354';
 const boundedExecution = Boolean(process.env.V3_OAUTH_REFRESH_NOT_AFTER);
 let submitted = false;
 

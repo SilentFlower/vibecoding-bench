@@ -180,7 +180,7 @@ python3 deploy/flower2api/verify_forwarding.py --manifest /absolute/path/v3-veri
 
 测试替身成功只证明隔离业务链路。生产发送器经账号代理完成非模型 HTTPS 往返、真实 Anthropic 模型推理是另外两项验收；受限账号不能用来证明成功推理。
 
-默认 CLI 版本为 `2.1.293`；显式 `V3_CLI_VERSION`、页面版本覆盖及已有 Run 的冻结版本继续按原优先级生效。
+默认 CLI 版本为 `2.1.354`；显式 `V3_CLI_VERSION`、页面版本覆盖及已有 Run 的冻结版本继续按原优先级生效。
 
 官方 Claude Code CLI 的遥测和错误上报默认关闭，配置 `V3_CLI_TELEMETRY=off|on`，空值按 `off` 处理。`off` 为受控 CLI 设置和执行环境写入 `DISABLE_TELEMETRY=1`、`DISABLE_ERROR_REPORTING=1`；`on` 移除这两个关闭键，恢复官方默认许可。任务、养号、项目及交互 CLI 在下次启动时应用策略。CLI 自动更新继续由平台单独关闭。原生发送栈的遥测设置沿其自身配置。
 

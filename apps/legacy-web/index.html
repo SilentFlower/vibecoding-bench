@@ -175,8 +175,9 @@
 
       <form id="claude-code-version-form" class="form runtime-model-panel"><label class="field"><span class="lbl">Claude Code 版本</span>
 
-            <input name="claude_code_version" list="claude-code-version-options" placeholder="例如 2.1.293 或 2.1.280">
+            <input name="claude_code_version" list="claude-code-version-options" placeholder="例如 2.1.354 或 2.1.293">
             <datalist id="claude-code-version-options">
+              <option value="2.1.354"></option>
               <option value="2.1.293"></option>
               <option value="2.1.280"></option>
               <option value="2.1.260"></option>
@@ -308,7 +309,7 @@
       <form id="cli-settings-form" class="dialog-body work-dialog-content">
         <div id="cli-settings-node"></div>
         <label class="field" id="cli-settings-name">名称<input name="display_name" maxlength="128" required /></label>
-        <div class="work-form-grid"><label class="field">Claude Code 版本<input name="claude_code_version" type="text" maxlength="64" pattern="[0-9]+[.][0-9]+[.][0-9]+([+\-][A-Za-z0-9._\-]+)?" placeholder="留空继承全局，例如 2.1.303" /><small class="upgrade-help">支持精确版本及版本后缀，留空沿用全局配置。</small></label></div>
+        <div class="work-form-grid"><label class="field">Claude Code 版本<input name="claude_code_version" type="text" maxlength="64" pattern="[0-9]+[.][0-9]+[.][0-9]+([+\-][A-Za-z0-9._\-]+)?" placeholder="留空继承全局，例如 2.1.354" /><small class="upgrade-help">支持精确版本及版本后缀，留空沿用全局配置。</small></label></div>
         <p class="hint hidden" id="cli-settings-effective" role="status"></p>
         <div id="cli-settings-account-links"><p class="work-note">网关账号创建、关联和解绑请使用账号卡片上的独立操作。</p><div class="work-account-links"><button type="button" id="cli-settings-gateway">网关配置 <svg class="runtime-icon" aria-hidden="true"><use href="approved-icons.svg#i-arrow"></use></svg></button><button type="button" id="cli-settings-environment">运行时段与环境 <svg class="runtime-icon" aria-hidden="true"><use href="approved-icons.svg#i-arrow"></use></svg></button><button type="button" id="cli-settings-quota">养号 / 额度设置 <svg class="runtime-icon" aria-hidden="true"><use href="approved-icons.svg#i-arrow"></use></svg></button></div></div>
         <details class="work-advanced-maintenance" id="cli-settings-maintenance"><summary>高级维护</summary><p class="work-note">需要核对运行环境的进程观测时，可手动更新关联账号的进程指标。</p><button type="button" class="btn btn-sm" id="cli-settings-process"><svg class="runtime-icon" aria-hidden="true"><use href="approved-icons.svg#i-refresh"></use></svg>更新进程指标</button></details>

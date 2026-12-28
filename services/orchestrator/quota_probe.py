@@ -21,7 +21,7 @@ const path = require('path');
 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const credentialsPath = path.join(os.homedir(), '.claude', '.credentials.json');
-const claudeCodeVersion = process.env.CLAUDE_CODE_VERSION || '2.1.293';
+const claudeCodeVersion = process.env.CLAUDE_CODE_VERSION || '2.1.354';
 
 function emit(value) {
   process.stdout.write(`${JSON.stringify(value)}\n`);
