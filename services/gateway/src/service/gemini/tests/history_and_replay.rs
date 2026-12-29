@@ -1689,6 +1689,7 @@ fn first_output_deadline_starts_after_preparation_wait() {
     // 模拟节点维护同步耗时 87 秒后才进入上游派发，长流总预算 1800 秒。
     let attempt_started = started + Duration::from_secs(87);
     let long_send_deadline = started + Duration::from_secs(1800);
+    // 主对话流与 /compact 压缩流在长思考阶段放宽至 240s 对齐非流式与工具续轮预算，其余轻量辅助类型保持 120s。
     assert_eq!(
         agy_first_output_deadline(
             attempt_started,
@@ -1698,9 +1699,8 @@ fn first_output_deadline_starts_after_preparation_wait() {
             true,
             MessagesAuxiliary::None,
         ),
-        Some(attempt_started + AGY_TUI_FIRST_OUTPUT_TIMEOUT)
+        Some(attempt_started + AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT)
     );
-    // /compact 压缩流在长思考阶段放宽至 240s 对齐非流式压缩预算，其余辅助类型保持 120s。
     assert_eq!(
         agy_first_output_deadline(
             attempt_started,
@@ -1723,7 +1723,18 @@ fn first_output_deadline_starts_after_preparation_wait() {
         ),
         Some(attempt_started + AGY_TUI_FIRST_OUTPUT_TIMEOUT)
     );
-    // 即便准备等待超过 120 秒（仍在 240 秒总准备预算内），真正派发时仍给足 120 秒首字预算。
+    assert_eq!(
+        agy_first_output_deadline(
+            attempt_started,
+            long_send_deadline,
+            true,
+            false,
+            true,
+            MessagesAuxiliary::Suggestion,
+        ),
+        Some(attempt_started + AGY_TUI_FIRST_OUTPUT_TIMEOUT)
+    );
+    // 即便准备等待超过 120 秒（仍在 240 秒总准备预算内），真正派发时主对话仍给足 240 秒首字预算。
     let slow_attempt_started = started + Duration::from_secs(130);
     let request_deadline = started + Duration::from_secs(AGY_REQUEST_SECONDS as u64);
     assert!(request_deadline.min(long_send_deadline) > slow_attempt_started);
@@ -1736,7 +1747,7 @@ fn first_output_deadline_starts_after_preparation_wait() {
             true,
             MessagesAuxiliary::None,
         ),
-        Some(slow_attempt_started + AGY_TUI_FIRST_OUTPUT_TIMEOUT)
+        Some(slow_attempt_started + AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT)
     );
     // 非长流总生成截止更短时，首字截止（含 /compact）不超过总生成截止。
     let short_send_deadline = attempt_started + Duration::from_secs(40);

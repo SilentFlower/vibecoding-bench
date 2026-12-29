@@ -2192,7 +2192,7 @@ pub(super) fn response_ready(frame: &Value, protocol: ResponseProtocol) -> bool 
 /// @param streaming 是否为流式响应。
 /// @param search 是否为独立联网搜索。
 /// @param is_agy_tui 是否使用 AGY V2 后端。
-/// @param auxiliary Messages 辅助请求类型；`/compact` 压缩流放宽至 240s 对齐非流式预算。
+/// @param auxiliary Messages 辅助请求类型；主对话与 `/compact` 压缩流放宽至 240s，其余轻量辅助请求保持 120s。
 /// @return 需要首帧超时保护时的单调截止，否则返回 `None`。
 pub(super) fn agy_first_output_deadline(
     attempt_started: Instant,
@@ -2202,8 +2202,12 @@ pub(super) fn agy_first_output_deadline(
     is_agy_tui: bool,
     auxiliary: MessagesAuxiliary,
 ) -> Option<Instant> {
-    let timeout = if auxiliary == MessagesAuxiliary::Compaction {
-        // 大上下文/带图 /compact 在流式思考阶段常超过 120s，放宽至 240s 对齐非流式压缩预算，避免无谓重算。
+    let timeout = if matches!(
+        auxiliary,
+        MessagesAuxiliary::None | MessagesAuxiliary::Compaction
+    ) {
+        // AGY TUI 思考阶段不向网关透出可见内容，高思考档位主对话与大上下文 /compact 首输出常超过 120s；
+        // 放宽至 240s 对齐工具续轮与非流式预算，避免误杀已进入推理步的首轮并触发防重 409。
         AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT
     } else {
         AGY_TUI_FIRST_OUTPUT_TIMEOUT
