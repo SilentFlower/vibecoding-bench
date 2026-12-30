@@ -3367,12 +3367,14 @@ class HostDeployment:
         # 宿主更新器作为中央门禁目录唯一写入者，登记跨版本远端节点预热/滚动放行范围，供编排与网关只读核验。
         remote_nodes = {}
         node_by_id = {}
+        prior_nodes = (previous or {}).get('remote_nodes', {})
         for node in operation['before'].get('nodes', []):
             prepared = node.get('preparation') or {}
             prev_control = prepared.get('current_release') or prepared.get('release')
             prev_account = (
                 prepared.get('account_release')
                 or db_node_account_releases.get(node.get('id'))
+                or (original['account']['release'] if prev_control == original['control']['release'] else None)
                 or prev_control
             )
             node_key = node.get('node_key')
@@ -3460,6 +3462,18 @@ class HostDeployment:
                                     'roles': {},
                                     'origin': {},
                                 }
+            # 连续切流时，同节点上尚未更换的账号可能比控制容器早多个版本。
+            # 仅补全缺少实测来源的环境，代次变化即失去旧授权。
+            for node_key, current in remote_nodes.items():
+                prior = prior_nodes.get(node_key)
+                if not prior or any(current[k] != prior.get(k) for k in ('node_key', 'node_id', 'revision')):
+                    continue
+                for env_id, entry in current['environments'].items():
+                    old = prior['environments'].get(env_id)
+                    if (not entry['origin'] and not entry['roles'] and old and old.get('release_id')
+                            and all(entry[k] == old.get(k) for k in
+                                    ('kind', 'account_id', 'gateway_account_id', 'generation'))):
+                        entry['release_id'] = old['release_id']
             record['remote_nodes'] = remote_nodes
         atomic_json(rollout_path(self.gate, record['control_release']), record)
         return accounts

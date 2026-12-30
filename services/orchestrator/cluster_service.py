@@ -1015,12 +1015,20 @@ class ClusterService:
         :return: 不含秘密的旧绑定坐标。
         """
         current = self.store.assignment(account['id'])
-        if (current['phase'] != 'ready' or not current['enabled']
-                or not stopped and binding.get('release_id') != configured_release(runtime)):
+        if current['phase'] != 'ready' or not current['enabled']:
             return []
         environment = binding['environment_id']
         generation = binding['generation']
         gateway_id = account['cc2api_account_id']
+        if not stopped and binding.get('release_id') != configured_release(runtime):
+            # 连续切流时已滚完的账号仍可能在上一批次，必须命中宿主的精确环境授权。
+            if current['kind'] != 'ssh':
+                return []
+            entry = remote_node_environment_rollout(runtime, current['node_key'], environment)
+            if (not entry or entry.get('kind') != 'claude' or entry.get('account_id') != account['id']
+                    or entry.get('gateway_account_id') != gateway_id or entry.get('generation') != generation
+                    or not entry.get('release_id') or entry['release_id'] != binding.get('release_id')):
+                return []
         result = []
 
         def add(node, revision, previous, release, install=False):
@@ -1212,7 +1220,11 @@ class ClusterService:
         def source_binding(job):
             fence = _tui_upgrade_source(job, account, assignment, environment, digest)
             previous = fence.get('generation') if fence else None
-            release = job.get('old_account_release')
+            origin = job.get('carried_origins', {}).get(environment)
+            release = origin['release'] if origin else job.get('old_account_release')
+            if origin and (origin['generation'] != previous or origin['revision'] != assignment['revision']
+                    or origin['account_id'] != account['id'] or origin['gateway_account_id'] != account['cc2api_account_id']):
+                return None
             if type(previous) is not int or not 0 < previous <= generation or not isinstance(release, str) or not release:
                 return None
             scope = (job.get('tui_install_environments') or {}).get(environment)
@@ -1226,7 +1238,30 @@ class ClusterService:
                 == (account['cc2api_account_id'], environment, job.get('target_account_release')))
             return previous, release, target_generation if install else None
 
-        previous = source_binding(journal)
+        # 仅换控制组件时，健康账号没有新隔离回执。沿真实交接链读取最后一次账号换版凭据。
+        proof_job = journal
+        visited = set()
+        while proof_job.get('carry_only') and environment not in proof_job.get('carried_origins', {}):
+            prior = proof_job.get('previous_rolling')
+            if not prior or not re.fullmatch('[a-f0-9]{32}', prior) or prior in visited:
+                return []
+            visited.add(prior)
+            try:
+                parent = strict_json(safe_read(directory / (prior + '.json'), _NODE_MAINTENANCE_LIMIT, private=True),
+                    _NODE_MAINTENANCE_LIMIT)
+            except (OSError, ValueError):
+                return []
+            if (parent.get('job_id') != prior or parent.get('superseded_by') != proof_job.get('job_id')
+                    or parent.get('phase') != 'rolling' or not parent.get('rolling_mode')
+                    or parent.get('target_release') != proof_job.get('old_release')
+                    or parent.get('target_account_release') != journal.get('target_account_release')
+                    or parent.get('config_sha256') != digest or parent.get('node_key') != assignment['node_key']
+                    or parent.get('leases') or f"claude:{account['id']}" in parent.get('account_failures', {})):
+                return []
+            proof_job = parent
+        if visited and str(account['id']) not in proof_job.get('restored_accounts', ()):
+            return []
+        previous = source_binding(proof_job)
         if previous is None:
             return []
         phase = journal.get('phase')
@@ -1234,8 +1269,8 @@ class ClusterService:
             install = previous[2] == generation
             result = [(previous[0], previous[1], install)]
         elif (phase in ('restoring', 'rolling') and not journal.get('platform_operation')
-                and journal.get('target_account_release') == configured_release(runtime)
-                and (phase != 'rolling' or str(account['id']) in (journal.get('restored_accounts') or ()))
+                and journal.get('target_account_release') == binding.get('release_id')
+                and (phase != 'rolling' or str(account['id']) in (proof_job.get('restored_accounts') or ()))
                 and self.node_account_admitted(
                     node,
                     kind='claude',
@@ -1261,11 +1296,16 @@ class ClusterService:
 
         candidates = []
         for path in directory.glob('*.json'):
-            if not re.fullmatch(r'[a-f0-9]{32}\.json', path.name):
+            if not re.fullmatch(r'[a-f0-9]{32}\.json', path.name) or path.stem in visited:
                 continue
             try:
                 archive = strict_json(safe_read(path, _NODE_MAINTENANCE_LIMIT, private=True), _NODE_MAINTENANCE_LIMIT)
-                if archive.get('phase') != 'completed':
+                # 整批被接管时，只有实际恢复且已归还租约的账号可延续前驱链。
+                key = str(account['id'])
+                if archive.get('phase') != 'completed' and not (
+                        archive.get('phase') == 'rolling' and archive.get('rolling_mode') is True
+                        and archive.get('superseded_by') and key in archive.get('restored_accounts', ())
+                        and key not in archive.get('leases', {}) and f'claude:{key}' not in archive.get('account_failures', {})):
                     continue
                 predecessor = source_binding(archive)
                 target = archive.get('target_account_release')
@@ -1857,6 +1897,8 @@ class ClusterService:
                         'current_release': ((previous.get('current_release') or previous.get('release')) if in_restoring
                             else (previous.get('release') or previous.get('current_release'))),
                         'original_preparation': original}
+                    if in_restoring and previous.get('account_release'):
+                        pending['account_release'] = previous['account_release']
                     # 仅在首次停机前预检复制原运行发行；重入部分恢复作业时绝不回写旧 release 覆盖新运行发行。
                     if not in_restoring and original.get('state') == 'prepared':
                         for key in ('release', 'account_release', 'account_image_id', 'account_reference'):
@@ -1994,10 +2036,13 @@ class ClusterService:
                             next_state[key] = original[key]
             elif isinstance(error, NodeAccountRestorePartialError):
                 next_state['phase'] = 'restoring_partial'
-                next_state['current_release'] = target_release
+                next_state['current_release'] = previous.get('current_release') or target_release
                 next_state['failed_accounts'] = error.failed_accounts[:64]
                 next_state['restored_accounts_count'] = error.restored_count
                 next_state['total_accounts_count'] = error.total_count
+            elif isinstance(error, NodeImagePreparationError) and previous.get('phase') == 'prefetching':
+                # 拉取镜像出错时节点仍在原批次，保留宿主已授权且未被单号隔离的账号接单。
+                next_state['phase'] = 'prefetching'
             self.store.save_preparation(node_id, revision, next_state)
         finally:
             UPDATE_GATE.release_reserved(activity)

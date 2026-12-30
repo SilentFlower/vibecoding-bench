@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -24,6 +24,8 @@ from cluster_synchronization import NodeSynchronization, NodeSynchronizationWait
 from cluster_transport import NodeTransport, NodeTransports, extract_binding_capabilities
 from database_migrations import apply_migrations
 from runtime_files import atomic_json
+from tui_kernel_catalog import ABI
+from tui_kernel_update import KERNEL_LABEL
 from system_update_rollout import (
     REMOTE_NODE_COMPLETED_PATH,
     build_node_rollout_record,
@@ -449,6 +451,25 @@ class RemoteRollingUpgradeTests(unittest.TestCase):
                     self.assertIsNotNone(cc_env)
                     self.assertEqual(prev_account, agy_env['release_id'])
                     self.assertEqual(prev_account, cc_env['release_id'])
+
+                # 同节点只有 CC 已换版，AGY 仍在原代次。新批次应精确继承 AGY 的授权。
+                next_rel = 'ci-51539450075-1'
+                node_snapshot['preparation'] = {'phase': 'waiting', 'current_release': target_rel}
+                operation['original'] = selected
+                with closing(db_factory()) as db:
+                    with db:
+                        db.execute("UPDATE account_environments SET generation=generation+1 WHERE account_id=11")
+                        prep = db.execute('SELECT preparation_json FROM cluster_nodes WHERE id=4').fetchone()[0]
+                        db.execute('UPDATE cluster_nodes SET preparation_json=? WHERE id=4',
+                            (json.dumps(node_snapshot['preparation']),))
+                host.stage_local_rollout(operation, {'selection': {
+                    'control': {'release': next_rel}, 'account': {'release': next_rel}}})
+                next_entry = json.loads(rollout_path(gate_dir, next_rel).read_text())['remote_nodes'][self.node_key]
+                self.assertEqual(prev_account, next_entry['environments'][self.env_agy]['release_id'])
+                self.assertEqual(target_rel, next_entry['environments'][self.env_cc]['release_id'])
+                with closing(db_factory()) as db:
+                    with db:
+                        db.execute('UPDATE cluster_nodes SET preparation_json=? WHERE id=4', (prep,))
 
     def test_cross_version_prewarm_admission_and_switching_control_binding_reuse(self) -> None:
         """预热与 switching_control 阶段跨版本 CC/AGY 均零 503 放行，并直接复用运行中隧道不调 node-control。"""
@@ -1207,7 +1228,8 @@ class RemoteRollingUpgradeTests(unittest.TestCase):
         fake_node = SimpleNamespace(
             private=self.tmp / f'node-priv-{suffix}',
             _command=lambda cmd, data=b'', timeout=10, maximum_output=1024: '{}',
-            agent_health=lambda _n: {'protocol': 1, 'node_key': node_key, 'release': self.old_rel, 'state': 'ready'},
+            agent_health=lambda _n: {'protocol': 1, 'deployment': self.deployment, 'node_key': node_key,
+                                     'release': self.old_rel, 'state': 'ready'},
             agy_environment=Mock(return_value={'phase': 'fenced', 'operation_id': 'op'}),
         )
         fake_node.private.mkdir(parents=True)
@@ -1219,6 +1241,244 @@ class RemoteRollingUpgradeTests(unittest.TestCase):
         sync._prepare_tui_kernel = Mock()
         sync._apply_tui_kernel = Mock()
         return node_id, row, svc, sync, remote, fake_node, ctrl_name, net_name
+
+    def test_handoff_kernel_preserves_last_active_image_across_control_only_release(self) -> None:
+        """连续接管时保留真实回退来源，同镜像重入沿用原内核操作。@return 无。"""
+        _, row, _, sync, remote, node, _, _ = self._build_sync_fixture('e')
+        del sync._prepare_tui_kernel
+        sync._node_tui_kernel = Mock()
+        identity = {'abi': ABI, 'manifest_sha256': 'c' * 64, 'sha256': 'd' * 64, 'size': 1024}
+        ref = f'acct:{self.old_rel}'
+        intermediate = remote.add_image(ref, 'sha256:' + 'b' * 64, {
+            'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': self.old_rel,
+            KERNEL_LABEL: json.dumps(identity), 'vibebench.tui-kernel-abi': ABI})
+        pending = {'image': intermediate.id, 'request': {'operation': '1' * 32, 'kernel': identity,
+            'original_image': 'sha256:' + 'a' * 64, 'target_image': intermediate.id}}
+        job = {'job_id': '2' * 32, 'old_account_release': self.old_rel, 'old_account_reference': ref,
+               'pending_kernel': pending}
+        for _ in range(2):
+            sync._prepare_tui_kernel(node, remote, row, job, intermediate.attrs)
+            self.assertEqual(pending['request'], job['tui_kernel']['request'])
+        job.pop('tui_kernel')
+        target = {**intermediate.attrs, 'Id': 'sha256:' + 'e' * 64}
+        sync._prepare_tui_kernel(node, remote, row, job, target)
+        self.assertEqual('2' * 32, job['tui_kernel']['request']['operation'])
+        self.assertEqual(target['Id'], job['tui_kernel']['request']['target_image'])
+        self.assertEqual(pending['request']['original_image'], job['tui_kernel']['request']['original_image'])
+        self.assertEqual(['verify'] * 3, [c.args[-1] for c in sync._node_tui_kernel.call_args_list])
+
+    def test_rolling_handoff_keeps_busy_sender_and_prior_recovery_separate(self) -> None:
+        """模拟跨两版热换控制组件，检查原隔离、忙碌兄弟、回退和同账号镜像重入。@return 无。"""
+        node_id, row, svc, sync, remote, node, name, net = self._build_sync_fixture('b')
+        svc.private_root = node.private.parent
+        node.private = svc.private_root / row['node_key']
+        journal = node.private / 'maintenance/current.json'
+        journal.parent.mkdir(parents=True, mode=0o700)
+        svc.synchronization = sync
+        control = remote.containers.get(name)
+        old = 'ci-90-1'
+        old_id = '5' * 32
+        ref = f'acct:{self.old_rel}'
+        image = remote.add_image(ref, 'sha256:' + 'a' * 64, {})
+        new_ctrl = remote.add_image('new-ctrl', 'sha256:' + 'c' * 64, {'vibebench.remote-node-rolling': '1'})
+        env = {'environment_id': self.env_agy, 'generation': 57, 'state': 'ready'}
+        for column, role in [('container_id', 'account'), ('network_container_id', 'account-network'),
+                             ('sender_container_id', 'account-sender')]:
+            env[column] = role + '-27'
+            remote.add_container(_FakeContainer(env[column], env[column], 'sha256:' + 'b' * 64,
+                {**control.labels, 'vibebench.environment': self.env_agy, 'vibebench.role': role,
+                 'vibebench.release': old}, network=net))
+        pending = {'account_id': 27, 'assignment_revision': 2, 'environment': env}
+        sibling = {'account_id': 29, 'assignment_revision': 3,
+                   'environment': {'environment_id': '9' * 32, 'generation': 26, 'state': 'ready'}}
+        retired = {'account_id': 31, 'assignment_revision': 2,
+                   'environment': {**env, 'environment_id': '1' * 32}}
+        rebuilt = {'account_id': 32, 'assignment_revision': 2,
+                   'environment': {**env, 'environment_id': '2' * 32}}
+        fresh = {**rebuilt['environment'], 'generation': 58}
+        for column, role in [('container_id', 'account'), ('network_container_id', 'account-network'),
+                             ('sender_container_id', 'account-sender')]:
+            fresh[column] = role + '-32'
+            remote.add_container(_FakeContainer(fresh[column], fresh[column], image.id,
+                {**control.labels, 'vibebench.environment': fresh['environment_id'], 'vibebench.role': role}, network=net))
+        with closing(self._db()) as db, db:
+            for item in (pending, retired, {**rebuilt, 'environment': fresh}):
+                account_id = item['account_id']
+                source = item['environment']
+                db.execute("INSERT INTO account_environments(environment_id,name,fingerprint_json,generation,state,"
+                    "container_id,network_container_id,sender_container_id) VALUES(?,?,'{}',?,?,?,?,?)",
+                    (source['environment_id'], f'agy:{account_id}', source['generation'],
+                     'stopped' if account_id == 31 else 'ready',
+                     *(None if account_id == 31 else source[column] for column in
+                       ('container_id', 'network_container_id', 'sender_container_id'))))
+                db.execute("INSERT INTO platform_api_environments(platform,gateway_account_id,environment_id) "
+                    "VALUES('antigravity',?,?)", (account_id, source['environment_id']))
+                db.execute("INSERT OR REPLACE INTO agy_node_assignments(account_id,node_id,revision,phase) "
+                    "VALUES(?,?,2,'ready')", (account_id, node_id))
+        self.assertTrue(svc.store.retire_agy_assignment({'account_id': 31, 'node_id': node_id, 'revision': 2,
+            'generation': 57, 'environment_id': retired['environment']['environment_id']}))
+        cc = {'account': {'id': 11, 'assignment_revision': 1, 'cc2api_account_id': 12},
+              'environment': {'environment_id': self.env_cc, 'generation': 8, 'state': 'ready'}}
+        job = {'node_id': node_id, 'node_key': row['node_key'], 'revision': 1, 'job_id': old_id,
+               'config_sha256': hashlib.sha256(row['config_json'].encode()).hexdigest(),
+               'journal': str(journal), 'phase': 'rolling', 'rolling_mode': True, 'rebuild_needed': True,
+               'target_release': self.old_rel, 'target_account_release': self.old_rel,
+               'old_account_release': old, 'old_account_reference': f'acct:{old}',
+               'control_result': {'container_id': control.id, 'release': self.old_rel, 'account_release': self.old_rel},
+               'agy_accounts': [pending, sibling, rebuilt, retired], 'agy_restored': ['29'], 'accounts': [cc],
+               'fences': {'11': {'operation_id': old_id}}, 'agy_fences': {},
+               'account_failures': {'agy:27': {'code': 'waiting'}, 'agy:31': {'code': 'waiting'},
+                                    'agy:32': {'code': 'waiting'}}, 'tui_install': {'operation_id': 'old'}}
+        atomic_json(journal, job)
+        sync._rows = lambda *args, **kwargs: [cc]
+        sync._fence_marker = Mock(return_value=None)
+        sync._account_busy_for_rolling = lambda account: account == 27
+        sync._lease = Mock(return_value=nullcontext(lambda: None))
+        sync._agy_lease = lambda *args: nullcontext(lambda: None)
+        restored = []
+
+        def restore(_node, _name, current, *, only_account_keys, **kwargs):
+            key, = only_account_keys
+            restored.append((current['target_release'], key))
+            current.setdefault('restored_accounts' if key == '11' else 'agy_restored', []).append(key)
+
+        sync._restore_accounts = sync._restore_agy_accounts = restore
+        node.agy_environment = lambda _, scope, verb: {'phase': 'fenced', 'operation_id': scope['operation_id']}
+        records = []
+        node._command = lambda cmd, **kw: records.append(json.loads(kw['data'])) if 'data' in kw else None
+        installer = SimpleNamespace(release=self.new_rel, account_release=self.old_rel,
+            prefetch_images=lambda *a, **k: (self.old_rel, new_ctrl, image),
+            prepare=Mock(side_effect=ValueError('合成控制切换失败')))
+        with patch('cluster_synchronization.notify_remote_node_completed') as notify:
+            for mismatch in ({'revision': 2}, {'platform_operation': 'foreign'}, {'config_sha256': '0' * 64},
+                             {'control_result': {**job['control_result'], 'container_id': 'foreign'}}):
+                with self.subTest(mismatch=mismatch):
+                    atomic_json(journal, {**job, **mismatch})
+                    with self.assertRaisesRegex(ValueError, '原节点维护目标或配置已变化'):
+                        sync.install(installer, node_id, 1)
+                    self.assertEqual({**job, **mismatch}, json.loads(journal.read_text()))
+                    self.assertEqual([], restored)
+                    installer.prepare.assert_not_called()
+            atomic_json(journal, job)
+            # 控制组件尚未切换时，源角色被替换或代次变化必须保留原任务。
+            with patch.object(sync, '_agy_rows', return_value=[
+                    {**pending, 'environment': {**env, 'generation': 58}}, sibling]):
+                with self.assertRaisesRegex(NodeSynchronizationWait, '归属、代次'):
+                    sync.install(installer, node_id, 1)
+                self.assertEqual(old_id, json.loads(journal.read_text())['job_id'])
+                installer.prepare.assert_not_called()
+            with self.assertRaises(NodeSynchronizationWait):
+                sync.install(installer, node_id, 1)
+            self.assertEqual(old_id, json.loads(journal.read_text())['job_id'])
+            self.assertEqual([(self.old_rel, '11')], restored)
+            self.assertFalse(sync._lease.call_args.kwargs['allow_install_scope'])
+            self.assertEqual('running', control.status)
+            notify.assert_not_called()
+
+            def switch(*args, **kwargs):
+                remote.add_container(_FakeContainer('new', name, new_ctrl.id,
+                    {**control.labels, 'vibebench.release': self.new_rel}, network=net))
+                return {'state': 'prepared', 'release': self.new_rel, 'account_release': self.old_rel,
+                        'container_id': 'new'}
+
+            installer.prepare = switch
+            with self.assertRaises(NodeSynchronizationWait):
+                sync.install(installer, node_id, 1)
+            active = json.loads(journal.read_text())
+            self.assertEqual('rolling', active['phase'])
+            self.assertEqual(self.new_rel, active['target_release'])
+            self.assertEqual('waiting', active['account_failures']['agy:27']['code'])
+            self.assertEqual(f'acct:{old}', records[-1]['environments'][self.env_agy]['origin']['reference'])
+            self.assertEqual({self.env_agy}, set(active['carried_origins']))
+            self.assertEqual(58, records[-1]['environments'][fresh['environment_id']]['generation'])
+            self.assertEqual(ref, records[-1]['environments'][fresh['environment_id']]['origin']['reference'])
+            self.assertNotIn(retired['environment']['environment_id'], records[-1]['environments'])
+            self.assertIn('31', json.loads((journal.parent / (old_id + '.json')).read_text())['agy_cleared'])
+            self.assertEqual(0, remote.containers.get(env['sender_container_id']).stopped)
+            self.assertEqual([(self.old_rel, '11')], restored)
+            self.assertTrue(svc.node_account_admitted(svc.store.get(node_id), kind='agy', account_id=29,
+                environment_id=sibling['environment']['environment_id'], target_release=self.new_rel))
+            sync._apply_tui_kernel.assert_not_called()
+            sync._account_busy_for_rolling = lambda _: False
+            result = sync.install(installer, node_id, 1)
+            self.assertEqual(self.new_rel, result['current_release'])
+            self.assertEqual([(self.old_rel, '11'), (self.new_rel, '27')], restored)
+            self.assertEqual('completed', json.loads(journal.read_text())['phase'])
+            sync._apply_tui_kernel.assert_called_once()
+            self.assertEqual([self.old_rel, self.new_rel], [c.args[-1] for c in notify.call_args_list])
+
+    def test_stopped_handoff_preserves_stop_and_clears_only_retained_old_roles(self) -> None:
+        """等待期间管理员停止和重建账号，跨批完成交接后两者都保持停机。@return 无。"""
+        node_id, row, _, sync, remote, node, name, net = self._build_sync_fixture('f')
+        control = remote.containers.get(name)
+        image = remote.add_image(f'acct:{self.old_rel}', 'sha256:' + 'a' * 64, {})
+        new_ctrl = remote.add_image('ctrl', 'sha256:' + 'b' * 64, {'vibebench.remote-node-rolling': '1'})
+        old_roles = {'container_id': 'cli', 'network_container_id': 'net', 'sender_container_id': 'sender'}
+        pending = []
+        with closing(self._db()) as db, db:
+            for aid in (27, 29):
+                eid = f'{aid:032x}'
+                env = {'environment_id': eid, 'generation': 5, 'state': 'ready',
+                       **{k: f'{v}-{aid}' for k, v in old_roles.items()}}
+                pending.append({'account_id': aid, 'assignment_revision': 2, 'environment': env})
+                db.execute("INSERT INTO account_environments(environment_id,name,fingerprint_json,generation,state,"
+                    "container_id,network_container_id,sender_container_id,isolation_version) "
+                    "VALUES(?,?,'{}',5,'stopped',?,?,?,2)", (eid, f'agy:{aid}',
+                     *(env[k] if aid == 27 else None for k in old_roles)))
+                db.execute("INSERT INTO platform_api_environments(platform,gateway_account_id,environment_id) "
+                    "VALUES('antigravity',?,?)", (aid, eid))
+                db.execute("INSERT OR REPLACE INTO agy_node_assignments(account_id,node_id,revision,phase) "
+                    "VALUES(?,?,2,'ready')", (aid, node_id))
+        for cid, role in [('cli-27', 'account'), ('net-27', 'account-network'), ('sender-27', 'account-sender')]:
+            remote.add_container(_FakeContainer(cid, cid, 'old-image', {**control.labels, 'vibebench.role': role,
+                'vibebench.environment': pending[0]['environment']['environment_id'], 'vibebench.release': 'ci-90-1'},
+                status='exited', network=net))
+        journal = node.private / 'maintenance/current.json'
+        journal.parent.mkdir(mode=0o700)
+        atomic_json(journal, {'node_id': node_id, 'node_key': row['node_key'], 'revision': 1, 'job_id': '7' * 32,
+            'config_sha256': hashlib.sha256(row['config_json'].encode()).hexdigest(), 'journal': str(journal),
+            'phase': 'rolling', 'rolling_mode': True, 'rebuild_needed': True, 'old_account_release': 'ci-90-1',
+            'old_account_reference': 'acct:ci-90-1', 'target_release': self.old_rel, 'target_account_release': self.old_rel,
+            'control_result': {'container_id': control.id, 'release': self.old_rel, 'account_release': self.old_rel},
+            'accounts': [], 'agy_accounts': pending, 'agy_fences': {}, 'fences': {}})
+        sync._fence_marker = Mock(return_value=None)
+        sync._account_busy_for_rolling = lambda _: False
+        sync._agy_lease = lambda *args: nullcontext(lambda: None)
+        cleared = []
+        records = []
+        node._command = lambda cmd, **kw: records.append(json.loads(kw['data'])) if 'data' in kw else None
+
+        def handle(_name, scope, verb):
+            if verb == 'agy-fence':
+                return {'phase': 'fenced', 'operation_id': scope['operation_id']}
+            if verb == 'agy-restore-source':
+                return {}
+            self.assertEqual(('agy-control', 'rebuild'), (verb, scope['action']))
+            cleared.append(scope['account_id'])
+            return {'environment': {'environment_id': scope['environment_id'], 'generation': 5, 'account_id': None,
+                'gateway_account_id': 27, 'platform': 'antigravity', 'name': 'agy:27', 'fingerprint_json': '{}',
+                'state': 'stopped', 'isolation_version': 2, **dict.fromkeys(old_roles)}}
+
+        def switch(*args, **kwargs):
+            remote.add_container(_FakeContainer('new', name, new_ctrl.id,
+                {**control.labels, 'vibebench.release': self.new_rel}, network=net, env=control.attrs['Config']['Env']))
+            return {'state': 'prepared', 'release': self.new_rel, 'account_release': self.old_rel, 'container_id': 'new'}
+
+        node.agy_environment = handle
+        installer = SimpleNamespace(release=self.new_rel, account_release=self.old_rel, prepare=switch,
+            prefetch_images=lambda *args, **kwargs: (self.old_rel, new_ctrl, image))
+        with patch('cluster_synchronization.notify_remote_node_completed'):
+            remote.containers.get('sender-27').start()
+            with self.assertRaisesRegex(NodeSynchronizationWait, '停止回执'):
+                sync.install(installer, node_id, 1)
+            remote.containers.get('sender-27').stop()
+            self.assertEqual('ready', sync.install(installer, node_id, 1)['phase'])
+        self.assertEqual([27], cleared)
+        self.assertEqual({}, records[-1]['environments'])
+        self.assertEqual(['27', '29'], json.loads(journal.read_text())['agy_cleared'])
+        with closing(self._db()) as db:
+            self.assertEqual(2, db.execute("SELECT count(*) FROM account_environments WHERE state='stopped' "
+                "AND sender_container_id IS NULL").fetchone()[0])
 
     def test_stage_remote_node_rollout_uses_real_docker_role_labels_and_passes_identity_check(self) -> None:
         """P1-02 回归：直接调用 `_stage_remote_node_rollout` 枚举真实 `account`/`account-network`/`account-sender` 标签，
@@ -1715,6 +1975,33 @@ class RemoteRollingUpgradeTests(unittest.TestCase):
             proofs_wait = svc.tui_transport_predecessors(
                 acct_wait, runtime, {'environment_id': env_wait, 'generation': 9, 'release_id': self.new_rel}
             )
+            # 该账号在更早一批次中已经恢复，另一账号等待导致任务被下一批接管。
+            older = 'ci-80-1'
+            archived = {**journal, 'job_id': 'a' * 32, 'superseded_by': 'b' * 32,
+                        'old_account_release': older, 'target_account_release': self.old_rel,
+                        'fences': {'1': {**journal['fences']['1'], 'generation': 7}}}
+            archive_path = node_private / 'maintenance' / (archived['job_id'] + '.json')
+            atomic_json(archive_path, archived)
+            binding = {'environment_id': env_done, 'generation': 9, 'release_id': self.new_rel}
+            chain = svc.tui_transport_predecessors(acct_done, runtime, binding)
+            self.assertEqual([(8, self.old_rel), (7, older)], [(p['generation'], p['release_id']) for p in chain])
+            atomic_json(archive_path, {**archived, 'leases': {'1': {'owner': 'held'}}})
+            self.assertEqual(proofs_done, svc.tui_transport_predecessors(acct_done, runtime, binding))
+            # 同一账号若直接越过了中间版本，前驱发行以原三角色来源为准。
+            origin = {'account_id': 1, 'gateway_account_id': 101, 'generation': 8, 'revision': 4, 'release': older}
+            atomic_json(node_private / 'maintenance/current.json', {**journal, 'carried_origins': {env_done: origin}})
+            chain = svc.tui_transport_predecessors(acct_done, runtime, binding)
+            self.assertEqual([(8, older)], [(p['generation'], p['release_id']) for p in chain])
+            # 只接管其他账号时，本账号没有新的隔离动作，仍须核对旧作业的前驱回执。
+            atomic_json(archive_path, {**journal, 'job_id': 'a' * 32, 'superseded_by': 'b' * 32,
+                                       'target_release': self.old_rel})
+            inherited = {**journal, 'job_id': 'b' * 32, 'previous_rolling': 'a' * 32, 'carry_only': True,
+                         'old_release': self.old_rel, 'carried_origins': {env_wait: {}},
+                         'restored_accounts': [], 'fences': {}}
+            atomic_json(node_private / 'maintenance/current.json', inherited)
+            self.assertEqual(proofs_done, svc.tui_transport_predecessors(acct_done, runtime, binding))
+            atomic_json(node_private / 'maintenance/current.json', {**inherited, 'job_id': 'c' * 32})
+            self.assertEqual([], svc.tui_transport_predecessors(acct_done, runtime, binding))
         self.assertEqual(1, len(proofs_done), '已滚完且已归还租约的 CC 账号必须产出前驱证明')
         self.assertEqual((101, 8, self.old_rel), (proofs_done[0]['account_id'], proofs_done[0]['generation'], proofs_done[0]['release_id']))
         self.assertEqual([], proofs_wait, '尚未滚完的兄弟 CC 账号不得提前产出前驱证明')

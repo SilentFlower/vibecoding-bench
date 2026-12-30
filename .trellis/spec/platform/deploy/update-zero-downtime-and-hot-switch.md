@@ -23,7 +23,7 @@ triggers: [蓝绿升级, 无感升级, 热切核, 远端滚动, v3-ingress, send
 
 ## 2. AGY V2 双监督器热切核
 
-- `account-sender` 的 `AgyPool` 允许 `active` 与最多 2 个 `draining` 监督器并存；`GET /internal/status` 声明 `agy_hot_switch_protocol: 1` 并汇总全部存活监督器指标。
+- `AgyPool` 允许当前监督器与最多 2 个排空监督器并存。`GET /internal/status` 声明 `agy_hot_switch_protocol: 1` 并汇总存活监督器指标。单个监督器失联的请求登记只能凭该监督器有序返回的完整空闲证明回收，要求接收端全部关闭、准入代次及槽位稳定。聚合状态和等待时长都不能替代证明。释放占用后，缺失的请求终态仍为未知。
 - `POST /internal/agy/reload` 必须完成目标监督器 `supervisor_ready` 握手后才确认切换，禁止仅靠写入 `sender.json` 宣告成功。
 - 握手失败回滚必须 CAS 还原 `sender.json` 并确认原控制器保持加载；回滚失败严禁静默吞错。`agy_kernel.catalog()` 区分明确停机（`sender_running=False`）与状态探测失败（`sender_running=None`）；`agy_kernel_selection.py` 所有收口分支共用 `_kernel_confirmed()` 校验实际 `loaded_kernel`，避免残留 `sender.json` 在下轮重入时误删待切记录。
 
@@ -32,7 +32,8 @@ triggers: [蓝绿升级, 无感升级, 热切核, 远端滚动, v3-ingress, send
 - **中央门禁唯一写入权**：`gate/` 对编排与网关只读挂载；宿主更新器在 `stage_local_rollout` 登记 `remote_nodes[node_key]`，远端节点全部收口后由编排经 `updater.sock` 的 `POST /internal/v3/system-updates/remote-node-completed` 交由宿主原子移除。
 - **节点侧标准 rollout**：热换 `node-control` 前由同步器按反转后的 `ROLE_LABELS` 枚举真实三角色并写入标准 `account-rollout-{release}.json`，直接复用 `account_update_identity` 核验。
 - **热换顺序与隔离**：`allow_api_streams=True` 仅豁免 API 在途流，仍严格拦截活跃 CLI/项目作业（`NodeExecutions`）、凭据交接与迁移；新 `node-control` 就绪并刷新运行中 `account-network` 的 `v3-network-guard` 后，**先持久化 `phase='rolling'` 再移除旧容器**，重入时先核对存活新容器避免误删唯一健康控制实例；热换失败仅在旧控制健康与防火墙恢复全部确认后才登记 `rolled_back`。
-- **单账号滚动与日志完整性**：逐号恢复始终传递完整 `job` 并通过 `only_account_keys` 限定单号范围，禁止用裁剪副本覆盖 `current.json`；单号 `waiting` / `restoring_partial` 不得阻断同节点健康兄弟账号准入。
+- **单账号滚动与日志完整性**。逐号恢复始终传递完整 `job` 并通过 `only_account_keys` 限定单号范围，禁止用裁剪副本覆盖 `current.json`。单号 `waiting` 或 `restoring_partial` 不得阻断同节点健康账号准入。
+- **跨版本接管**。节点已换控制组件且处于 `rolling` 时，原任务继续处理已持租或隔离的账号。新任务只接管未隔离且归属、代次及实际角色核对一致的账号。跨批授权按环境继承真实镜像来源，代次变化后重新核对。旧日志保留到新任务写入切换意图，控制回退成功后恢复旧任务。待激活内核保留上次生效的镜像来源，全部旧发送器退出后才激活。工具回填只沿已恢复且租约已归还的账号记录核对前驱。
 - **网关租约避让**：CC/AGY 选号在有健康备选时主动避让持有排他滚动租约的账号；`AccountQueue::acquire_api` 等槽期同步监听滚动租约 0ms 返回 `QueueWaitError::Draining`（不中断续轮），驱动上层 0ms 改选。
 
 ## 4. 控制面零停机蓝绿切流与底座刷新

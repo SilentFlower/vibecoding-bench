@@ -22,7 +22,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{Mutex, MutexGuard, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use sender_protocol::error::AppError;
@@ -558,11 +558,69 @@ impl AgyPool {
                     let Some(pool) = pool.upgrade() else {
                         break;
                     };
+                    pool.reconcile_detached_jobs().await;
                     pool.reap_draining_controllers().await;
                     pool.reap_idle_supervisor(SUPERVISOR_RSS_BUDGET).await;
                 }
             });
         });
+    }
+
+    /// 用同一监督器的有序状态回执核销已失联的登记。@return 无。
+    async fn reconcile_detached_jobs(&self) {
+        let (controllers, epoch, current) = {
+            let state = self.state.lock().await;
+            (state.all_controllers(), state.epoch, state.controller.clone())
+        };
+        for controller in controllers {
+            // 写入中断时无法确定监督器是否收到了完整指令。调用方断开本身也不能排除工具等待。
+            if controller.closed.load(Ordering::Acquire)
+                || controller.ledger.lock().await.active.is_empty()
+                || controller.requests.lock().await.values().any(|s| !s.sender.is_closed())
+            {
+                continue;
+            }
+            let Ok(event) = controller
+                .query(json!({"schema_version":1,"type":"status"}))
+                .await
+            else {
+                continue;
+            };
+            let status = &event["status"];
+            if event["type"] != "status"
+                || status["retirable"] != true
+                || ["active", "jobs", "controls", "workers", "allocated_workers", "idle_workers", "tool_waiting"]
+                    .iter()
+                    .any(|key| status[*key].as_u64() != Some(0))
+            {
+                continue;
+            }
+            let Ok(_capacity) = self.capacity_lock.try_lock() else {
+                continue;
+            };
+            let state = self.state.lock().await;
+            // 每次准入（含回填和切回）都在池锁内推进 epoch，复核到清账之间保持相同锁序。
+            let same_slot = if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &controller)) {
+                state.controller.as_ref().is_some_and(|c| Arc::ptr_eq(c, &controller))
+            } else {
+                state.draining.iter().any(|c| Arc::ptr_eq(c, &controller))
+            };
+            if !same_slot || state.epoch != epoch || controller.closed.load(Ordering::Acquire) {
+                continue;
+            }
+            let mut requests = controller.requests.lock().await;
+            if requests.values().any(|s| !s.sender.is_closed()) {
+                continue;
+            }
+            let mut ledger = controller.ledger.lock().await;
+            if !ledger.active.is_empty() {
+                // 物理空闲仅允许解除占用。缺少终态的请求继续返回未知，保留已经核验的终态缓存。
+                warn!(count = ledger.active.len(), "AGY 监督器确认空闲，回收已失联的请求登记");
+                requests.retain(|id, _| !ledger.active.contains_key(id));
+                ledger.active.clear();
+                controller.job_done.notify_waiters();
+            }
+        }
     }
 
     /// 回收已退出的排空控制器，并对所有已完全空闲且 `retirable == true` 的排空监督器忽略 RSS 阈值立即优雅退场。
@@ -3264,6 +3322,104 @@ for line in sys.stdin:
         })
         .await
         .expect("异常退出回收子进程后应释放 active，不再永久卡死 503");
+    }
+
+    /// 在写入前丢弃请求，核对真实子进程的忙闲证据、并发准入和热切后的残留回收。@return 无。
+    #[tokio::test]
+    async fn detached_job_requires_fresh_idle_proof_before_draining() {
+        let root = guard(
+            temp_dir().join(format!("agy-detached-{}", Uuid::new_v4())),
+            |path| {
+                let _ = fs::remove_dir_all(path);
+            },
+        );
+        let fixture = supervisor_fixture(&root);
+        let mut config = fixture.clone();
+        let native = config.agy.as_mut().unwrap();
+        let revision = "a".repeat(64);
+        native.module_root = format!("/run/v3/agy-kernels/{revision}");
+        native.work_root = format!("/native/agy/kernels/{revision}");
+        let pool = Arc::new(AgyPool::default());
+        let controller = AgyPool::start_controller(
+            &fixture, controller_identity(&config).unwrap(), &HashSet::new(),
+        ).await.unwrap();
+        pool.state.lock().await.controller = Some(controller.clone());
+        let id = Uuid::new_v4().to_string();
+        let mut started = false;
+        {
+            let _lock = controller.input.lock().await;
+            let pending = pool.run_job(
+                &config, "", id.clone(), 7,
+                json!({"schema_version":1,"type":"submit","request_id":id}),
+                Instant::now() + Duration::from_secs(10), &mut started,
+            );
+            tokio::pin!(pending);
+            tokio::select! {
+                _ = &mut pending => panic!("写锁仍在占用"),
+                _ = async {
+                    while pool.active().await == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        }
+        assert!(!started);
+        assert_eq!(pool.active().await, 1);
+        let mut idle = idle_status();
+        idle["workers"] = json!(0);
+        idle["allocated_workers"] = json!(0);
+        fs::write(root.join("status.json"), idle.to_string()).unwrap();
+        // 输入锁已经释放，单独验证仍有订阅者时，空闲的监督器也不会触发清账。
+        let (sender, receiver) = mpsc::channel(1);
+        controller.requests.lock().await.insert(id.clone(), Subscriber { sender, api_token_id: 7 });
+        pool.reconcile_detached_jobs().await;
+        assert!(!root.join("probed").exists());
+        assert_eq!(pool.active().await, 1);
+        drop(receiver);
+        for key in ["jobs", "active", "workers", "allocated_workers", "controls", "tool_waiting", "idle_workers", "retirable"] {
+            let mut busy = idle.clone();
+            busy[key] = if key == "retirable" { Value::Null } else { json!(1) };
+            fs::write(root.join("status.json"), busy.to_string()).unwrap();
+            pool.reconcile_detached_jobs().await;
+            assert_eq!(pool.active().await, 1, "{key}");
+        }
+
+        fs::write(root.join("status.json"), idle.to_string()).unwrap();
+        for move_to_draining in [false, true] {
+            fs::remove_file(root.join("probed")).unwrap();
+            fs::write(root.join("hold-status"), []).unwrap();
+            let probe = {
+                let pool = pool.clone();
+                tokio::spawn(async move { pool.reconcile_detached_jobs().await })
+            };
+            wait_for_marker(&root.join("probed")).await;
+            if move_to_draining {
+                let mut state = pool.state.lock().await;
+                let old = state.controller.take().unwrap();
+                state.draining.push(old);
+            } else {
+                drop(pool.admission_for_work_root(&controller.work_root).await);
+            }
+            fs::remove_file(root.join("hold-status")).unwrap();
+            probe.await.unwrap();
+            assert_eq!(pool.active().await, 1);
+        }
+        {
+            let _capacity = pool.capacity_lock.lock().await;
+            pool.reconcile_detached_jobs().await;
+            assert_eq!(pool.active().await, 1);
+        }
+        pool.reconcile_detached_jobs().await;
+        assert_eq!(pool.active().await, 0);
+        assert!(controller.idle().await);
+        assert!(controller.ledger.lock().await.finalized.is_empty());
+        assert!(matches!(
+            pool.cancel_await_finalized(&id, 7, false, Duration::from_millis(200)).await.unwrap(),
+            AgyCancelOutcome::Unknown
+        ));
+        pool.reap_draining_controllers().await;
+        assert!(pool.state.lock().await.draining.is_empty());
+        assert!(root.join("closing").is_file());
     }
 
     /// 核对 P1-1 与 P1-2：并发对账与终态写入在统一账本锁下零空窗（绝不误返 Unknown），
