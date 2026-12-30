@@ -40,7 +40,7 @@ from tui_capacity import (
 from tui_cold_history import (
     ColdHistory, MCP_PREFIX, MCP_SERVER, RESUME_PROMPT, SIGNED_THINKING_TYPES, equivalent_auto_tool_choices, tool_result_has_cache_marker,
     current_cache_markers, direct_input_rejection, native_dialogue, native_provider_cache_incompatible, paired_provider_messages,
-    terminal_dialogue, tool_result_has_images,
+    repair_native_provider_messages, sanitize_native_provider_messages, terminal_dialogue, tool_result_has_images,
     tool_result_has_text_blocks, tool_result_is_empty, append_subagent_reminder,
 )
 from tui_direct import DirectModel, DirectRejected, STARTUP_READS, _cli_peer, _frame
@@ -2179,7 +2179,9 @@ class _Reserved:
         if actor.direct is not None and actor.cold_history is not None and actor.cold_history.native_cc:
             self.direct_options.update(_native_provider_options(body, reservation.get("body_policy"), actor.cold_history.cache_ttl))
             if actor.cold_history.projected_messages:
-                self.direct_options["messages"] = paired_provider_messages(self.direct_options["messages"])
+                self.direct_options["messages"] = repair_native_provider_messages(self.direct_options["messages"])
+            else:
+                self.direct_options["messages"] = sanitize_native_provider_messages(self.direct_options["messages"])
         elif not is_native and actor.direct is not None and actor.cold_history is not None:
             if (choice := self.direct_options.get("tool_choice")) and choice["type"] == "tool":
                 self.direct_options["tool_choice"] = {**choice, "name": MCP_PREFIX + choice["name"]}

@@ -23,7 +23,10 @@ _ORCHESTRATOR_DIR = str(Path(__file__).resolve().parents[2] / "services/orchestr
 if _ORCHESTRATOR_DIR not in sys.path:
     sys.path.insert(0, _ORCHESTRATOR_DIR)
 
-from tui_cold_history import IMPORT_BOUNDARY, ColdHistory, append_subagent_reminder, paired_provider_messages
+from tui_cold_history import (
+    IMPORT_BOUNDARY, ColdHistory, append_subagent_reminder, paired_provider_messages,
+    repair_native_provider_messages, sanitize_native_provider_messages,
+)
 from runtime_files import atomic_text
 from tui_messages import MessageInputObservation, encode
 from tui_reconnect import digest
@@ -1682,4 +1685,322 @@ class ColdHistoryTests(TestCase):
         fixed_ids = [block["tool_use_id"] for block in fixed[2]["content"] if block.get("type") == "tool_result"]
         self.assertEqual(fixed_ids, ["toolu_b", "toolu_a"])
         self.assertTrue(fixed[2]["content"][0]["is_error"])
+
+    def test_text_block_citations_project_for_terminal_and_keep_provider_blocks(self):
+        """断流落盘的 text.citations=null 及合法引用数组在终端投影剥离，出站直发原样透传以保住缓存。@return 无。"""
+        citation = {
+            "type": "char_location",
+            "cited_text": "build ok",
+            "document_index": 0,
+            "start_char_index": 0,
+            "end_char_index": 8,
+        }
+        marker = {"type": "ephemeral", "ttl": "1h"}
+        body = {
+            "model": self.body["model"],
+            "max_tokens": 128,
+            "stream": True,
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.354.5be; cc_entrypoint=cli;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+            ],
+            "metadata": {
+                "user_id": json.dumps({
+                    "device_id": "a" * 64,
+                    "account_uuid": "",
+                    "session_id": str(uuid4()),
+                }),
+            },
+            "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": "跑构建"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "true"}},
+                ]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": [{"type": "text", "text": "日志片段", "citations": None}],
+                }]},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "已引用结果", "citations": [citation], "cache_control": marker},
+                ]},
+                {"role": "user", "content": "看看内网构建"},
+                {"role": "assistant", "content": [{"type": "text", "text": "内网构", "citations": None}]},
+                {"role": "user", "content": "继续"},
+            ],
+        }
+        original = deepcopy(body)
+        plan = ColdHistory.from_cc(body, cache_ttl="1h", direct_options={})
+        self.assertIsNotNone(plan)
+        self.assertTrue(plan.projected_messages)
+        # 终端投影剥离 citations 并保留原 cache_control；不污染原始 body。
+        self.assertEqual(plan.history[2]["content"][0]["content"], [{"type": "text", "text": "日志片段"}])
+        self.assertEqual(plan.history[3]["content"], [{"type": "text", "text": "已引用结果", "cache_control": marker}])
+        self.assertEqual(plan.history[5]["content"], [{"type": "text", "text": "内网构"}])
+        self.assertEqual(body, original)
+
+        # 出站直发消息保持原 citations 与原字节对象，不破坏前序缓存前缀。
+        actor = SimpleNamespace(direct=True, cold_history=plan)
+        handle = _Reserved(actor, "new", None, {}, body, True, encode(body), {"input_format": "claude_code"},
+                           input_observation=MessageInputObservation())
+        self.assertEqual(handle.direct_options["messages"], original["messages"])
+
+        # 助手结尾的 citations: null 对话同样可通过 terminal_dialogue / from_cc 续写。
+        assistant_tail = {**body, "messages": body["messages"][:-1]}
+        tail_plan = ColdHistory.from_cc(assistant_tail, cache_ttl="1h", direct_options={})
+        self.assertIsNotNone(tail_plan)
+        self.assertTrue(tail_plan.projected_messages)
+
+        # 工具回执冷恢复路径也兼容新增消息中的 citations: null（覆盖 native_cc 与普通直发 API 两条路径）。
+        plain_receipt_body = deepcopy(body)
+        plain_receipt_body["messages"] = [
+            body["messages"][0],
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "先查一下"},
+                {"type": "tool_use", "id": "toolu_r", "name": "Bash", "input": {"command": "true"}},
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_r", "content": "ok"}]},
+        ]
+        unprojected_cc = ColdHistory.from_cc(plain_receipt_body, restoring_receipt=True, cache_ttl="1h", direct_options={})
+        self.assertIsNotNone(unprojected_cc)
+        self.assertFalse(unprojected_cc.projected_messages)
+        resumed = unprojected_cc.resume_receipts([
+            plain_receipt_body["messages"][0],
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "先查一下", "citations": None},
+                {"type": "tool_use", "id": "toolu_r", "name": "Bash", "input": {"command": "true"}},
+            ]},
+            {"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_r",
+                "content": [{"type": "text", "text": "ok", "citations": None}],
+            }]},
+        ])
+        self.assertIsNotNone(resumed)
+        self.assertTrue(resumed.projected_messages)
+        self.assertEqual(resumed.history[1]["content"][0], {"type": "text", "text": "先查一下"})
+        self.assertEqual(resumed.history[2]["content"][0]["content"], [{"type": "text", "text": "ok"}])
+
+        # 普通直发 API 同样放行合法 citations 并在出站保留原块；旧非直发模式仍保持拒绝。
+        ordinary = {
+            "model": self.body["model"],
+            "max_tokens": 128,
+            "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": "第一问"},
+                {"role": "assistant", "content": [{"type": "text", "text": "半截答复", "citations": None}]},
+                {"role": "user", "content": "继续"},
+            ],
+        }
+        self.assertIsNone(ColdHistory.from_request(ordinary))
+        ordinary_plan = ColdHistory.from_request(ordinary, direct_options={})
+        self.assertIsNotNone(ordinary_plan)
+        self.assertTrue(ordinary_plan.projected_messages)
+        self.assertEqual(ordinary_plan.history[1]["content"], [{"type": "text", "text": "半截答复"}])
+        ordinary_resumed = ordinary_plan.resume_receipts([
+            *ordinary["messages"],
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "接着查", "citations": None},
+                {"type": "tool_use", "id": "toolu_ord", "name": "Bash", "input": {"command": "true"}},
+            ]},
+            {"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_ord",
+                "content": [{"type": "text", "text": "ok", "citations": None}],
+            }]},
+        ])
+        self.assertIsNotNone(ordinary_resumed)
+        self.assertEqual(ordinary_resumed.history[3]["content"][0], {"type": "text", "text": "接着查"})
+        self.assertEqual(ordinary_resumed.history[4]["content"][0]["content"], [{"type": "text", "text": "ok"}])
+
+        # 非法 citations 类型或额外未知键继续 fail-closed 拒绝。
+        for bad in (
+            {"type": "text", "text": "内网构", "citations": "bad"},
+            {"type": "text", "text": "内网构", "citations": [123]},
+            {"type": "text", "text": "内网构", "citations": {"k": "v"}},
+            {"type": "text", "text": "内网构", "citations": None, "extra": True},
+        ):
+            with self.subTest(bad=bad):
+                broken = deepcopy(body)
+                broken["messages"][5]["content"] = [bad]
+                self.assertIsNone(ColdHistory.from_cc(broken, cache_ttl="1h", direct_options={}))
+
+    def test_native_cc_mid_response_incomplete_thinking_and_empty_text_self_heal_without_breaking_prefix(self):
+        """原生 CC 断流残留的无签名思考块、带 display 思考块、空文本与空助手行定点自愈，且不改动前序合法签名。@return 无。"""
+        marker = {"type": "ephemeral", "ttl": "1h"}
+        valid_thought = {"type": "thinking", "thinking": "前序完整思考", "signature": "sig-prefix-keep"}
+        base_body = {
+            "model": self.body["model"],
+            "max_tokens": 128,
+            "stream": True,
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.354.5be; cc_entrypoint=cli;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+            ],
+            "metadata": {
+                "user_id": json.dumps({
+                    "device_id": "b" * 64,
+                    "account_uuid": "",
+                    "session_id": str(uuid4()),
+                }),
+            },
+            "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": "第一问"},
+                {"role": "assistant", "content": [valid_thought, {"type": "text", "text": "第一轮完整回复"}]},
+                {"role": "user", "content": "第二问"},
+            ],
+        }
+
+        cases = [
+            (
+                "unsigned_thinking_with_text_and_display",
+                [
+                    {"type": "thinking", "thinking": "思考到一半", "signature": "", "display": "summarized"},
+                    {"type": "text", "text": "内网构", "citations": None},
+                ],
+                [
+                    {"type": "text", "text": "思考到一半"},
+                    {"type": "text", "text": "内网构", "citations": None},
+                ],
+            ),
+            (
+                "missing_signature_thinking",
+                [{"type": "thinking", "thinking": "缺签名思考"}],
+                [{"type": "text", "text": "缺签名思考"}],
+            ),
+            (
+                "empty_omitted_thinking_only",
+                [{"type": "thinking", "thinking": "", "signature": "", "display": "omitted"}],
+                [{"type": "text", "text": "(content removed)"}],
+            ),
+            (
+                "signed_thinking_with_leaked_display_keeps_signature",
+                [
+                    {"type": "thinking", "thinking": "已签名思考", "signature": "sig-tail", "display": "summarized"},
+                    {"type": "text", "text": "正文"},
+                ],
+                [
+                    {"type": "thinking", "thinking": "已签名思考", "signature": "sig-tail"},
+                    {"type": "text", "text": "正文"},
+                ],
+            ),
+            (
+                "empty_redacted_thinking_and_empty_text_preserve_cache_control",
+                [
+                    {"type": "redacted_thinking", "data": ""},
+                    {"type": "text", "text": "有效正文"},
+                    {"type": "text", "text": "", "citations": None, "cache_control": marker},
+                ],
+                [
+                    {"type": "text", "text": "有效正文", "cache_control": marker},
+                ],
+            ),
+            (
+                "empty_assistant_list",
+                [],
+                [{"type": "text", "text": "(content removed)"}],
+            ),
+            (
+                "empty_assistant_string",
+                "",
+                [{"type": "text", "text": "(content removed)"}],
+            ),
+        ]
+
+        for label, broken_content, expected_outbound in cases:
+            with self.subTest(case=label):
+                body = deepcopy(base_body)
+                body["messages"].extend([
+                    {"role": "assistant", "content": broken_content},
+                    {"role": "user", "content": "继续"},
+                ])
+                plan = ColdHistory.from_cc(body, cache_ttl="1h", direct_options={})
+                self.assertIsNotNone(plan)
+                self.assertTrue(plan.projected_messages)
+                actor = SimpleNamespace(direct=True, cold_history=plan)
+                handle = _Reserved(actor, "new", None, {}, body, True, encode(body), {"input_format": "claude_code"},
+                                   input_observation=MessageInputObservation())
+                out = handle.direct_options["messages"]
+                # 前序合法签名思考块一字节未动，确保历史缓存前缀不受影响。
+                self.assertEqual(out[1]["content"][0], valid_thought)
+                self.assertEqual(out[3]["content"], expected_outbound)
+
+        # 前置空无签名思考块与中断 tool_use 同行时，移除空块后仍能精确对齐并补齐中断错误回执。
+        combo = deepcopy(base_body)
+        combo["messages"].extend([
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", "signature": "", "display": "omitted"},
+                {"type": "tool_use", "id": "toolu_mid", "name": "Bash", "input": {"command": "ls"}},
+            ]},
+            {"role": "user", "content": "继续"},
+        ])
+        combo_plan = ColdHistory.from_cc(combo, cache_ttl="1h", direct_options={})
+        self.assertIsNotNone(combo_plan)
+        self.assertTrue(combo_plan.projected_messages)
+        repaired = repair_native_provider_messages(combo["messages"])
+        self.assertEqual(repaired[1]["content"][0], valid_thought)
+        self.assertEqual(repaired[3]["content"], [
+            {"type": "tool_use", "id": "toolu_mid", "name": "Bash", "input": {"command": "ls"}},
+        ])
+        self.assertEqual(repaired[4]["content"][0]["type"], "tool_result")
+        self.assertEqual(repaired[4]["content"][0]["tool_use_id"], "toolu_mid")
+        self.assertTrue(repaired[4]["content"][0]["is_error"])
+
+        # 合法无损历史直接返回原对象（零拷贝）。
+        clean = [*base_body["messages"], {"role": "assistant", "content": "好"}, {"role": "user", "content": "下轮"}]
+        self.assertIs(sanitize_native_provider_messages(clean), clean)
+
+        # 嵌套在 tool_result.content[] 中的空文本块也被清理；整条空用户输入与非法扩展思考块继续拒绝。
+        nested_empty = deepcopy(base_body)
+        nested_empty["messages"].extend([
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_n", "name": "Bash", "input": {"command": "true"}},
+            ]},
+            {"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_n",
+                "content": [{"type": "text", "text": ""}, {"type": "text", "text": "ok"}],
+            }]},
+            {"role": "assistant", "content": "收到"},
+            {"role": "user", "content": "继续"},
+        ])
+        self.assertIsNotNone(ColdHistory.from_cc(nested_empty, cache_ttl="1h", direct_options={}))
+        self.assertEqual(
+            sanitize_native_provider_messages(nested_empty["messages"])[4]["content"][0]["content"],
+            [{"type": "text", "text": "ok"}],
+        )
+
+        # 空用户当前输入不伪造占位，保持拒绝。
+        empty_user = deepcopy(base_body)
+        empty_user["messages"][-1] = {"role": "user", "content": [{"type": "text", "text": ""}]}
+        self.assertIsNone(ColdHistory.from_cc(empty_user, cache_ttl="1h", direct_options={}))
+
+        # 带未知键或非法字段类型的思考块继续 fail-closed 拒绝。
+        for bad_thought in (
+            {"type": "thinking", "thinking": "x", "signature": "", "unknown": True},
+            {"type": "thinking", "thinking": 123, "signature": ""},
+            {"type": "redacted_thinking", "data": "", "extra": 1},
+        ):
+            with self.subTest(bad_thought=bad_thought):
+                bad_body = deepcopy(base_body)
+                bad_body["messages"].extend([
+                    {"role": "assistant", "content": [bad_thought]},
+                    {"role": "user", "content": "继续"},
+                ])
+                self.assertIsNone(ColdHistory.from_cc(bad_body, cache_ttl="1h", direct_options={}))
+
+        # 普通非 CC API（native_cc=False）不执行原生残缺思考/空文本自愈。
+        ordinary_broken = {
+            "model": self.body["model"],
+            "max_tokens": 128,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "半截", "signature": ""}]},
+                {"role": "user", "content": "继续"},
+            ],
+        }
+        self.assertIsNone(ColdHistory.from_request(ordinary_broken, direct_options={}))
+
 

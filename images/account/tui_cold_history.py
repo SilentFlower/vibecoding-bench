@@ -26,6 +26,9 @@ MCP_SERVER = "flower"
 MCP_PREFIX = f"mcp__{MCP_SERVER}__"
 RESUME_PROMPT = "Continue from where you left off."
 SIGNED_THINKING_TYPES = ("thinking", "redacted_thinking")
+_EMPTY_REPAIRED_MESSAGE = "(content removed)"
+_CACHEABLE_BLOCK_TYPES = ("text", "tool_use", "tool_result", "image", "document")
+_NESTED_CACHEABLE_BLOCK_TYPES = ("text", "image", "document", "tool_reference")
 _IMAGE_HEADERS = {
     "image/png": (b"\x89PNG\r\n\x1a\n",),
     "image/jpeg": (b"\xff\xd8\xff",),
@@ -118,6 +121,56 @@ def _history_text(block):
             and ephemeral_marker(block["cache_control"]))
 
 
+def _text_citations_valid(value):
+    """校验文本块可选 citations 字段是否为 null 或引用对象数组。
+
+    @param value 候选 citations 字段值。
+    @return 是否符合 Messages TextBlock 协议结构。
+    """
+    return value is None or (isinstance(value, list) and all(isinstance(item, dict) for item in value))
+
+
+def _text_with_citations(block):
+    """识别携带合法 citations 的非空文本块（允许同时带合法 cache_control）。
+
+    @param block 候选内容块。
+    @return 是否为仅额外携带合法 citations 的历史文本块。
+    """
+    return (
+        isinstance(block, dict)
+        and "citations" in block
+        and _text_citations_valid(block["citations"])
+        and _history_text({key: value for key, value in block.items() if key != "citations"})
+    )
+
+
+def _strip_text_citations(block):
+    """将带合法 citations 的非空文本块投影为内层 CLI 可读的文本块，保留原 cache_control。
+
+    @param block 候选内容块。
+    @return 原块或移除 citations 后的副本。
+    """
+    if not _text_with_citations(block):
+        return block
+    return {key: value for key, value in block.items() if key != "citations"}
+
+
+def _empty_text_block(block):
+    """识别断流残留的空文本块（允许合法 cache_control 与 citations）。
+
+    @param block 候选内容块。
+    @return 是否为可安全剥离的空文本块。
+    """
+    return (
+        isinstance(block, dict)
+        and block.get("type") == "text"
+        and block.keys() <= {"type", "text", "cache_control", "citations"}
+        and block.get("text") == ""
+        and ("cache_control" not in block or ephemeral_marker(block["cache_control"]))
+        and ("citations" not in block or _text_citations_valid(block["citations"]))
+    )
+
+
 def _direct_custom_tool(tool):
     if not isinstance(tool, dict):
         return False
@@ -151,7 +204,9 @@ def terminal_dialogue(messages):
                 return None
         else:
             dialogue.append(row)
-    if dialogue and dialogue[-1]["role"] == "assistant" and all(_history_text(b) for b in _blocks(dialogue[-1])):
+    if dialogue and dialogue[-1]["role"] == "assistant" and all(
+        _history_text(b) or _text_with_citations(b) for b in _blocks(dialogue[-1])
+    ):
         # 终端需要用户输入才能发起模型步骤；真正的提供方请求仍以客户端原 assistant 结尾。
         dialogue.append({"role": "user", "content": RESUME_PROMPT})
     return dialogue if dialogue and dialogue[-1]["role"] == "user" else None
@@ -160,7 +215,8 @@ def terminal_dialogue(messages):
 def current_cache_markers(messages):
     """识别当前用户图文上的缓存断点。@param messages 客户端消息。@return 是否有可保真的原位标记。"""
     return messages[-1]["role"] == "user" and any(
-        "cache_control" in block and (_history_text(block) or _inline_image(block)) for block in _blocks(messages[-1])
+        "cache_control" in block and (_history_text(block) or _text_with_citations(block) or _inline_image(block))
+        for block in _blocks(messages[-1])
     )
 
 
@@ -597,13 +653,196 @@ def _project_native_tool_references(messages):
     return projected
 
 
+def _project_text_citations(messages):
+    """将消息及嵌套工具结果中的合法文本 citations 字段从终端投影中剥离，出站仍保留原块。
+
+    @param messages 已核对角色和块类型的消息列表。
+    @return 原历史或仅剥离 citations 后的新副本。
+    """
+    projected = messages
+    for index, row in enumerate(messages):
+        content = row["content"]
+        if isinstance(content, str):
+            continue
+        changed = content
+        for position, block in enumerate(content):
+            replacement = _strip_text_citations(block)
+            if (replacement is block and row["role"] == "user"
+                    and block.get("type") == "tool_result" and isinstance(nested := block.get("content"), list)):
+                updated = nested
+                for offset, item in enumerate(nested):
+                    stripped = _strip_text_citations(item)
+                    if stripped is not item:
+                        if updated is nested:
+                            updated = nested.copy()
+                        updated[offset] = stripped
+                if updated is not nested:
+                    replacement = {**block, "content": updated}
+            if replacement is block:
+                continue
+            if changed is content:
+                changed = content.copy()
+            changed[position] = replacement
+        if changed is not content:
+            if projected is messages:
+                projected = messages.copy()
+            projected[index] = {**row, "content": changed}
+    return projected
+
+
+def _carry_cache_control(blocks, marker, allowed_types):
+    """将被剥离空文本块上的缓存断点顺移到同消息前序最近的可缓存块。
+
+    @param blocks 已清洗后的非空块列表副本。
+    @param marker 被剥离块上的合法 ephemeral 断点。
+    @param allowed_types 允许挂载 cache_control 的块类型集合。
+    @return 无。
+    """
+    for index in range(len(blocks) - 1, -1, -1):
+        target = blocks[index]
+        if target.get("type") in allowed_types and "cache_control" not in target:
+            blocks[index] = {**target, "cache_control": marker}
+            return
+
+
+def _repair_incomplete_thinking(block):
+    """定向修复断流残留的无签名或带流式 display 字段的思考块，不改动合法签名思考块。
+
+    @param block 未通过 _signed_thinking 校验的 thinking 或 redacted_thinking 块。
+    @return 二元组 (是否命中可修复形状, 修复后的块或 None 表示移除)。
+    """
+    kind = block.get("type")
+    if kind == "thinking":
+        if (block.keys() - {"type", "thinking", "signature", "display"}
+                or not isinstance(block.get("thinking", ""), str)
+                or (block.get("signature") is not None and not isinstance(block.get("signature"), str))
+                or ("display" in block and not isinstance(block["display"], str))):
+            return False, block
+        signature = block.get("signature") or ""
+        thinking_text = block.get("thinking", "")
+        if signature:
+            # 签名本身完整，仅剥离流式开块残留的 display 元数据以保住原签名与缓存。
+            return True, {"type": "thinking", "thinking": thinking_text, "signature": signature}
+        # 缺失或空签名无法通过上游校验：与 native_signature_repair.rs 同口径，非空转普通文本、空块移除。
+        return True, ({"type": "text", "text": thinking_text} if thinking_text else None)
+    if kind == "redacted_thinking":
+        if block.keys() <= {"type", "data"} and block.get("data") in (None, ""):
+            return True, None
+    return False, block
+
+
+def _sanitize_nested_tool_result(block):
+    """清理 tool_result.content[] 内嵌的空文本块，避免触发上游空块拒绝。
+
+    @param block 用户消息中的单个内容块。
+    @return 原块或清理内嵌空文本后的新副本。
+    """
+    content = block.get("content")
+    if block.get("type") != "tool_result" or not isinstance(content, list):
+        return block
+    sanitized = []
+    changed = False
+    carried_cache = None
+    for item in content:
+        if _empty_text_block(item):
+            changed = True
+            if "cache_control" in item:
+                carried_cache = item["cache_control"]
+            continue
+        sanitized.append(item)
+    if not changed:
+        return block
+    if carried_cache is not None and sanitized:
+        _carry_cache_control(sanitized, carried_cache, _NESTED_CACHEABLE_BLOCK_TYPES)
+    return {**block, "content": sanitized}
+
+
+def sanitize_native_provider_messages(messages):
+    """定点清洗原生 CC 断流残留的无签名思考块、空文本块及空助手消息。
+
+    仅修改实际损坏的单个内容块或空助手行，正常历史原对象返回以避免破坏前序 Prompt Cache。
+    @param messages 已核对基础结构的原生消息列表。
+    @return 原消息列表或定点清洗后的新副本。
+    """
+    projected = messages
+    for index, row in enumerate(messages):
+        role = row["role"]
+        if role not in ("user", "assistant"):
+            continue
+        content = row["content"]
+        if isinstance(content, str):
+            if role == "assistant" and not content:
+                if projected is messages:
+                    projected = messages.copy()
+                projected[index] = {**row, "content": [{"type": "text", "text": _EMPTY_REPAIRED_MESSAGE}]}
+            continue
+        if not content:
+            if role == "assistant":
+                if projected is messages:
+                    projected = messages.copy()
+                projected[index] = {**row, "content": [{"type": "text", "text": _EMPTY_REPAIRED_MESSAGE}]}
+            continue
+        sanitized = []
+        changed = False
+        carried_cache = None
+        for block in content:
+            if _empty_text_block(block):
+                changed = True
+                if "cache_control" in block:
+                    carried_cache = block["cache_control"]
+                continue
+            if role == "assistant" and block.get("type") in SIGNED_THINKING_TYPES and not _signed_thinking(block):
+                repaired, replacement = _repair_incomplete_thinking(block)
+                if repaired:
+                    changed = True
+                    if replacement is not None:
+                        sanitized.append(replacement)
+                    continue
+            if role == "user":
+                nested = _sanitize_nested_tool_result(block)
+                if nested is not block:
+                    changed = True
+                    sanitized.append(nested)
+                    continue
+            sanitized.append(block)
+        if not changed:
+            continue
+        if not sanitized:
+            if role != "assistant":
+                # 不替空用户消息伪造输入；留给后续校验按原规则拒绝。
+                continue
+            placeholder = {"type": "text", "text": _EMPTY_REPAIRED_MESSAGE}
+            if carried_cache is not None:
+                placeholder["cache_control"] = carried_cache
+            sanitized = [placeholder]
+        elif carried_cache is not None:
+            _carry_cache_control(sanitized, carried_cache, _CACHEABLE_BLOCK_TYPES)
+        if projected is messages:
+            projected = messages.copy()
+        projected[index] = {**row, "content": sanitized}
+    return projected
+
+
+def repair_native_provider_messages(messages):
+    """在原生 CC 出站前先定点清洗断流残缺块，再补齐已中断的历史工具回执。
+
+    @param messages 生效正文策略后的原生提供方消息列表。
+    @return 原消息列表或修复后的新副本。
+    """
+    return paired_provider_messages(sanitize_native_provider_messages(messages))
+
+
 def _terminal_projection(messages, *, native_cc):
-    missing = {pos for group in _interrupted_calls(messages).values() for pos in group.values()}
-    projected = (
-        _project_native_tool_references(project_documents(messages, placeholder=_document_placeholder))
-        if native_cc
-        else messages
-    )
+    projected = _project_text_citations(messages)
+    if native_cc:
+        # 先清洗残缺块再计算 _interrupted_calls，避免移除前置空块后导致 tool_use 下标错位。
+        projected = _project_native_tool_references(
+            project_documents(
+                sanitize_native_provider_messages(projected),
+                placeholder=_document_placeholder,
+            )
+        )
+    missing = {pos for group in _interrupted_calls(projected).values() for pos in group.values()}
     for index, row in enumerate(projected):
         blocks = _blocks(row)
         changed = blocks
@@ -614,7 +853,7 @@ def _terminal_projection(messages, *, native_cc):
             external = (row["role"] == "assistant" and (
                 (index, position) in missing
                 or (not native_cc and kind in SIGNED_THINKING_TYPES and _signed_thinking(block))))
-            if index == len(messages) - 1 and row["role"] == "user" and kind == "image":
+            if index == len(projected) - 1 and row["role"] == "user" and kind == "image":
                 external = _inline_image(block, oversized=True)
             if external:
                 if changed is blocks:
@@ -842,10 +1081,15 @@ class ColdHistory:
                                 direct_options=direct_options, native_cc=True)
         if plan is None:
             return None
+        provider_body = body
+        if plan.projected_messages:
+            repaired = repair_native_provider_messages(body["messages"])
+            if repaired is not body["messages"]:
+                provider_body = {**body, "messages": repaired}
         return replace(
             plan,
             native_explicit_cache=native_provider_cache_incompatible(
-                body, cache_ttl, body_policy=body_policy, ignore_system_rows=ignore_system_prompt,
+                provider_body, cache_ttl, body_policy=body_policy, ignore_system_rows=ignore_system_prompt,
             ),
         )
 
@@ -1081,8 +1325,15 @@ class ColdHistory:
         projected_native = self.projected_messages
         if self.native_cc:
             projected = _project_native_tool_references(
-                project_documents(messages, placeholder=_document_placeholder)
+                project_documents(
+                    sanitize_native_provider_messages(_project_text_citations(messages)),
+                    placeholder=_document_placeholder,
+                )
             )
+            projected_native = projected_native or (projected is not messages)
+            messages = projected
+        elif self.client_mark_ttls:
+            projected = _project_text_citations(messages)
             projected_native = projected_native or (projected is not messages)
             messages = projected
         for index, row in enumerate(messages):
@@ -1135,10 +1386,13 @@ class ColdHistory:
         resumed = replace(self, history=history, prompt=prompt, current_blocks=(),
                           recovered_models=tuple(models.items()), projected_messages=projected_native)
         if self.native_cc:
+            effective_provider = (
+                repair_native_provider_messages(provider_messages) if projected_native else provider_messages
+            )
             resumed = replace(
                 resumed,
                 native_explicit_cache=native_provider_cache_incompatible(
-                    {"tools": list(self.tools.values()), "messages": provider_messages},
+                    {"tools": list(self.tools.values()), "messages": effective_provider},
                     self.cache_ttl,
                     ignore_system_rows=self.system_policy == "ignore",
                 ),
