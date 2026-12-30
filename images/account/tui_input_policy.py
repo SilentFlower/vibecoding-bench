@@ -99,6 +99,9 @@ def direct_model_options(body, *, native=False):
     if choice is not None:
         kind = choice.get("type")
         names = [tool["name"] for tool in body.get("tools", [])]
+        if native:
+            # 原生 CC 可经消息级 system 行的 tool_addition 动态追加工具，tool_choice 校验需一并纳入。
+            names.extend(tool["name"] for tool in native_inline_tools(body.get("messages", ())))
         allowed = {"type", "disable_parallel_tool_use"}
         if (kind not in ("auto", "none", "any", "tool")
                 or choice.keys() - (allowed | {"name"} if kind == "tool" else allowed)
@@ -134,6 +137,68 @@ def ordinary_custom_tool(tool):
             and tool.get("type", "custom") == "custom"
             and isinstance(tool.get("name"), str) and _CUSTOM_TOOL_NAME.fullmatch(tool["name"]) is not None
             and isinstance(tool.get("description", ""), str) and isinstance(tool.get("input_schema"), dict))
+
+
+def native_custom_tool(tool):
+    """核对原生 CC 自定义工具声明的基础结构。
+
+    @param tool 顶层 tools 或 tool_addition 中的工具声明。
+    @return 是否具备合法自定义工具名称与 schema。
+    """
+    return (
+        isinstance(tool, dict)
+        and tool.get("type", "custom") == "custom"
+        and isinstance(tool.get("name"), str)
+        and bool(tool["name"])
+        and isinstance(tool.get("input_schema"), dict)
+    )
+
+
+def native_tool_addition_tool(block):
+    """校验原生消息级 system 行中的 tool_addition 块并提取其工具声明。
+
+    支持 inline-tools 的 ``tool_definition`` 包装形态与直接自定义工具形态；
+    未知键、非法 ``cache_control`` 或缺损工具定义均返回 None。
+    @param block 消息级 system 行的单个内容块。
+    @return 提取出的合法自定义工具声明，不合法时返回 None。
+    """
+    if (
+        not isinstance(block, dict)
+        or block.get("type") != "tool_addition"
+        or block.keys() - {"cache_control"} != {"type", "tool"}
+        or ("cache_control" in block and not ephemeral_marker(block["cache_control"]))
+    ):
+        return None
+    tool = block["tool"]
+    if not isinstance(tool, dict):
+        return None
+    if tool.get("type") == "tool_definition":
+        if tool.keys() != {"type", "definition"}:
+            return None
+        tool = tool["definition"]
+    return tool if native_custom_tool(tool) else None
+
+
+def native_inline_tools(messages):
+    """提取原生 CC 消息级 system 行中通过 tool_addition 动态追加的客户端工具声明。
+
+    @param messages 已验证基础结构的消息列表。
+    @return 按出现顺序去重的合法工具声明列表。
+    """
+    tools = []
+    seen = set()
+    for row in messages:
+        if not isinstance(row, dict) or row.get("role") != "system":
+            continue
+        content = row.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            tool = native_tool_addition_tool(block)
+            if tool is not None and tool["name"] not in seen:
+                seen.add(tool["name"])
+                tools.append(tool)
+    return tools
 
 
 def custom_tool_type(tool, *, explicit=False):

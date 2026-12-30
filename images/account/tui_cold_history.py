@@ -14,8 +14,8 @@ import runtime_files
 from runtime_files import atomic_text
 from tui_cache_policy import ephemeral_marker, model_body
 from tui_input_policy import (
-    DIRECT_API_FIELDS, NATIVE_PROVIDER_FIELDS, custom_tool_type, legacy_custom_tool_lists, native_system_text, ordinary_custom_tool,
-    project_documents,
+    DIRECT_API_FIELDS, NATIVE_PROVIDER_FIELDS, custom_tool_type, legacy_custom_tool_lists, native_custom_tool,
+    native_inline_tools, native_system_text, native_tool_addition_tool, ordinary_custom_tool, project_documents,
 )
 from tui_messages import encode, same_json_value
 from tui_reconnect import digest
@@ -184,23 +184,26 @@ def _direct_custom_tool(tool):
 
 def _native_tool_declarations(tools):
     # 原生工具由外层客户端执行。延迟装载、输入示例等提供方选项应随原声明传给模型。
-    return all(isinstance(tool, dict) and tool.get("type", "custom") == "custom"
-               and isinstance(tool.get("name"), str) and bool(tool["name"])
-               and isinstance(tool.get("input_schema"), dict) for tool in tools)
+    return all(native_custom_tool(tool) for tool in tools)
 
 
-def _native_system_row(row):
-    # 消息级系统控制由外层原位传给提供方，终端投影只需辨认文本。
-    return all(isinstance(block, dict) and block.get("type") == "text"
-               and isinstance(block.get("text"), str) for block in _blocks(row))
+def _native_system_row(row, *, allow_tool_addition=False):
+    # 消息级系统控制由外层原位传给提供方，终端投影放行文本及原生动态工具追加块。
+    return all(
+        isinstance(block, dict) and (
+            block.get("type") == "text" and isinstance(block.get("text"), str)
+            or allow_tool_addition and native_tool_addition_tool(block) is not None
+        )
+        for block in _blocks(row)
+    )
 
 
-def terminal_dialogue(messages):
-    """为本机终端提供启动输入。@param messages 客户端原消息。@return 本机对话投影或空。"""
+def terminal_dialogue(messages, *, native_cc=False):
+    """为本机终端提供启动输入。@param messages 客户端原消息。@param native_cc 是否为原生 CC 请求。@return 本机对话投影或空。"""
     dialogue = []
     for row in messages:
         if row["role"] == "system":
-            if not _native_system_row(row):
+            if not _native_system_row(row, allow_tool_addition=native_cc):
                 return None
         else:
             dialogue.append(row)
@@ -225,7 +228,7 @@ def native_dialogue(body):
     if (body.keys() - NATIVE_PROVIDER_FIELDS - {"model", "stream", "system", "metadata", "mcp_servers"}
             or not _native_tool_declarations(body.get("tools", []))):
         return None
-    return terminal_dialogue(body["messages"])
+    return terminal_dialogue(body["messages"], native_cc=True)
 
 
 def _jpeg_dimensions(data):
@@ -371,11 +374,14 @@ def _message_cache_markers(messages, *, ignore_system_rows=False):
     """
     markers = []
     for row in messages:
-        if ignore_system_rows and row.get("role") == "system":
-            continue
         content = row.get("content")
         if not isinstance(content, list):
             continue
+        if ignore_system_rows and row.get("role") == "system":
+            # ignore 策略仅剥离消息级 system 的文本指令，tool_addition 工具声明及其断点仍会出站。
+            content = [block for block in content if native_tool_addition_tool(block) is not None]
+            if not content:
+                continue
         pending = [content]
         while pending:
             for block in pending.pop():
@@ -871,7 +877,10 @@ def direct_input_rejection(messages, *, native_cc):
     @param messages 已验证的消息。@param native_cc 是否为完整官方外层请求。
     @return 受信准备源可公开的固定错误码。
     """
-    if any(row["role"] == "system" and (not native_cc or not _native_system_row(row)) for row in messages):
+    if any(
+        row["role"] == "system" and (not native_cc or not _native_system_row(row, allow_tool_addition=True))
+        for row in messages
+    ):
         return "direct_message_system_unsupported"
     current = _blocks(messages[-1])
     if not native_cc and any(block["type"] == "text" and "cache_control" in block for block in current):
@@ -1074,6 +1083,8 @@ class ColdHistory:
         if "output_config" in request:
             effort = request["output_config"].get("effort")
             request["output_config"] = {"effort": effort} if effort in _NATIVE_EFFORT else {}
+        if not request.get("tools") and native_inline_tools(body["messages"]) and _automatic_tools(request.get("tool_choice")):
+            request.pop("tool_choice", None)
         request.update(messages=[*history, {"role": "user", "content": current}],
                        system=None if ignore_system_prompt else native_system_text(body["system"]) or None)
         plan = cls.from_request(request, "ignore" if ignore_system_prompt else "replace",
@@ -1314,7 +1325,7 @@ class ColdHistory:
         receipt_calls = []
         provider_messages = messages
         if self.system_policy == "ignore":
-            messages = terminal_dialogue(messages)
+            messages = terminal_dialogue(messages, native_cc=self.native_cc)
             if messages is None:
                 return None
         if self.client_mark_ttls and not self.native_cc:

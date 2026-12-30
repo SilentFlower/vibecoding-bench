@@ -24,11 +24,13 @@ if _ORCHESTRATOR_DIR not in sys.path:
     sys.path.insert(0, _ORCHESTRATOR_DIR)
 
 from tui_cold_history import (
-    IMPORT_BOUNDARY, ColdHistory, append_subagent_reminder, paired_provider_messages,
+    IMPORT_BOUNDARY, ColdHistory, append_subagent_reminder, direct_input_rejection, paired_provider_messages,
     repair_native_provider_messages, sanitize_native_provider_messages,
 )
 from runtime_files import atomic_text
-from tui_messages import MessageInputObservation, encode
+from tui_direct import _Projection
+from tui_input_policy import direct_model_options
+from tui_messages import MessageInputObservation, WireStep, encode
 from tui_reconnect import digest
 from tui_session import _Reserved
 from tui_workspace_launch import (
@@ -2002,5 +2004,215 @@ class ColdHistoryTests(TestCase):
             ],
         }
         self.assertIsNone(ColdHistory.from_request(ordinary_broken, direct_options={}))
+
+    def test_native_system_tool_addition_admitted_with_inline_tools_and_cache_budget(self):
+        """原生 CC 消息级 system 行的 tool_addition 准入、动态工具调用校验、ignore 策略保真与非法结构拒收。@return 无。"""
+        marker = {"type": "ephemeral", "ttl": "1h"}
+        added_def = {
+            "name": "mcp__plugin_playwright_playwright__browser_click",
+            "description": "Perform click on a web page",
+            "input_schema": {"type": "object", "properties": {"ref": {"type": "string"}}},
+        }
+        direct_def = {
+            "name": "mcp__plugin_playwright_playwright__browser_wait_for",
+            "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}},
+        }
+        addition_wrapped = {
+            "type": "tool_addition",
+            "tool": {"type": "tool_definition", "definition": added_def},
+        }
+        addition_cached = {
+            "type": "tool_addition",
+            "tool": direct_def,
+            "cache_control": marker,
+        }
+        body = {
+            "model": self.body["model"],
+            "max_tokens": 128,
+            "stream": True,
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.354.792; cc_entrypoint=cli;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+            ],
+            "metadata": {
+                "user_id": json.dumps({
+                    "device_id": "c" * 64,
+                    "account_uuid": "",
+                    "session_id": str(uuid4()),
+                }),
+            },
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": "打开页面点击按钮"},
+                {"role": "system", "output_config": {"effort": "high"}, "content": "本轮约束"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {}, "cache_control": marker},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_read", "content": "已读取"},
+                ]},
+                {"role": "system", "content": [
+                    {"type": "text", "text": "The following tools just became available:"},
+                    addition_wrapped,
+                    addition_cached,
+                ]},
+            ],
+        }
+        reservation = {
+            "input_format": "claude_code",
+            "model_headers": {
+                "anthropic-beta": "claude-code-20250219,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15",
+            },
+            "model_header_policy": 1,
+        }
+        original = deepcopy(body)
+
+        # 1. replace 策略：准入通过，原 system 行（含文本与 tool_addition）透传出站，handle.tools 含新增工具。
+        plan = ColdHistory.from_cc(body, restoring_receipt=True, cache_ttl="1h", direct_options={})
+        self.assertIsNotNone(plan)
+        self.assertFalse(plan.explicit_cache())
+        actor = SimpleNamespace(direct=True, cold_history=plan)
+        handle = _Reserved(actor, "new", None, {}, body, True, encode(body), reservation,
+                           input_observation=MessageInputObservation())
+        self.assertEqual(handle.direct_options["messages"], original["messages"])
+        self.assertEqual(
+            [tool["name"] for tool in handle.tools],
+            ["Read", added_def["name"], direct_def["name"]],
+        )
+        self.assertIn("mid-conversation-tool-changes-2026-07-01", handle.model_betas)
+        self.assertIn("inline-tools-2026-09-15", handle.model_betas)
+
+        # 2. WireStep 与直发 _Projection 均认可模型调用动态追加工具，并继续拒绝未声明工具。
+        step = WireStep(handle.tools)
+        step.observe({"type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": body["model"],
+            "content": [], "usage": {"input_tokens": 1, "output_tokens": 1},
+        }})
+        step.observe({"type": "content_block_start", "index": 0, "content_block": {
+            "type": "tool_use", "id": "toolu_pw", "name": added_def["name"], "input": {},
+        }})
+        self.assertIn("toolu_pw", step.tool_ids)
+        with self.assertRaises(ValueError):
+            step.observe({"type": "content_block_start", "index": 1, "content_block": {
+                "type": "tool_use", "id": "toolu_unknown", "name": "UndeclaredTool", "input": {},
+            }})
+
+        events = []
+        class _DummyLock:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            def notify_all(self):
+                return None
+
+        fake_actor = SimpleNamespace(
+            cold_history=plan,
+            changed=_DummyLock(),
+            _observe=lambda _step, event: events.append(event),
+            _publish=lambda _frames: None,
+        )
+        fake_direct = SimpleNamespace(
+            actor=fake_actor,
+            opening_usage=lambda: {"input_tokens": 1, "output_tokens": 1},
+            close_pty_thinking=lambda _step: None,
+        )
+        proj = _Projection(fake_direct, SimpleNamespace(started=False, native_model=body["model"]), handle)
+        proj.add({"kind": "tool", "index": 0, "id": "toolu_pw_proj", "name": added_def["name"]})
+        self.assertTrue(any(
+            ev.get("type") == "content_block_start" and ev["content_block"]["name"] == added_def["name"]
+            for ev in events
+        ))
+        with self.assertRaises(ValueError):
+            proj.add({"kind": "tool", "index": 1, "id": "toolu_bad", "name": "UndeclaredTool"})
+
+        # 3. ignore 策略：剥离 system 行文本但保留 tool_addition 工具定义，且其 cache_control 仍计入 4 断点预算。
+        overflow = deepcopy(body)
+        overflow["tools"][0]["cache_control"] = marker
+        ignore_plan = ColdHistory.from_cc(
+            overflow, restoring_receipt=True, cache_ttl="1h", direct_options={}, ignore_system_prompt=True,
+        )
+        self.assertIsNotNone(ignore_plan)
+        # 1 (tools) + 1 (assistant tool_use) + 1 (tool_addition) + 2 (auto system) = 5 > 4 -> 必须禁用内层自动缓存。
+        self.assertTrue(ignore_plan.explicit_cache())
+        ignore_handle = _Reserved(
+            SimpleNamespace(direct=True, cold_history=ignore_plan), "new", None, {}, overflow, True, encode(overflow),
+            reservation, input_observation=MessageInputObservation(),
+        )
+        system_rows = [row for row in ignore_handle.direct_options["messages"] if row["role"] == "system"]
+        self.assertEqual(system_rows[0]["content"], [])
+        self.assertEqual(system_rows[1]["content"], [addition_wrapped, addition_cached])
+
+        # 4. 顶层 tools 为空、工具仅由 tool_addition 提供时，tool_choice=tool/any/auto 均可正常准入且不清空顶层声明。
+        inline_only = deepcopy(body)
+        inline_only["tools"] = []
+        inline_only["messages"].extend([
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_click", "name": added_def["name"], "input": {"ref": "b1"}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_click", "content": "clicked"},
+                {"type": "text", "text": "继续检查结果"},
+            ]},
+        ])
+        for choice in ({"type": "auto"}, {"type": "any"}, {"type": "tool", "name": added_def["name"]}):
+            with self.subTest(tool_choice=choice):
+                req = {**inline_only, "tool_choice": choice}
+                opts = direct_model_options(req, native=True)
+                p = ColdHistory.from_cc(req, cache_ttl="1h", direct_options=opts)
+                self.assertIsNotNone(p)
+                h = _Reserved(
+                    SimpleNamespace(direct=True, cold_history=p), "new", None, {}, req, True, encode(req),
+                    reservation, input_observation=MessageInputObservation(), direct_options=opts,
+                )
+                self.assertEqual(h.direct_options["tools"], [])
+                if choice["type"] == "tool":
+                    self.assertEqual(h.direct_options["tool_choice"], choice)
+        # 顶层有 tools 时，tool_choice 指定 inline 工具不应误把顶层 tools 清空为 []。
+        select_inline = {**body, "tool_choice": {"type": "tool", "name": added_def["name"]}}
+        select_opts = direct_model_options(select_inline, native=True)
+        select_plan = ColdHistory.from_cc(select_inline, restoring_receipt=True, cache_ttl="1h", direct_options=select_opts)
+        self.assertIsNotNone(select_plan)
+        select_handle = _Reserved(
+            SimpleNamespace(direct=True, cold_history=select_plan), "new", None, {}, select_inline, True,
+            encode(select_inline), reservation, input_observation=MessageInputObservation(), direct_options=select_opts,
+        )
+        self.assertEqual(select_handle.direct_options["tools"], body["tools"])
+
+        # 5. 普通非 CC API 不放行 system 行 tool_addition；非法 tool_addition 与未知 system 块继续 fail-closed 拒绝。
+        ordinary_with_addition = {
+            "model": self.body["model"],
+            "max_tokens": 128,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": [addition_wrapped]},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "next"},
+            ],
+        }
+        self.assertIsNone(ColdHistory.from_request(ordinary_with_addition, direct_options={}))
+        self.assertEqual(
+            direct_input_rejection(ordinary_with_addition["messages"], native_cc=False),
+            "direct_message_system_unsupported",
+        )
+        for bad_block in (
+            {"type": "tool_addition"},
+            {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": {"name": "", "input_schema": {}}}},
+            {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": {"name": "x"}}},
+            {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": added_def, "extra": 1}},
+            {"type": "tool_addition", "tool": {"type": "other", "definition": added_def}},
+            {"type": "tool_addition", "tool": direct_def, "cache_control": {"type": "invalid"}},
+            {"type": "tool_addition", "tool": direct_def, "extra": True},
+            {"type": "unknown_system_block", "data": "x"},
+        ):
+            with self.subTest(bad_block=bad_block):
+                broken = deepcopy(body)
+                broken["messages"][-1] = {"role": "system", "content": [bad_block]}
+                self.assertIsNone(ColdHistory.from_cc(broken, restoring_receipt=True, cache_ttl="1h", direct_options={}))
+                self.assertEqual(
+                    direct_input_rejection(broken["messages"], native_cc=True),
+                    "direct_message_system_unsupported",
+                )
+
 
 

@@ -49,7 +49,8 @@ from tui_reconnect import ReceiptCheckpoints, digest
 from tui_input_policy import (
     CONTEXT_BETA, NATIVE_PROVIDER_FIELDS, SYSTEM_CLEAR_AT_BETA, SYSTEM_EFFORT_BETA, InputRejection,
     ToolHistoryChangeDetail,
-    custom_tool_type, direct_model_options, legacy_custom_tool_lists, native_input, native_system_text,
+    custom_tool_type, direct_model_options, legacy_custom_tool_lists, native_inline_tools, native_input,
+    native_system_text, native_tool_addition_tool,
 )
 from tui_messages import (
     BODY_LIMIT,
@@ -2151,9 +2152,11 @@ def _without_system_instructions(messages):
     for row in messages:
         if row["role"] != "system":
             result.append(row)
-        elif row.get("output_config") is not None:
-            # 保留本轮显式参数所需的载体，工具回执和用户内容仍走原投影。
-            result.append({**row, "content": []})
+        else:
+            kept = [block for block in _blocks(row) if native_tool_addition_tool(block) is not None]
+            if kept or row.get("output_config") is not None:
+                # 剥离系统指令文本时保留动态工具声明及本轮显式参数载体。
+                result.append({**row, "content": kept})
     return result
 
 
@@ -2168,12 +2171,21 @@ class _Reserved:
         self.kind = kind
         self.history = history
         self.answers = answers
-        self.tools = body.get("tools", [])
+        top_tools = body.get("tools", [])
         self.stream = stream
         self.raw = raw
         self.model_headers = dict(reservation.get("model_headers") or {})
         self.model_header_policy = reservation.get("model_header_policy") == 1
         is_native = native_input(body, reservation.get("input_format"))
+        if is_native:
+            inline_tools = native_inline_tools(body["messages"])
+            if inline_tools:
+                seen = {tool["name"] for tool in top_tools}
+                self.tools = [*top_tools, *(tool for tool in inline_tools if tool["name"] not in seen)]
+            else:
+                self.tools = top_tools
+        else:
+            self.tools = top_tools
         self.direct_options = dict(direct_options or {})
         self.model_betas = []
         if actor.direct is not None and actor.cold_history is not None and actor.cold_history.native_cc:
@@ -2214,7 +2226,9 @@ class _Reserved:
             selected = choice.get("name") if choice.get("type") == "tool" else None
             declarations = actor.cold_history.configured_tool_declarations(selected)
             if selected and actor.cold_history.native_cc:
-                declarations = [tool for tool in self.direct_options["tools"] if tool["name"] == selected]
+                matched = [tool for tool in self.direct_options["tools"] if tool["name"] == selected]
+                if matched:
+                    declarations = matched
             if declarations is not None:
                 self.direct_options["tools"] = declarations
         self.cc_fork_scope = (
