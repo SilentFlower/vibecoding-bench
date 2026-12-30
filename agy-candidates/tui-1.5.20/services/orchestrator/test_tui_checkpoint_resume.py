@@ -1887,18 +1887,24 @@ class CheckpointTests(TestCase):
             self.owner.submit(parent)
             self.assertTrue(tool_ready.wait(5))
 
-            # 1. 坏 PDF -> control_error('invalid_gemini_media')，原等待工具轮存活且未写 receipt
+            # 1. 坏 PDF -> control_error 携带精确字段路径，原等待工具轮存活且未写 receipt
             kind, data, _ = call_finish([{'type': 'document', 'source': {
                 'type': 'base64', 'media_type': 'application/pdf', 'data': corrupt_pdf_b64,
             }}])
-            self.assertEqual((kind, data.get('code')), ('control_error', 'invalid_gemini_media'))
+            self.assertEqual(
+                (kind, data.get('code')),
+                ('control_error', 'invalid_gemini_media:/body/contents/2/parts/0/functionResponse/response/result/0/source/data'),
+            )
             self.assertIsNone(self.owner.jobs[parent['request_id']].receipt)
 
-            # 2. 坏 PNG 图片 -> control_error('invalid_gemini_png')，不误退化 503
+            # 2. 坏 PNG 图片 -> control_error 携带精确字段路径，不误退化 503
             kind, data, _ = call_finish([{'type': 'image', 'source': {
                 'type': 'base64', 'media_type': 'image/png', 'data': base64.b64encode(b'not-a-png').decode('ascii'),
             }}])
-            self.assertEqual((kind, data.get('code')), ('control_error', 'invalid_gemini_png'))
+            self.assertEqual(
+                (kind, data.get('code')),
+                ('control_error', 'invalid_gemini_png:/body/contents/2/parts/0/functionResponse/response/result/0/source/data'),
+            )
             self.assertIsNone(self.owner.jobs[parent['request_id']].receipt)
 
             # 3. 缺渲染依赖 -> control_error('agy_pdf_renderer_unavailable')
@@ -1939,6 +1945,162 @@ class CheckpointTests(TestCase):
         self.assertNotIn(png_b64, serialized)
         self.assertIn('"images": [1, 2]', serialized)
         self.assertIn('"image": 3', serialized)
+
+    def test_hot_tool_attachment_too_large_emits_before_send_rejected_and_allows_shrunk_retry(self):
+        """热工具轮交付前遇 AttachmentTooLarge 关闭脏进程、发 before_send rejected 保留字段且不留 unresolved，缩小视频重提可成功。@return 无。"""
+        from agy_runtime import tui_history
+
+        self.session = '4' * 64
+        vid_huge = base64.b64encode(b'H' * 64).decode('ascii')
+        vid_small = base64.b64encode(b'S' * 16).decode('ascii')
+        err_field = '/body/contents/2/parts/0/functionResponse/response/result/1/source/data'
+        head = [{'role': 'user', 'parts': [{'text': '读取'}]}]
+        parent = self._submission(head, messages=True, tools=True)
+        emit = self.owner.emit
+        tool_ready = Event()
+        control_events = []
+
+        def on_event(kind, req=None, **kw):
+            emit(kind, req, **kw)
+            if kw.get('event', {}).get('native_tool_pending'):
+                tool_ready.set()
+            if kind in ('control_error', 'tools_finished'):
+                control_events.append((req, kind, kw))
+
+        def fail_on_resume(actor_self, results, until, cancelled, *args, **kwargs):
+            raise tui_history.AttachmentTooLarge(field=err_field)
+
+        with patch.object(tui_supervisor, 'MCP_HOT_WAIT_SECONDS', 5), \
+                patch.object(self.owner, 'emit', on_event), \
+                patch.object(FixtureActor, 'resume_tools', fail_on_resume):
+            self.owner.submit(parent)
+            self.assertTrue(tool_ready.wait(5))
+            huge_body = deepcopy(parent['body'])
+            huge_body['contents'].extend([
+                {'role': 'model', 'parts': [{'functionCall': CALL}]},
+                {'role': 'user', 'parts': [{'functionResponse': {
+                    'id': CALL['id'], 'name': CALL['name'], 'response': {
+                        'result': [
+                            {'type': 'text', 'text': '录屏完成'},
+                            {'type': 'video', 'source': {'type': 'base64', 'media_type': 'video/mp4', 'data': vid_huge}},
+                        ],
+                    },
+                }}]},
+            ])
+            fin_id = str(uuid4())
+            fin_done = Event()
+            self.owner.finish_tools({
+                'request_id': fin_id, 'previous_request_id': parent['request_id'],
+                'api_token_id': 3, 'body': huge_body,
+            }, fin_done)
+            self.assertTrue(fin_done.wait(5))
+            self.assertEqual([e[1] for e in control_events if e[0] == fin_id], ['tools_finished'])
+
+            child = self._submission(huge_body['contents'], messages=True, tools=True)
+            child.update(
+                previous_tool_attempt=parent['request_id'],
+                previous_tool_revision=self.revision,
+                credential_snapshot=deepcopy(parent['credential_snapshot']),
+            )
+            self.owner.submit(child)
+            while True:
+                ev_kind, req, ev_data = self.events.get(timeout=5)
+                if req == child['request_id'] and ev_kind in ('rejected', 'job_finalized'):
+                    self.assertEqual(ev_kind, 'rejected', ev_data)
+                    self.assertEqual(ev_data.get('code'), 'media_too_large')
+                    self.assertTrue(ev_data.get('before_send'))
+                    self.assertEqual(ev_data.get('input_code'), 'media_too_large')
+                    self.assertEqual(ev_data.get('input_field'), err_field)
+                    break
+            # 脏进程已关闭且不留 unresolved 墓碑，检查点干净回落 empty
+            self.assertFalse(self.actors[0].alive())
+            self.assertEqual(list(self.root.rglob('unresolved/*.json')), [])
+
+        # 客户端缩小视频后重提同批次：首试报可分叉的 gemini_pending_results_mismatch（非 session_uncertain），
+        # 网关随即以 tui_history_fork=True 重发并经冷导入把缩小后的视频送达新进程完成续答。
+        shrunk_contents = [
+            *head,
+            {'role': 'model', 'parts': [{'functionCall': CALL}]},
+            {'role': 'user', 'parts': [{'functionResponse': {
+                'id': CALL['id'], 'name': CALL['name'], 'response': {
+                    'result': [
+                        {'type': 'text', 'text': '录屏完成'},
+                        {'type': 'video', 'source': {'type': 'base64', 'media_type': 'video/mp4', 'data': vid_small}},
+                    ],
+                },
+            }}]},
+        ]
+        with self.assertRaisesRegex(InputError, 'gemini_pending_results_mismatch'):
+            self._send(shrunk_contents, messages=True, tools=True)
+        retry_diag = self._send(shrunk_contents, messages=True, tools=True, fork=True)
+        self.assertIsInstance(retry_diag, dict)
+        self.assertIsInstance(self.actors[-1].seed, tuple)
+        seed_media = self.actors[-1].seed[1]
+        self.assertEqual(len(seed_media), 1)
+        self.assertEqual(seed_media[0]['mimeType'], 'video/mp4')
+        self.assertEqual(seed_media[0]['type'], 'video')
+        self.assertEqual(seed_media[0]['data'], vid_small)
+
+        # 匿名（无 client_session）热工具轮同样在超限后关闭脏进程并发 before_send rejected，
+        # 随后由网关下发 tui_history_fork=True（仍无 client_session）直接经冷导入成功透传缩小视频。
+        anon_parent = self._submission(head, messages=True, tools=True)
+        anon_parent.pop('client_session', None)
+        anon_tool_ready = Event()
+
+        def on_anon_event(kind, req=None, **kw):
+            emit(kind, req, **kw)
+            if req == anon_parent['request_id'] and kw.get('event', {}).get('native_tool_pending'):
+                anon_tool_ready.set()
+            if kind in ('control_error', 'tools_finished'):
+                control_events.append((req, kind, kw))
+
+        with patch.object(tui_supervisor, 'MCP_HOT_WAIT_SECONDS', 5), \
+                patch.object(self.owner, 'emit', on_anon_event), \
+                patch.object(FixtureActor, 'resume_tools', fail_on_resume):
+            self.owner.submit(anon_parent)
+            self.assertTrue(anon_tool_ready.wait(5))
+            anon_actor = self.actors[-1]
+            anon_fin_id = str(uuid4())
+            anon_fin_done = Event()
+            self.owner.finish_tools({
+                'request_id': anon_fin_id, 'previous_request_id': anon_parent['request_id'],
+                'api_token_id': 3, 'body': huge_body,
+            }, anon_fin_done)
+            self.assertTrue(anon_fin_done.wait(5))
+            self.assertEqual([e[1] for e in control_events if e[0] == anon_fin_id], ['tools_finished'])
+
+            anon_child = self._submission(huge_body['contents'], messages=True, tools=True)
+            anon_child.pop('client_session', None)
+            anon_child.update(
+                previous_tool_attempt=anon_parent['request_id'],
+                previous_tool_revision=self.revision,
+                credential_snapshot=deepcopy(anon_parent['credential_snapshot']),
+            )
+            self.owner.submit(anon_child)
+            while True:
+                ev_kind, req, ev_data = self.events.get(timeout=5)
+                if req == anon_child['request_id'] and ev_kind in ('rejected', 'job_finalized'):
+                    self.assertEqual(ev_kind, 'rejected', ev_data)
+                    self.assertTrue(ev_data.get('before_send'))
+                    self.assertEqual(ev_data.get('input_code'), 'media_too_large')
+                    self.assertEqual(ev_data.get('input_field'), err_field)
+                    break
+            self.assertFalse(anon_actor.alive())
+
+        anon_retry = self._submission(shrunk_contents, messages=True, tools=True, fork=True)
+        anon_retry.pop('client_session', None)
+        self.owner.submit(anon_retry)
+        while True:
+            ev_kind, req, ev_data = self.events.get(timeout=5)
+            if req == anon_retry['request_id'] and ev_kind in ('rejected', 'job_finalized'):
+                self.assertEqual(ev_kind, 'job_finalized', ev_data)
+                self.assertEqual(ev_data.get('status'), 'completed', ev_data)
+                break
+        self.assertIsInstance(self.actors[-1].seed, tuple)
+        anon_seed_media = self.actors[-1].seed[1]
+        self.assertEqual(len(anon_seed_media), 1)
+        self.assertEqual(anon_seed_media[0]['mimeType'], 'video/mp4')
+        self.assertEqual(anon_seed_media[0]['data'], vid_small)
 
     def _scope_hash(self, token=3):
         """计算当前测试会话对应的监督器公开作用域散列。@param token 令牌编号。@return 64 位小写十六进制散列。"""
@@ -5217,5 +5379,115 @@ class PdfSupportTests(TestCase):
             )
         self.assertEqual(str(bad_media.exception), 'agy_tui_unverified_answer')
         self.assertEqual(bad_media.exception.diagnostic_code, 'unverified_user_media')
+
+    def test_video_tool_result_steer_transcript_verification_and_media_too_large_rejection(self):
+        """核对视频 tool_result 抽取与 steer 提示、_answer 放行 video/* 转录，以及忙态超限向上透传 media_too_large。@return 无。"""
+        from agy_runtime import tui_caller_tools, tui_history, tui_messages_history
+
+        vid_b64 = base64.b64encode(b'synthetic-video-payload').decode('ascii')
+        ordered = [{
+            'id': 'c-vid',
+            'name': 'Capture',
+            'response': {
+                'result': [
+                    {'type': 'text', 'text': '已录屏'},
+                    {'type': 'video', 'source': {'type': 'base64', 'media_type': 'video/mp4', 'data': vid_b64}},
+                    {'type': 'document', 'title': 'clip.mov', 'source': {'type': 'base64', 'media_type': 'video/quicktime', 'data': vid_b64}},
+                ],
+            },
+        }]
+        self.assertTrue(tui_messages_history.has_tool_result_media(ordered))
+        extracted = tui_messages_history.extract_tool_result_media(ordered, contents_index=2)
+        self.assertEqual(len(extracted[0]['_steer_images']), 2)
+        self.assertEqual(extracted[0]['_steer_images'][0]['type'], 'video')
+        self.assertEqual(
+            extracted[0]['_steer_images'][0]['field'],
+            '/body/contents/2/parts/0/functionResponse/response/result/1/source/data',
+        )
+        self.assertEqual(extracted[0]['_steer_images'][1]['mimeType'], 'video/quicktime')
+        self.assertEqual(extracted[0]['response']['result'][1]['source']['video'], 1)
+        self.assertEqual(extracted[0]['response']['result'][2]['source']['video'], 2)
+
+        plan = tui_caller_tools.plan_steer(extracted)
+        self.assertIsNotNone(plan)
+        self.assertEqual(len(plan.steer_images), 2)
+        self.assertIn('第 1-2 个媒体附件', plan.steer_text)
+
+        # 冷历史归档同步抽取 video 块并写入 video 编号引用
+        hist_turns = [{'role': 'user', 'parts': [{'functionResponse': {'id': 'c-vid', 'name': 'Capture', 'response': ordered[0]['response']}}]}]
+        archive = tui_history.client_history(hist_turns, messages=True)
+        self.assertEqual([item['mimeType'] for item in archive.images], ['video/mp4', 'video/quicktime'])
+        self.assertIn('"video":1', ''.join(archive.pages))
+        self.assertIn('"video":2', ''.join(archive.pages))
+        self.assertNotIn(vid_b64, ''.join(archive.pages))
+
+        # _answer 对主轮与忙态 steer 的 USER_INPUT.media 均放行 video/* MIME
+        home = self.root / 'video-transcript-home'
+        session = '33333333-3333-4333-8333-333333333333'
+        transcript = home / '.gemini/antigravity-cli/brain' / session / '.system_generated/logs/transcript_full.jsonl'
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        model = 'gemini-4-hydrogen-high'
+        transcript.write_text(''.join(json.dumps(r) + '\n' for r in [
+            {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\n看视频\n</USER_REQUEST>\n',
+             'media': [{'mime_type': 'video/mp4', 'uri': 'file:///1.mp4'}]},
+            {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE', 'model': model,
+             'content': '', 'tool_calls': [{'name': 'mcp_flowercaller_Capture', 'args': {}}]},
+            {'step_index': 2, 'type': 'GENERIC', 'source': 'MODEL', 'status': 'DONE', 'content': 'ok'},
+            {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nsteer-vid\n</USER_REQUEST>\n',
+             'media': [{'mime_type': 'video/quicktime', 'uri': 'file:///2.mov'}]},
+            {'step_index': 4, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE', 'model': model,
+             'content': '视频内容已解析'},
+        ]), encoding='utf-8')
+        _, ans, _, _, prog = interactive._answer(
+            home, session, -1, '看视频', model, after_planner=1,
+            image_count=1, steered_prompts=('steer-vid',), steered_image_counts=(1,),
+        )
+        self.assertEqual(ans['text'], '视频内容已解析')
+        self.assertTrue(prog.steers_confirmed)
+
+        # 忙态 _steer_messages 遇到 AttachmentTooLarge 直接透传 media_too_large，不降级或改写为 native_tool_mismatch
+        conv = object.__new__(interactive.Conversation)
+        conv.work = self.root
+        conv.home = home
+        conv.resume = session
+        conv.after_planner = 1
+        conv.attachment_bar_dirty = False
+        conv.caller = SimpleNamespace(native_turn_expired=lambda *a, **k: False)
+        conv._steer_backend_ack_enabled = lambda: False
+
+        class _ReadyTerm:
+            def __init__(self):
+                self.pending = bytearray()
+                self.prompt_submit_at = None
+                self.projection = SimpleNamespace(
+                    _visible_rows=lambda: ['─' * 24, '>', '─' * 24, '? for shortcuts'],
+                    busy=lambda: True,
+                    queued_count=lambda: 0,
+                )
+            def advance(self, *_a, **_k):
+                return False
+
+        conv.terminal = _ReadyTerm()
+        err_field = '/body/contents/2/parts/0/functionResponse/response/result/1/source/data'
+        with patch.object(
+            tui_history, 'attach_images',
+            side_effect=tui_history.AttachmentTooLarge(field=err_field),
+        ):
+            with self.assertRaises(tui_history.AttachmentTooLarge) as ctx:
+                conv._steer_messages(
+                    ('steer-vid',), time.monotonic() + 5, Event(),
+                    allow_fallback=False,
+                    images=extracted[0]['_steer_images'],
+                )
+        self.assertEqual(str(ctx.exception), 'media_too_large')
+        self.assertEqual(ctx.exception.field, err_field)
+
+        # _image_order_note 含视频时描述为媒体附件，纯图片时维持原有文案
+        self.assertIn('媒体附件', tui_supervisor._image_order_note(2, 1, has_video=True))
+        self.assertIn('图片', tui_supervisor._image_order_note(2, 1, has_video=False))
+
+
 
 

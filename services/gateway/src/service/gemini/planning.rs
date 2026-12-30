@@ -1416,14 +1416,23 @@ impl GeminiService {
                 None
             };
             let previous_replay = registry.replays.insert(receipt.key.clone(), replay.clone());
+            // 无显式会话绑定的热工具源已确认收口后，本机无磁盘检查点可恢复；
+            // 沿原回执发送权直接启用独立历史导入（tui_history_fork=true），
+            // 避免匿名工具续轮因同时缺少 client_session 与 tui_history_fork 被监督器按普通输入拒为 400。
+            let unbound_closed_source = explicit_session.is_none()
+                && receipt.closed_tui_tool_source()
+                && paired_tool_history(body);
             let independent_history = key.history_fork.is_some()
                 || missing_hot_turn
+                || unbound_closed_source
                 || updated_retry
                 || recovering && key.followup.is_some();
             let history_fork_detail = if independent_history {
                 key.history_fork_detail.clone().or_else(|| {
                     Some(HistoryForkDiagnostic::simple(if missing_hot_turn {
                         "missing_hot_turn"
+                    } else if unbound_closed_source {
+                        "source_closed"
                     } else if updated_retry {
                         "updated_retry"
                     } else if recovering && key.followup.is_some() {

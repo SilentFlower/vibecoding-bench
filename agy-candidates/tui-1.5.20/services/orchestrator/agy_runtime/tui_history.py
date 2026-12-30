@@ -26,6 +26,8 @@ PAGE_BYTES = 2 * 1024
 NATIVE_USER_BYTES = 192000
 IMAGE_SUFFIXES = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/gif': '.gif',
                   'image/webp': '.webp', 'image/bmp': '.bmp', 'image/tiff': '.tiff'}
+VIDEO_SUFFIXES = {'video/mp4': '.mp4', 'video/webm': '.webm', 'video/quicktime': '.mov', 'video/x-msvideo': '.avi'}
+MEDIA_SUFFIXES = {**IMAGE_SUFFIXES, **VIDEO_SUFFIXES}
 
 # 正常整批附件准备实测最长约 5.8 秒。给单次无进展留出两倍余量，每张确认后重新计时。
 ATTACHMENT_STALL_SECONDS = 12.
@@ -40,6 +42,14 @@ class AttachmentStalled(InputError):
         super().__init__('agy_tui_execution_failed')
         self.expected = expected
         self.observed = observed
+
+
+class AttachmentTooLarge(InputError):
+    """原厂编辑区明确拒挂超限附件，立即返回 400 而不必等待停滞超时。"""
+
+    def __init__(self, *, field=None):
+        """记录超限附件字段位置。@param field 原始请求字段或空。@return 无。"""
+        super().__init__('media_too_large', field=field or '/body/contents')
 
 
 def _invalid(field):
@@ -192,7 +202,26 @@ def _attachment_count(terminal):
     return None if line.startswith(('▸', '▾')) and '📎' in line else 0
 
 
-def _wait_attachment_count(terminal, expected, until, cancelled):
+def _editor_media_too_large(terminal, filename):
+    """检测原厂编辑框是否已针对当前粘贴文件打印超限拒挂提示。
+    @param terminal 受管终端。@param filename 当前粘贴的临时文件名。@return 命中超限拒挂时为真。
+    """
+    rows = [row.strip() for row in terminal.projection._visible_rows() if row.strip()]
+    bottom = next((i for i in reversed(range(len(rows))) if rows[i].startswith('─')), -1)
+    if bottom < 2:
+        return False
+    top = next((i for i in reversed(range(bottom)) if rows[i].startswith('─')), -1)
+    if top < 0 or top + 1 >= bottom:
+        return False
+    # 仅扫描底部两条分隔线夹住的编辑区，避免聊天历史文本伪造错误提示。
+    editor_lines = rows[top + 1:bottom]
+    if not editor_lines[0].startswith('>'):
+        return False
+    editor_text = re.sub(r'\s+', ' ', ' '.join(editor_lines))
+    return re.search(rf"couldn't attach {re.escape(filename)}:\s*media too large:", editor_text) is not None
+
+
+def _wait_attachment_count(terminal, expected, until, cancelled, *, filename=None, field=None):
     started = time.monotonic()
     # 原厂长历史全屏重绘可超过一次 50ms 的终端轮询，反复调整窗口会打断下一帧。
     redraw_delay = .25
@@ -201,6 +230,8 @@ def _wait_attachment_count(terminal, expected, until, cancelled):
         count = _attachment_count(terminal)
         if not terminal.pending and count == expected:
             return
+        if not terminal.pending and filename and _editor_media_too_large(terminal, filename):
+            raise AttachmentTooLarge(field=field)
         now = time.monotonic()
         if now - started >= ATTACHMENT_STALL_SECONDS:
             raise AttachmentStalled(expected, count)
@@ -213,7 +244,7 @@ def _wait_attachment_count(terminal, expected, until, cancelled):
 
 
 def attach_images(images, workspace, terminal, until, cancelled, *, clear_previous=False):
-    """将已校验的附件按顺序粘贴到原厂编辑区。@param images 本轮图片。@param workspace 本会话的受管目录。
+    """将已校验的媒体附件按顺序粘贴到原厂编辑区。@param images 本轮图片/视频。@param workspace 本会话的受管目录。
     @param terminal 受管终端。@param until 原截止。@param cancelled 取消信号。@param clear_previous 等待前轮附件栏清空。@return 无。
     """
     if images or clear_previous:
@@ -222,12 +253,13 @@ def attach_images(images, workspace, terminal, until, cancelled, *, clear_previo
         return
     with TemporaryDirectory(prefix='input-images-', dir=workspace) as directory:
         for number, item in enumerate(images, 1):
-            path = Path(directory) / (str(number) + IMAGE_SUFFIXES[item['mimeType']])
+            path = Path(directory) / (str(number) + MEDIA_SUFFIXES[item['mimeType']])
             with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
                 stream.write(base64.b64decode(item['data'], validate=True))
             # 只信任编辑框上方的原厂附件栏。历史正文也可能包含相同文字。
             terminal.pending.extend(b'\x1b[200~' + os.fsencode(path) + b'\x1b[201~')
-            _wait_attachment_count(terminal, number, until, cancelled)
+            _wait_attachment_count(terminal, number, until, cancelled,
+                                   filename=path.name, field=item.get('field'))
 
 
 def has_gif(body, *, messages):
@@ -269,7 +301,7 @@ def inline_media(part, field, role, *, allow_pdf=False):
     if not isinstance(mime, str) or not mime:
         raise InputError('agy_tui_input_unsupported', field=path + '/' + mime_key, diagnostic_code='invalid_gemini_media')
     is_pdf = allow_pdf and mime == pdf_render.PDF_MIME
-    if not is_pdf and mime not in IMAGE_SUFFIXES:
+    if not is_pdf and mime not in MEDIA_SUFFIXES:
         raise InputError('agy_tui_input_unsupported', field=path + '/' + mime_key, diagnostic_code='unsupported_gemini_media_type')
     if set(inline) - {mime_key, 'data', 'displayName'} or not isinstance(inline.get('displayName', ''), str):
         raise InputError('agy_tui_input_unsupported', field=path, diagnostic_code='invalid_gemini_media')
@@ -281,10 +313,12 @@ def inline_media(part, field, role, *, allow_pdf=False):
             raise InputError('invalid_gemini_media', field=path + '/data') from None
         raise InputError('agy_tui_input_unsupported', field=path + '/data',
                          diagnostic_code=code) from None
-    result = {'type': 'pdf' if is_pdf else 'image', 'mimeType': item['mimeType'], 'data': item['inlineData'],
+    kind = 'pdf' if is_pdf else ('video' if mime in VIDEO_SUFFIXES else 'image')
+    result = {'type': kind, 'mimeType': item['mimeType'], 'data': item['inlineData'],
               **({'displayName': inline['displayName']} if 'displayName' in inline else {})}
-    if is_pdf:
-        result['field'] = path + '/data'
+    if is_pdf or kind == 'video':
+        # 保留标准输入字段供 PDF 渲染超限与原厂粘贴拒挂超限时精确投影（防重摘要会排除 field）。
+        result['field'] = (field + '/data') if field.endswith('/source') else (path + '/data')
     return result
 
 
@@ -388,10 +422,11 @@ def _image(part, field, role, images, rendered_pdfs=None):
             **({'displayName': display_name} if display_name is not None else {}),
             **({'truncated': True, 'note': rendered.truncation_note} if rendered.truncation_note else {}),
         }
-    image = inline_image(part, field, role)
-    images.append(image)
-    return {'image': len(images), 'mimeType': image['mimeType'],
-            **({'displayName': image['displayName']} if 'displayName' in image else {})}
+    media = inline_image(part, field, role)
+    images.append(media)
+    ref_key = 'video' if media.get('type') == 'video' else 'image'
+    return {ref_key: len(images), 'mimeType': media['mimeType'],
+            **({'displayName': media['displayName']} if 'displayName' in media else {})}
 
 
 def _tool_record(operation, entry, field, images, messages, rendered_pdfs=None):

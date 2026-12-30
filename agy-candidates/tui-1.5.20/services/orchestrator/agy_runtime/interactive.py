@@ -401,8 +401,14 @@ def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None, d
             if not (current_images and index == len(contents) - 1):
                 raise InputError(unsupported, field=location + '/parts')
             # 原厂终端单独回车只保留附件；中性说明使其提交真实附件，不添加用户问题。
+            has_video = any(item.get('type') == 'video' for item in current_images)
             has_pdf = any(item.get('type') == 'pdf' for item in current_images)
-            text = '本轮用户仅提交文档或图片附件。' if has_pdf else '本轮用户仅提交图片附件。'
+            if has_video:
+                text = '本轮用户仅提交视频或媒体附件。'
+            elif has_pdf:
+                text = '本轮用户仅提交文档或图片附件。'
+            else:
+                text = '本轮用户仅提交图片附件。'
         texts.append(text)
     # 含 PDF 或显式推迟时，待展开且确定历史/停放前置图片数量后再按全局 1-based 序号范围拼装名称标签，避免编号错位。
     if current_images and not defer_labels and not any(item.get('type') == 'pdf' for item in current_images):
@@ -1799,7 +1805,8 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                                 if expected_media > 0:
                                     media = row.get('media', [])
                                     if (not isinstance(media, list) or len(media) != expected_media
-                                            or any(not isinstance(item, dict) or not str(item.get('mime_type', '')).startswith('image/')
+                                            or any(not isinstance(item, dict)
+                                                   or not str(item.get('mime_type', '')).startswith(('image/', 'video/'))
                                                    for item in media)):
                                         raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_user_media')
                                 steer_index += 1
@@ -1823,7 +1830,8 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                     if user_step is not None and image_count is not None:
                         media = row.get('media', [])
                         if (not isinstance(media, list) or len(media) != image_count
-                                or any(not isinstance(item, dict) or not str(item.get('mime_type', '')).startswith('image/')
+                                or any(not isinstance(item, dict)
+                                       or not str(item.get('mime_type', '')).startswith(('image/', 'video/'))
                                        for item in media)):
                             raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_user_media')
                     if diagnostic is not None and user_step is not None and after_planner is None:
@@ -2152,9 +2160,15 @@ class Conversation:
             elif self.pending_seed is not None:
                 image, proxy, steps, history_images = self.pending_seed
                 if history_images:
-                    prompt += f'\n\n附件按顺序排列，前 {len(history_images)} 张是旧对话中编号的图片。'
-                    if images:
-                        prompt += f'后 {len(images)} 张是本轮用户的图片。'
+                    has_video = any(item.get('type') == 'video' for item in (*history_images, *images))
+                    if has_video:
+                        prompt += f'\n\n附件按顺序排列，前 {len(history_images)} 个是旧对话中编号的媒体附件。'
+                        if images:
+                            prompt += f'后 {len(images)} 个是本轮用户的媒体附件。'
+                    else:
+                        prompt += f'\n\n附件按顺序排列，前 {len(history_images)} 张是旧对话中编号的图片。'
+                        if images:
+                            prompt += f'后 {len(images)} 张是本轮用户的图片。'
                     images = [*history_images, *images]
                 if len(('<USER_REQUEST>\n' + editor_prompt(prompt) + '\n</USER_REQUEST>\n').encode()) > tui_history.NATIVE_USER_BYTES:
                     raise InputError('agy_tui_input_unsupported', field='/body/contents')
@@ -2566,7 +2580,7 @@ class Conversation:
                     clear_previous=self.attachment_bar_dirty,
                 )
             except InputError as error:
-                if str(error) in ('request_cancelled', 'request_deadline_exceeded'):
+                if str(error) in ('request_cancelled', 'request_deadline_exceeded', 'media_too_large'):
                     raise
                 raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_failed') from None
             except OSError:

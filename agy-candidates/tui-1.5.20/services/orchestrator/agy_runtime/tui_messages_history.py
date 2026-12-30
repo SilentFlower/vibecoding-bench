@@ -8,6 +8,7 @@ _PASSTHROUGH_ERROR_CODES = frozenset((
     'invalid_gemini_media',
     'unsupported_gemini_media_type',
     'pdf_conversion_limit',
+    'media_too_large',
     'agy_pdf_renderer_unavailable',
     'request_cancelled',
     'request_deadline_exceeded',
@@ -15,7 +16,7 @@ _PASSTHROUGH_ERROR_CODES = frozenset((
 
 
 def _block_media_part(block, field):
-    """识别 Messages tool_result 中的标准 base64 图片或 PDF 文档块并构造成统一 inlineData。
+    """识别 Messages tool_result 中的标准 base64 图片、视频或 PDF 文档块并构造成统一 inlineData。
     @param block 工具结果内容块。@param field 当前块字段路径。@return (part字典, source字典, source路径) 或 None。
     """
     if not isinstance(block, dict):
@@ -24,15 +25,19 @@ def _block_media_part(block, field):
     source = block.get('source')
     if not isinstance(source, dict) or source.get('type') != 'base64':
         return None
-    if kind == 'image':
+    if kind in ('image', 'video'):
         part = {'inlineData': {'mimeType': source.get('media_type'), 'data': source.get('data')}}
         return part, source, f'{field}/source'
-    if kind == 'document' and source.get('media_type') == pdf_render.PDF_MIME:
-        inline = {'mimeType': pdf_render.PDF_MIME, 'data': source.get('data')}
-        title = block.get('title')
-        if isinstance(title, str) and title:
-            inline['displayName'] = title
-        return {'inlineData': inline}, source, f'{field}/source'
+    if kind == 'document':
+        from . import tui_history
+
+        media_type = source.get('media_type')
+        if media_type == pdf_render.PDF_MIME or media_type in tui_history.MEDIA_SUFFIXES:
+            inline = {'mimeType': media_type, 'data': source.get('data')}
+            title = block.get('title')
+            if isinstance(title, str) and title:
+                inline['displayName'] = title
+            return {'inlineData': inline}, source, f'{field}/source'
     return None
 
 
@@ -158,10 +163,12 @@ def extract_tool_result_media(ordered, *, until=None, cancelled=None, budget=Non
                 if rendered.truncation_note:
                     item_notes.append(rendered.truncation_note)
             else:
-                item_images.append(media)
+                # 保留源字段路径供忙态 steer 挂图识别超限时精确投影回公开响应。
+                item_images.append({**media, 'field': path + '/data'})
                 global_count += 1
+                ref_key = 'video' if media.get('type') == 'video' else 'image'
                 reference = {
-                    'image': global_count,
+                    ref_key: global_count,
                     'mimeType': media['mimeType'],
                     **({'displayName': media['displayName']} if 'displayName' in media else {}),
                 }

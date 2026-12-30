@@ -496,6 +496,7 @@ pub(super) async fn drive(
     let mut tui_terminal_reported = false;
     let mut input_rejected = false;
     let mut unsent_rejection = false;
+    let mut retire_unsent_source = false;
     let mut pre_write_downstream_closed = false;
     let mut registered = false;
     let mut submission_progress = false;
@@ -1140,6 +1141,20 @@ pub(super) async fn drive(
                     && let (Some(kind), Some(path)) = (event["input_code"].as_str(), event["input_field"].as_str())
                 {
                     let error = agy_input_rejection(&format!("{kind}:{path}"));
+                    if kind == "media_too_large"
+                        && previous_tui_tool.is_some()
+                        && !tui_results_delivered
+                        && !output.first_output_ready
+                        && forwarded == 0
+                        && event["before_send"] == true
+                        && event["credential_generation"].as_i64() == Some(snapshot.credential_generation)
+                        && event_environment_matches(&event, location.as_ref())
+                    {
+                        // 忙态热工具轮在工具结果真正送达前因原厂拒挂超限媒体已关闭旧进程并签发写前拒绝：
+                        // 退役失效热源并归还回执资格，允许客户端缩小附件后沿历史接续重提，避免回执锁死 409。
+                        retire_unsent_source = true;
+                        unsent_rejection = true;
+                    }
                     observe_agy_rejection(observation.as_mut(), &error);
                     return Err(error);
                 }
@@ -2204,6 +2219,9 @@ pub(super) async fn drive(
                     .attempt()
                     .is_some_and(|attempt| !attempt.model_observed))
         {
+            if retire_unsent_source {
+                claim.retire_missing_source().await;
+            }
             claim.restore_unsent().await?;
             return result;
         }

@@ -4836,7 +4836,7 @@ assert len(paths) == len(resizes) == 1 and not paths[0].exists()
 
 for part, suffix, code in [
         ({'inlineData':{'mimeType':'audio/wav','data':data}}, 'inlineData/mimeType','unsupported_gemini_media_type'),
-        ({'inline_data':{'mime_type':'video/mp4','data':data}}, 'inline_data/mime_type','unsupported_gemini_media_type'),
+        ({'inline_data':{'mime_type':'video/x-matroska','data':data}}, 'inline_data/mime_type','unsupported_gemini_media_type'),
         ({'inlineData':{'data':data}}, 'inlineData/mimeType','invalid_gemini_media'),
         ({'inlineData':{'mimeType':'image/png','data':'YWJj'}}, 'inlineData/data','invalid_gemini_png'),
         ({'inlineData':{'mimeType':'image/jpeg','data':data}}, 'inlineData/data','invalid_gemini_media'),
@@ -4850,6 +4850,49 @@ for part, suffix, code in [
     else:
         raise AssertionError('输入校验应在提交前拒绝')
     assert not target
+video_b64 = base64.b64encode(b'\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom').decode()
+for mime, ext in (('video/mp4', '.mp4'), ('video/webm', '.webm'), ('video/quicktime', '.mov'), ('video/x-msvideo', '.avi')):
+    v_target = []
+    assert parse({'inline_data': {'mime_type': mime, 'data': video_b64}}, v_target, offset=2) == ('原始问题', [])
+    assert len(v_target) == 1 and v_target[0]['type'] == 'video' and v_target[0]['mimeType'] == mime
+    only_vid = []
+    assert interactive.text_turn({'contents': [{'parts': [{'inlineData': {'mimeType': mime, 'data': video_b64}}]}]},
+                                 current_images=only_vid)[0] == '本轮用户仅提交视频或媒体附件。'
+    # attach_images 正确写出对应视频后缀，且在原厂编辑框打印超限提示（含折行）时秒级抛出 AttachmentTooLarge。
+    vid_paths = []
+    rows[:] = ['旧内容', '─' * 24, '>', '─' * 24, '? for shortcuts']
+    def advance_vid(until, cancelled):
+        if pending:
+            raw_p = bytes(pending)
+            p = Path(raw_p[6:-6].decode())
+            assert p.suffix == ext
+            vid_paths.append(p)
+            pending.clear()
+            rows[:] = ['  ▸ 📎 1 media attached (file)', '', '─' * 24, '>', '─' * 24, '? for shortcuts']
+    terminal.advance = advance_vid
+    with tempfile.TemporaryDirectory() as root:
+        tui_history.attach_images(v_target, Path(root), terminal, None, None)
+    assert len(vid_paths) == 1 and not vid_paths[0].exists()
+    rows[:] = ['旧内容', '─' * 24, '>', '─' * 24, '? for shortcuts']
+    def advance_too_large(until, cancelled):
+        if pending:
+            raw_p = bytes(pending)
+            p = Path(raw_p[6:-6].decode())
+            pending.clear()
+            rows[:] = ['旧内容', '─' * 24, f"> couldn't attach {p.name}:", 'media too large: 52428801 bytes (max 52428800)', '─' * 24, '? for shortcuts']
+    terminal.advance = advance_too_large
+    try:
+        with tempfile.TemporaryDirectory() as root:
+            tui_history.attach_images(v_target, Path(root), terminal, None, None)
+    except tui_history.AttachmentTooLarge as err:
+        assert str(err) == 'media_too_large'
+        assert err.field == '/body/contents/360/parts/5/inline_data/data'
+        assert tui_rejections.public_fields(err) == {
+            'input_field': '/body/contents/360/parts/5/inline_data/data',
+            'input_code': 'media_too_large',
+        }
+    else:
+        raise AssertionError('编辑框出现 media too large 应立即抛 AttachmentTooLarge')
 pdf_bad_target = []
 try:
     parse({'inlineData':{'mimeType':'application/pdf','data':data}}, pdf_bad_target, offset=2)

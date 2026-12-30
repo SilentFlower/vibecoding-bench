@@ -628,6 +628,10 @@ pub(crate) fn agy_input_rejection(code: &str) -> AppError {
             "AGY_PDF_CONVERSION_LIMIT",
             "PDF 转换超过文档数、页数或输出大小上限",
         ),
+        "media_too_large" => (
+            "AGY_MEDIA_TOO_LARGE",
+            "内嵌媒体体积超过上游单文件上限",
+        ),
         "invalid_gemini_png" => ("AGY_INVALID_PNG", "内嵌 PNG 的结构或数据无效"),
         "unsupported_gemini_image_type" => {
             ("AGY_UNSUPPORTED_IMAGE_TYPE", "AGY 内嵌图片仅支持 image/png")
@@ -664,6 +668,27 @@ pub(super) fn public_input_field(kind: &str, field: &str) -> Option<String> {
             {
                 field.push('.');
                 field.push_str(key);
+                if key == "functionResponse" {
+                    // 仅投影标准附件嵌套路径，不透出业务结果自定义键名。
+                    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                        (
+                            Some("parts"),
+                            Some(nested),
+                            Some(nested_key @ ("inlineData" | "inline_data")),
+                            _,
+                        ) => {
+                            if let Ok(nested) = nested.parse::<usize>() {
+                                field.push_str(&format!(".parts[{nested}].{nested_key}"));
+                            }
+                        }
+                        (Some("response"), Some("result"), Some(result_index), Some("source")) => {
+                            if let Ok(result_index) = result_index.parse::<usize>() {
+                                field.push_str(&format!(".response.result[{result_index}].source"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         Some(field)

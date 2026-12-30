@@ -176,6 +176,49 @@ class AgyRuntimeTests(unittest.TestCase):
         self.assertFalse(supported['video/mp4'])
         self.assertNotIn('application/pdf', supported)
 
+    def test_media_capabilities_support_wildcards_normalization_and_video_nonempty(self):
+        """核对 video/* 与 */* 通配匹配、大小写/参数归一化、精确 false 优先及 4 种视频仅验非空字节。@return 无。"""
+        from agy_runtime import input_media
+
+        directory = {'response': {'models': {
+            'gemini-wild': {
+                'model': 36,
+                'supportsImages': False,
+                'supportedMimeTypes': {
+                    'VIDEO/*': True,
+                    'Video/WebM; codecs=vp9': False,
+                },
+            },
+            'gemini-all': {
+                'model': 37,
+                'supportedMimeTypes': {
+                    '*/*': True,
+                    'video/x-msvideo': False,
+                },
+            },
+        }}}
+        decoded = decode_media_support(directory, {'gemini-wild': 36, 'gemini-all': 37})
+        wild = decoded['gemini-wild']
+        self.assertTrue(wild['video/mp4'])
+        self.assertTrue(wild['video/quicktime'])
+        self.assertTrue(wild['video/x-msvideo'])
+        self.assertFalse(wild['video/webm'])
+        self.assertNotIn('application/pdf', wild)
+        self.assertFalse(wild['image/png'])
+
+        all_m = decoded['gemini-all']
+        self.assertTrue(all_m['video/mp4'])
+        self.assertTrue(all_m['video/quicktime'])
+        self.assertFalse(all_m['video/x-msvideo'])
+        self.assertTrue(all_m['application/pdf'])
+
+        raw_b64 = base64.b64encode(b'arbitrary-video-bytes').decode('ascii')
+        for mime in ('video/mp4', 'video/webm', 'video/quicktime', 'video/x-msvideo'):
+            out = input_media.media_part({'inlineData': {'mimeType': mime, 'data': raw_b64}}, '/body/contents/0/parts/0', 'user')
+            self.assertEqual(out, [{'mimeType': mime, 'inlineData': raw_b64}])
+        with self.assertRaises(input_media.InputError):
+            input_media.media_part({'inlineData': {'mimeType': 'video/mp4', 'data': ''}}, '/body/contents/0/parts/0', 'user')
+
     def test_gif_frames_preserve_colors_and_request_budget(self):
         """验证缺省原样、启用后首尾帧和同次请求总量。@return 无。"""
         from PIL import Image

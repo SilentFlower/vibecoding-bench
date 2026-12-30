@@ -94,7 +94,7 @@ use sqlx::AnyPool;
 use usage::AgyUsageRecorder;
 use websearch::{SearchRequest, SearchTurn};
 
-pub(crate) const BODY_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const BODY_LIMIT: usize = 64 * 1024 * 1024;
 const FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// 停放工具轮历史记忆池默认上限（256 MiB），支持通过 `AGY_HISTORY_BUDGET_MIB` 在 16–1024 MiB 范围内覆盖。
 const DEFAULT_HISTORY_BUDGET_MIB: usize = 256;
@@ -115,6 +115,13 @@ const AGY_IMAGE_MIME_TYPES: [&str; 8] = [
     "image/bmp",
     "image/tiff",
     "image/avif",
+];
+/// AGY 1.6.1 原生 TUI 附件通道支持的视频 MIME 白名单。
+const AGY_VIDEO_MIME_TYPES: [&str; 4] = [
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+    "video/x-msvideo",
 ];
 
 /// 随原生工具轮保留的许可，下一HTTP请求共享同一份所有权。

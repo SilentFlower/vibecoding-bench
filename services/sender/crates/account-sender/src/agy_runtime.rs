@@ -1017,7 +1017,7 @@ impl AgyPool {
                     match kind {
                         "invalid_gemini_png" | "invalid_gemini_media"
                         | "unsupported_gemini_media_type" | "unsupported_gemini_image_type"
-                        | "gif_conversion_limit" | "pdf_conversion_limit"
+                        | "gif_conversion_limit" | "pdf_conversion_limit" | "media_too_large"
                         | "agy_pdf_renderer_unavailable" | "agy_tui_session_busy" => {
                             return Ok(json!({"input_rejection":code}));
                         }
@@ -3004,6 +3004,7 @@ for line in sys.stdin:
         let deadline = || Instant::now() + Duration::from_secs(5);
         for code in [
             "pdf_conversion_limit:/body/contents/2/parts/0/functionResponse/response/result/1/source/data",
+            "media_too_large:/body/contents/2/parts/0/functionResponse/response/result/1/source/data",
             "agy_pdf_renderer_unavailable",
             "invalid_gemini_media",
             "invalid_gemini_png",

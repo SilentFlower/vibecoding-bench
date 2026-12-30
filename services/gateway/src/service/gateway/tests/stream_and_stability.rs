@@ -837,6 +837,23 @@ fn count_tokens_agy_estimator_handles_utf8_cjk_tools_system_and_media_safely() {
     });
     let image_tokens = super::estimate_agy_count_tokens(&with_image);
     assert!((1024..2048).contains(&image_tokens));
+
+    // 大体积 base64 视频（type=video 与 type=document）同样按有界体积估算，不按字符计数撑爆上下文。
+    let huge_video_b64 = "A".repeat(4_000_000);
+    for block in [
+        json!({"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": huge_video_b64}}),
+        json!({"type": "document", "source": {"type": "base64", "media_type": "video/webm", "data": huge_video_b64}}),
+    ] {
+        let with_video = json!({
+            "model": "gemini-4-neon",
+            "messages": [{"role": "user", "content": [block]}]
+        });
+        let video_tokens = super::estimate_agy_count_tokens(&with_video);
+        assert!(
+            (256..=8300).contains(&video_tokens),
+            "大视频估算应保持有界，实际={video_tokens}"
+        );
+    }
 }
 
 #[test]

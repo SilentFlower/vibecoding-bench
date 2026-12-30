@@ -25,7 +25,8 @@ use crate::service::tui_tool_history::compacted_summary;
 
 use super::websearch::SEARCH_TOOL;
 use super::{
-    AGY_IMAGE_MIME_TYPES, gemini_thinking_budget_tier, gemini_thinking_level_tier, prompt_blocked,
+    AGY_IMAGE_MIME_TYPES, AGY_VIDEO_MIME_TYPES, gemini_thinking_budget_tier,
+    gemini_thinking_level_tier, prompt_blocked,
 };
 
 const IMAGE_BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -626,7 +627,7 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
             for block in blocks {
                 let part = match (role, block["type"].as_str()) {
                     (_, Some("text")) => json!({"text": text(&block["text"])?}),
-                    ("user", Some("image")) if block["source"]["type"] == "base64" => json!({
+                    ("user", Some("image" | "video")) if block["source"]["type"] == "base64" => json!({
                         "inlineData": {
                             "mimeType": text(&block["source"]["media_type"])?,
                             "data": text(&block["source"]["data"])?,
@@ -637,7 +638,10 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
                         match source["type"].as_str() {
                             Some("base64") => {
                                 let media_type = text(&source["media_type"])?;
-                                if media_type != "application/pdf" {
+                                if media_type != "application/pdf"
+                                    && !AGY_VIDEO_MIME_TYPES.contains(&media_type)
+                                    && !AGY_IMAGE_MIME_TYPES.contains(&media_type)
+                                {
                                     return Err(invalid("反重力 Messages 暂不支持此类文档媒体类型"));
                                 }
                                 let data = text(&source["data"])?;
@@ -1196,9 +1200,10 @@ pub(super) fn error_response(error: AppError) -> Response {
 }
 
 fn error_payload(error: AppError) -> (StatusCode, Value) {
-    let code = match &error {
-        AppError::AgyTuiSession { reason, .. } => Some(*reason),
-        _ => None,
+    let (code, field) = match &error {
+        AppError::AgyTuiSession { reason, .. } => (Some(*reason), None),
+        AppError::AgyInput { reason, field, .. } => (Some(*reason), field.clone()),
+        _ => (None, None),
     };
     let (status, body) = super::gemini_error_body(error);
     let message = body["error"]["message"].as_str().unwrap_or("AGY 请求失败");
@@ -1214,6 +1219,9 @@ fn error_payload(error: AppError) -> (StatusCode, Value) {
     let mut payload = json!({"type": "error", "error": {"type": kind, "message": message}});
     if let Some(code) = code {
         payload["error"]["code"] = json!(code);
+    }
+    if let Some(field) = field {
+        payload["error"]["field"] = json!(field);
     }
     (status, payload)
 }
@@ -1723,7 +1731,7 @@ mod tests {
         assert_eq!(parts[3], json!({"text": "纯文背景"}));
         assert_eq!(parts[4], json!({"text": "[Document: notes.txt]\n第一行\n第二行"}));
 
-        // 拒绝 url / file 来源、非 PDF base64、非 text/plain 文本与 assistant 角色 document。
+        // 拒绝 url / file 来源、非受支持 base64 文档、非 text/plain 文本与 assistant 角色 document。
         for bad in [
             json!({"messages": [{"role": "user", "content": [{"type": "document", "source": {"type": "url", "url": "https://example.invalid/a.pdf"}}]}]}),
             json!({"messages": [{"role": "user", "content": [{"type": "document", "source": {"type": "file", "file_id": "file_1"}}]}]}),
@@ -1733,6 +1741,68 @@ mod tests {
         ] {
             assert!(convert_request(&bad).is_err(), "应拒绝非法 document: {bad}");
         }
+    }
+
+    /// 核对用户消息 video/document/image 块按 media_type 投影为视频 inlineData，以及 AgyInput 结构化错误码与字段投影。@return 无。
+    #[test]
+    fn user_video_blocks_and_structured_agy_input_error_payload() {
+        let req = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "video",
+                        "source": {"type": "base64", "media_type": "video/mp4", "data": "AAAA"}
+                    },
+                    {
+                        "type": "document",
+                        "title": "clip.mov",
+                        "context": "录屏说明",
+                        "source": {"type": "base64", "media_type": "video/quicktime", "data": "BBBB"}
+                    },
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": "video/webm", "data": "CCCC"}
+                    },
+                    {
+                        "type": "document",
+                        "source": {"type": "base64", "media_type": "video/x-msvideo", "data": "DDDD"}
+                    }
+                ]
+            }]
+        });
+        let converted = convert_request(&req).unwrap();
+        let parts = converted["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[0], json!({"inlineData": {"mimeType": "video/mp4", "data": "AAAA"}}));
+        assert_eq!(parts[1], json!({"text": "录屏说明"}));
+        assert_eq!(
+            parts[2],
+            json!({"inlineData": {"mimeType": "video/quicktime", "data": "BBBB", "displayName": "clip.mov"}})
+        );
+        assert_eq!(parts[3], json!({"inlineData": {"mimeType": "video/webm", "data": "CCCC"}}));
+        assert_eq!(parts[4], json!({"inlineData": {"mimeType": "video/x-msvideo", "data": "DDDD"}}));
+
+        // 拒绝非 base64 来源 video 与 assistant 角色 video。
+        for bad in [
+            json!({"messages": [{"role": "user", "content": [{"type": "video", "source": {"type": "url", "url": "https://example.invalid/a.mp4"}}]}]}),
+            json!({"messages": [{"role": "user", "content": [{"type": "video", "source": {"type": "file", "file_id": "f1"}}]}]}),
+            json!({"messages": [{"role": "assistant", "content": [{"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "AAAA"}}]}]}),
+        ] {
+            assert!(convert_request(&bad).is_err(), "应拒绝非法 video: {bad}");
+        }
+
+        // Messages 错误体（JSON 与 SSE error 事件共用 error_payload）对 AgyInput 输出结构化 code 与 field。
+        let (status, payload) = super::error_payload(AppError::AgyInput {
+            reason: "AGY_MEDIA_TOO_LARGE",
+            message: "内嵌媒体体积超过上游单文件上限",
+            field: Some("contents[0].parts[1].inlineData".into()),
+        });
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(payload["type"], "error");
+        assert_eq!(payload["error"]["type"], "invalid_request_error");
+        assert_eq!(payload["error"]["code"], "AGY_MEDIA_TOO_LARGE");
+        assert_eq!(payload["error"]["field"], "contents[0].parts[1].inlineData");
     }
 
     #[test]

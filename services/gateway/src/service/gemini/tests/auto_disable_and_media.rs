@@ -2356,3 +2356,432 @@ async fn agy_tui_empty_non_terminal_completion_does_not_poison_replay_and_allows
     server_hot.abort();
     server.abort();
 }
+
+/// 核对 4 种原生视频在 Gemini/Messages 双入口媒体采集、64 MiB 正文上限、media_too_large 映射与嵌套字段投影。@return 无。
+#[tokio::test]
+async fn video_media_collection_body_limit_and_nested_media_too_large_projection() {
+    use axum::body::to_bytes;
+
+    assert_eq!(BODY_LIMIT, 64 * 1024 * 1024);
+
+    // 1. Gemini inlineData、functionResponse.parts 及 Messages tool_result 均采集全部 4 种视频 MIME。
+    let gemini_videos = json!({
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"inlineData": {"mimeType": "video/mp4", "data": "AAAA"}},
+                    {"inline_data": {"mime_type": "video/webm", "data": "BBBB"}},
+                    {"inlineData": {"mimeType": "video/quicktime", "data": "CCCC"}},
+                    {"functionResponse": {
+                        "id": "c1", "name": "Grab", "response": {"ok": true},
+                        "parts": [{"inlineData": {"mimeType": "video/x-msvideo", "data": "DDDD"}}]
+                    }}
+                ]
+            }
+        ]
+    });
+    assert_eq!(
+        requested_media(&gemini_videos, false).unwrap(),
+        BTreeSet::from(["video/mp4", "video/webm", "video/quicktime", "video/x-msvideo"])
+    );
+
+    let msg_tool_videos = json!({
+        "contents": [{
+            "role": "user",
+            "parts": [{
+                "functionResponse": {
+                    "id": "c1", "name": "Read",
+                    "response": {
+                        "result": [
+                            {"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "AAAA"}},
+                            {"type": "document", "source": {"type": "base64", "media_type": "video/quicktime", "data": "BBBB"}},
+                            {"type": "image", "source": {"type": "base64", "media_type": "video/webm", "data": "CCCC"}},
+                            {"type": "document", "source": {"type": "base64", "media_type": "video/x-msvideo", "data": "DDDD"}}
+                        ]
+                    }
+                }
+            }]
+        }]
+    });
+    assert_eq!(
+        requested_media(&msg_tool_videos, true).unwrap(),
+        BTreeSet::from(["video/mp4", "video/webm", "video/quicktime", "video/x-msvideo"])
+    );
+
+    // 非白名单视频容器（如 video/x-matroska）仍返回 AGY_UNSUPPORTED_MEDIA_TYPE。
+    let bad_video = json!({
+        "contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "video/x-matroska", "data": "AAAA"}}]}]
+    });
+    assert!(matches!(
+        requested_media(&bad_video, false).unwrap_err(),
+        AppError::AgyInput { reason: "AGY_UNSUPPORTED_MEDIA_TYPE", .. }
+    ));
+    let bad_tool_video = json!({
+        "contents": [{"role": "user", "parts": [{
+            "functionResponse": {
+                "id": "c1", "name": "Read",
+                "response": {"result": [{"type": "video", "source": {"type": "base64", "media_type": "video/x-matroska", "data": "AAAA"}}]}
+            }
+        }]}]
+    });
+    assert!(matches!(
+        requested_media(&bad_tool_video, true).unwrap_err(),
+        AppError::AgyInput { reason: "AGY_UNSUPPORTED_MEDIA_TYPE", .. }
+    ));
+
+    // 2. media_too_large 映射为 HTTP 400 AGY_MEDIA_TOO_LARGE，并精确投影顶层与 functionResponse 嵌套字段。
+    for (raw_code, expected_field) in [
+        ("media_too_large:/body/contents", "contents"),
+        ("media_too_large:/body/contents/0/parts/1/inlineData/data", "contents[0].parts[1].inlineData"),
+        (
+            "media_too_large:/body/contents/2/parts/0/functionResponse/parts/0/inlineData/data",
+            "contents[2].parts[0].functionResponse.parts[0].inlineData",
+        ),
+        (
+            "media_too_large:/body/contents/2/parts/0/functionResponse/response/result/1/source/data",
+            "contents[2].parts[0].functionResponse.response.result[1].source",
+        ),
+    ] {
+        let err = agy_input_rejection(raw_code);
+        assert!(
+            matches!(&err, AppError::AgyInput {
+                reason: "AGY_MEDIA_TOO_LARGE",
+                field: Some(actual),
+                ..
+            } if actual == expected_field),
+            "raw_code={raw_code}, got={err:?}"
+        );
+        let (g_status, g_body) = gemini_error_body(agy_input_rejection(raw_code));
+        assert_eq!(g_status, StatusCode::BAD_REQUEST);
+        assert_eq!(g_body["error"]["details"][0]["reason"], "AGY_MEDIA_TOO_LARGE");
+        assert_eq!(g_body["error"]["details"][1]["fieldViolations"][0]["field"], expected_field);
+
+        let m_resp = messages::error_response(agy_input_rejection(raw_code));
+        assert_eq!(m_resp.status(), StatusCode::BAD_REQUEST);
+        let m_bytes = to_bytes(m_resp.into_body(), 4096).await.unwrap();
+        let m_json: Value = serde_json::from_slice(&m_bytes).unwrap();
+        assert_eq!(m_json["error"]["code"], "AGY_MEDIA_TOO_LARGE");
+        assert_eq!(m_json["error"]["field"], expected_field);
+    }
+}
+
+/// 核对热工具轮忙态挂图在工具结果送达前遇 media_too_large 写前拒绝时：
+/// 网关返回 400 AGY_MEDIA_TOO_LARGE（带精确嵌套字段）、退役旧热源并还原回执为 ready，
+/// 随后客户端缩小附件重提同批次可沿 Continuation::History 恢复而不触发 409。@return 无。
+#[tokio::test]
+async fn hot_tool_media_too_large_restores_receipt_and_allows_shrunk_retry() {
+    use axum::{Router, routing::get};
+    use tokio::net::TcpListener;
+
+    let (service, token, mut turn, base_backfill) = side_query_tool_turn_fixture().await;
+    let model = "gemini-synthetic";
+    let session = "7777777777777777777777777777777777777777777777777777777777777777";
+    let revision = "b".repeat(64);
+    let prev_attempt = "prev-hot-vid-too-large";
+    let attempt_id = Uuid::new_v4().to_string();
+    let deadline = Instant::now() + Duration::from_secs(60);
+
+    let mut huge_backfill = base_backfill.clone();
+    huge_backfill["contents"][2]["parts"][0]["functionResponse"]["response"] = json!({
+        "result": [
+            {"type": "text", "text": "已录屏"},
+            {"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "QUFBQUFBQUFB"}}
+        ]
+    });
+    let mut shrunk_backfill = base_backfill.clone();
+    shrunk_backfill["contents"][2]["parts"][0]["functionResponse"]["response"] = json!({
+        "result": [
+            {"type": "text", "text": "已录屏"},
+            {"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "QWE="}}
+        ]
+    });
+
+    // 模拟真实热续流：先下发 request_accepted（推进 registered/submission_progress），再在交付前报 media_too_large 写前拒绝。
+    let payload = [
+        json!({
+            "type": "native_event",
+            "request_id": attempt_id,
+            "account_id": turn.account.id,
+            "environment_id": "env-hot-vid",
+            "environment_generation": 1,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": revision,
+            "credential_generation": 1,
+            "event": {"type": "request_accepted"}
+        }),
+        json!({
+            "type": "rejected",
+            "request_id": attempt_id,
+            "account_id": turn.account.id,
+            "environment_id": "env-hot-vid",
+            "environment_generation": 1,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": revision,
+            "credential_generation": 1,
+            "before_send": true,
+            "code": "media_too_large",
+            "input_code": "media_too_large",
+            "input_field": "/body/contents/2/parts/0/functionResponse/response/result/1/source/data"
+        }),
+    ]
+    .into_iter()
+    .map(|line| format!("{line}\n"))
+    .collect::<String>();
+
+    let app = Router::new().route(
+        "/stream/hot-vid-too-large",
+        get(move || {
+            let body = payload.clone();
+            async move { body }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        turn.account.id,
+        base.clone(),
+        "env-hot-vid".into(),
+        1,
+        false,
+    ));
+    let snapshot = AgyAccessSnapshot {
+        account_id: turn.account.id,
+        credential_generation: 1,
+        access_token: "at-hot-vid".into(),
+        expires_at: runtime_transport::now_ms() as i64 + 600_000,
+        email: "vid@example.invalid".into(),
+    };
+    let batch = ToolBatch::read(&huge_backfill).unwrap().unwrap();
+    let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+    let source = "source-hot-vid-too-large".to_string();
+    let receipt = Receipt::new(&key, turn.account.id, tool_scope(true, Some(session)), Some(&source), vec![None]);
+    assert!(service.receipts.insert(&key, &receipt).await.unwrap());
+
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+
+    use crate::store::{
+        account_store::AccountStore, db, memory::MemoryStore, settings_store::SettingsStore,
+    };
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    sqlx::query(
+        "INSERT INTO accounts(id,name,email,platform,status,token,device_id,concurrency)
+         VALUES($1,'hot-vid','vid@example.invalid','antigravity','active','','',4)",
+    )
+    .bind(turn.account.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let account_svc = Arc::new(AccountService::new(
+        Arc::new(AccountStore::new(pool.clone(), "sqlite".into())),
+        Arc::new(MemoryStore::new()),
+        Arc::new(SettingsStore::new(pool.clone())),
+    ));
+
+    let account = turn.account.clone();
+    let admission = acquire_admission(&account_svc, &account, deadline).await.unwrap();
+    turn.transport = transport.clone();
+    turn.previous_request_id = prev_attempt.into();
+    turn.tui_revision = Some(revision.clone());
+    turn.tui_snapshot = Some(snapshot.clone());
+    turn.receipt_body = Some(huge_backfill.clone());
+    turn.mode = AgyToolContinuationMode::Claim;
+    turn.session_scope = Some(session.into());
+    service.registry().turns.insert(source.clone(), turn);
+
+    let Some(Continuation::Generate(_, _, mut claim)) = service
+        .continuation(
+            &token,
+            model,
+            &huge_backfill,
+            &[],
+            Some(session),
+            ResponseProtocol::Messages,
+            false,
+            "req-hot-vid-1",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("热续应命中原工具轮");
+    };
+    claim.begin_submission(&attempt_id, deadline).await.unwrap();
+    let upstream = reqwest::get(format!("{base}/stream/hot-vid-too-large")).await.unwrap();
+    let (tx, _rx) = mpsc::channel(4);
+    let mut output = GeminiOutput {
+        primary: Some(tx),
+        replay: Some(claim.replay.clone()),
+        protocol: ResponseProtocol::Messages,
+        first_output_deadline: None,
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+        first_output_ready: false,
+        terminal_observed: false,
+    };
+    let err = drive(
+        upstream,
+        service.clone(),
+        "req-hot-vid-1",
+        attempt_id,
+        Utc::now(),
+        None,
+        None,
+        true,
+        false,
+        false,
+        None,
+        token.id,
+        account.clone(),
+        RoutedModel { requested: model.into(), resolved: model.into() },
+        huge_backfill.clone(),
+        Vec::new(),
+        None,
+        deadline,
+        admission,
+        transport,
+        account_svc.clone(),
+        snapshot,
+        None,
+        AgyModelId::Number(36),
+        AgySystemPromptPolicy::default(),
+        false,
+        false,
+        account_svc.begin_agy_scheduling(None, model, true),
+        None,
+        ResponseProtocol::Messages,
+        Some(session.into()),
+        None,
+        None,
+        None,
+        false,
+        false,
+        Some((prev_attempt, revision.as_str())),
+        None,
+        Some(&mut claim),
+        &mut output,
+        stops::VisibleStops::new(&huge_backfill).unwrap(),
+    )
+    .await
+    .expect_err("热工具轮超限视频应返回 400 AGY_MEDIA_TOO_LARGE");
+
+    assert!(matches!(
+        err,
+        AppError::AgyInput {
+            reason: "AGY_MEDIA_TOO_LARGE",
+            field: Some(ref f),
+            ..
+        } if f == "contents[2].parts[0].functionResponse.response.result[1].source"
+    ));
+
+    // 原热源已退役且回执被还原为 ready（清空 body_key），绝不锁死在 failed。
+    assert!(!service.registry().turns.contains_key(&source));
+    let settled = service.receipts.find(&key).await.unwrap().unwrap();
+    assert_eq!(settled.phase, "ready");
+    assert!(settled.source_closed);
+    assert!(settled.body.is_empty());
+
+    // 客户端缩小视频后以不同 body_key 重提同工具批次，可沿 Continuation::History 接续成功（无 409）。
+    let retry = service
+        .continuation(
+            &token,
+            model,
+            &shrunk_backfill,
+            &[],
+            Some(session),
+            ResponseProtocol::Messages,
+            false,
+            "req-hot-vid-shrunk-retry",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(retry, Some(Continuation::History(..))),
+        "缩小附件重提同批次应走历史接续恢复"
+    );
+
+    // 匿名（无显式 client_session）热工具源确认收口后，缩小视频重提须直接开启 independent_history（source_closed），
+    // 确保下发 tui_history_fork=true 走冷历史导入，不因同时缺会话键与分叉标志被监督器拒为 400。
+    let anon_service = Arc::new(GeminiService::new(pool.clone()));
+    let anon_source = "source-anon-hot-vid-too-large".to_string();
+    let mut anon_receipt = Receipt::new(
+        &key,
+        account.id,
+        tool_scope(true, None),
+        Some(&anon_source),
+        vec![None],
+    );
+    anon_receipt.source_closed = true;
+    assert!(anon_service.receipts.insert(&key, &anon_receipt).await.unwrap());
+    anon_service
+        .receipts
+        .source_closed(&key.exact, &anon_source)
+        .await
+        .unwrap();
+    let Some(Continuation::History(anon_key, anon_body_key, Some(loaded_anon))) = anon_service
+        .continuation(
+            &token,
+            model,
+            &shrunk_backfill,
+            &[],
+            None,
+            ResponseProtocol::Messages,
+            false,
+            "req-anon-hot-vid-shrunk-retry",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("匿名热源收口后缩小附件重提应命中 Continuation::History");
+    };
+    let Continuation::Generate(_, _, anon_claim) = anon_service
+        .begin_history(
+            &anon_key,
+            anon_body_key,
+            Some(loaded_anon),
+            &token,
+            &account,
+            model,
+            &AgyModelId::Number(36),
+            ResponseProtocol::Messages,
+            None,
+            "req-anon-hot-vid-shrunk-retry",
+            deadline,
+            None,
+            &shrunk_backfill,
+            &[],
+        )
+        .unwrap()
+    else {
+        panic!("匿名收口回执 begin_history 应进入独立历史生成");
+    };
+    assert!(
+        anon_claim.independent_history,
+        "匿名收口热源必须启用 independent_history 下发 tui_history_fork=true"
+    );
+    assert_eq!(
+        anon_claim
+            .history_fork_detail
+            .as_ref()
+            .map(|detail| detail.trigger.as_str()),
+        Some("source_closed")
+    );
+    server.abort();
+}

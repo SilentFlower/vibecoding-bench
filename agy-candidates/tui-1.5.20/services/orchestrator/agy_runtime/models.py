@@ -54,12 +54,24 @@ def decode_media_support(value: dict, models: dict) -> dict[str, dict[str, bool]
             continue
         formats = entry.get('supportedMimeTypes')
         images = entry.get('supportsImages')
+        # 对齐原厂 modelcatalog.matchSupportedMime：规范化键名，按精确键 > type/* > */* 匹配，不伪造别名。
+        normalized = {}
+        if isinstance(formats, dict):
+            for raw_key, allowed in formats.items():
+                if isinstance(raw_key, str) and type(allowed) is bool:
+                    key = raw_key.split(';', 1)[0].strip().lower()
+                    if key and (key not in normalized or ';' not in raw_key):
+                        normalized[key] = allowed
         enabled = {}
         for mime in sorted(INPUT_MIMES):
-            declared = formats.get(mime) if isinstance(formats, dict) else None
+            declared = normalized.get(mime)
+            if declared is None:
+                declared = normalized.get(mime.split('/', 1)[0] + '/*')
+            if declared is None:
+                declared = normalized.get('*/*')
             image_support = images if mime in IMAGE_MIMES else None
             if type(declared) is bool or type(image_support) is bool:
-                # 原生仅将通用图片能力用于 image/*，其余媒体核对对应 MIME。
+                # 原生仅将通用图片能力用于 image/*，其余媒体核对对应 MIME 或通配声明。
                 enabled[mime] = declared is True or image_support is True
         if enabled:
             support[name] = enabled

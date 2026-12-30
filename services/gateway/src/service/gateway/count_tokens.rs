@@ -636,6 +636,17 @@ pub(super) fn estimate_content_blocks_quarter_tokens(content: &JsonValue) -> u64
                         total = total.saturating_add(doc_tokens.saturating_mul(4));
                     }
                 }
+                Some("video") => {
+                    let data = map
+                        .get("source")
+                        .and_then(|s| s.get("data"))
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or_default();
+                    // 二进制视频（base64）按近似解码字节体积做有界估算，避免按字符估算撑爆上下文。
+                    let decoded_bytes = (data.len() as u64 / 4).saturating_mul(3);
+                    let media_tokens = (decoded_bytes / 1024).clamp(256, 8192);
+                    total = total.saturating_add(media_tokens.saturating_mul(4));
+                }
                 Some("tool_use") => {
                     total = total.saturating_add(24);
                     if let Some(name) = map.get("name").and_then(JsonValue::as_str) {

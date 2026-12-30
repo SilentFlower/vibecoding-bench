@@ -11,8 +11,10 @@ BODY_LIMIT = 16 * 1024 * 1024
 PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
 IMAGE_MIMES = frozenset({'image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp',
                          'image/bmp', 'image/tiff', 'image/avif'})
-INPUT_MIMES = IMAGE_MIMES | {'audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/ogg', 'audio/flac',
-                             'video/mp4', 'video/webm', 'application/pdf'}
+VIDEO_MIMES = frozenset({'video/mp4', 'video/webm', 'video/quicktime', 'video/x-msvideo'})
+INPUT_MIMES = IMAGE_MIMES | VIDEO_MIMES | {
+    'audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/ogg', 'audio/flac', 'application/pdf',
+}
 
 
 def _valid_png(data):
@@ -50,15 +52,15 @@ def _file_type_matches(mime, data):
         return data[:4] in (b'RIFF', b'RF64') and data[8:12] == b'WAVE'
     if mime == 'audio/mpeg':
         return data[:3] == b'ID3' or (len(data) >= 4 and data[0] == 255 and data[1] & 0xe0 == 0xe0)
-    if mime in ('image/avif', 'video/mp4'):
+    if mime in VIDEO_MIMES:
+        # 视频仅校验非空有效载荷，避免容器变体差异导致魔数误拒。
+        return bool(data)
+    if mime == 'image/avif':
         ftyp_end = int.from_bytes(data[:4], 'big')
         if data[4:8] != b'ftyp' or not 16 <= ftyp_end <= len(data):
             return False
         avif_brands = (b'avif', b'avis')
-        avif = data[8:12] in avif_brands or any(data[pos:pos + 4] in avif_brands for pos in range(16, ftyp_end, 4))
-        return avif == (mime == 'image/avif')
-    if mime == 'video/webm':
-        return data[:4] == b'\x1a\x45\xdf\xa3' and b'webm' in data[:128]
+        return data[8:12] in avif_brands or any(data[pos:pos + 4] in avif_brands for pos in range(16, ftyp_end, 4))
     signatures = {'image/bmp': (b'BM',), 'image/tiff': (b'II*\0', b'MM\0*'),
                   'audio/ogg': (b'OggS',), 'audio/flac': (b'fLaC',), 'application/pdf': (b'%PDF-',)}
     return data.startswith(signatures[mime])

@@ -49,8 +49,6 @@ pub(super) fn requested_media(body: &Value, messages_protocol: bool) -> Result<B
         "audio/mpeg",
         "audio/ogg",
         "audio/flac",
-        "video/mp4",
-        "video/webm",
         "application/pdf",
     ];
     let mut media = BTreeSet::new();
@@ -71,7 +69,7 @@ pub(super) fn requested_media(body: &Value, messages_protocol: bool) -> Result<B
                     .pointer("/functionResponse/response/result")
                     .and_then(Value::as_array)
             {
-                // Messages 工具回包中的标准 base64 图片与 PDF 保留原始投影，在此补采以便统一视觉能力准入、GIF 策略与渲染能力门禁。
+                // Messages 工具回包中的标准 base64 媒体块保留原始投影，按 media_type 统一补采以便模型能力准入、GIF 策略与 PDF 渲染门禁。
                 for (block_index, block) in blocks.iter().enumerate() {
                     if block["source"]["type"] != "base64" {
                         continue;
@@ -82,12 +80,16 @@ pub(super) fn requested_media(body: &Value, messages_protocol: bool) -> Result<B
                         ))
                     };
                     match block["type"].as_str() {
-                        Some("document")
-                            if block["source"]["media_type"] == "application/pdf" =>
-                        {
-                            media.insert("application/pdf");
+                        Some("document") => {
+                            if let Some(mime) = block["source"]["media_type"].as_str()
+                                && (mime == "application/pdf"
+                                    || AGY_IMAGE_MIME_TYPES.contains(&mime)
+                                    || AGY_VIDEO_MIME_TYPES.contains(&mime))
+                            {
+                                media.insert(mime);
+                            }
                         }
-                        Some("image") => {
+                        Some("image" | "video") => {
                             let Some(mime) = block["source"]["media_type"].as_str() else {
                                 return Err(AppError::AgyInput {
                                     reason: "AGY_INVALID_MEDIA",
@@ -95,7 +97,9 @@ pub(super) fn requested_media(body: &Value, messages_protocol: bool) -> Result<B
                                     field: field(),
                                 });
                             };
-                            if !AGY_IMAGE_MIME_TYPES.contains(&mime) {
+                            if !AGY_IMAGE_MIME_TYPES.contains(&mime)
+                                && !AGY_VIDEO_MIME_TYPES.contains(&mime)
+                            {
                                 return Err(AppError::AgyInput {
                                     reason: "AGY_UNSUPPORTED_MEDIA_TYPE",
                                     message: "AGY 入口不支持该媒体类型",
@@ -130,6 +134,7 @@ pub(super) fn requested_media(body: &Value, messages_protocol: bool) -> Result<B
                             });
                         };
                         if !AGY_IMAGE_MIME_TYPES.contains(&mime)
+                            && !AGY_VIDEO_MIME_TYPES.contains(&mime)
                             && !supported_non_images.contains(&mime)
                         {
                             return Err(AppError::AgyInput {

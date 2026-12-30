@@ -143,8 +143,11 @@ def plan_steer(results):
             all_steer_images.extend(item_images)
             end = len(all_steer_images)
             span = str(start) if start == end else f'{start}-{end}'
+            has_video = any(media.get('type') == 'video' for media in item_images)
             attachment_lines = [
-                f"[工具调用 {item['name']} (tool call {item['id']}) 返回的文档/图片已作为本条消息的第 {span} 张图片附件按顺序附上，请结合附件编号查看。]"
+                (f"[工具调用 {item['name']} (tool call {item['id']}) 返回的视频/媒体已作为本条消息的第 {span} 个媒体附件按顺序附上，请结合附件编号查看。]"
+                 if has_video else
+                 f"[工具调用 {item['name']} (tool call {item['id']}) 返回的文档/图片已作为本条消息的第 {span} 张图片附件按顺序附上，请结合附件编号查看。]")
             ]
             attachment_lines.extend(item_notes)
             image_entries[index] = '\n'.join(attachment_lines)

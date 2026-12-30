@@ -1347,12 +1347,17 @@ def _cwd_hint_needed(cwd, saved_step, saved_cwd, checkpoint_step):
     )
 
 
-def _image_order_note(history_count, current_count):
+def _image_order_note(history_count, current_count, *, has_video=False):
     """构造与 interactive.Conversation.ask 一致的历史附件说明，供容量预算判定复用。
-    @param history_count 历史图片数。@param current_count 本轮图片数。@return 附加说明或空串。
+    @param history_count 历史附件数。@param current_count 本轮附件数。@param has_video 是否含视频附件。@return 附加说明或空串。
     """
     if not history_count:
         return ''
+    if has_video:
+        note = f'\n\n附件按顺序排列，前 {history_count} 个是旧对话中编号的媒体附件。'
+        if current_count:
+            note += f'后 {current_count} 个是本轮用户的媒体附件。'
+        return note
     note = f'\n\n附件按顺序排列，前 {history_count} 张是旧对话中编号的图片。'
     if current_count:
         note += f'后 {current_count} 张是本轮用户的图片。'
@@ -3445,8 +3450,13 @@ class TuiSupervisor:
                         job.pending_tools = pending_tools
             self.emit('tools_finished', request_id, previous_request_id=previous)
         except Exception as error:
-            self.emit('control_error', request_id,
-                      code=str(error) if isinstance(error, InputError) else 'tool_completion_failed')
+            code = 'tool_completion_failed'
+            if isinstance(error, InputError):
+                code = str(error)
+                if (':' not in code and isinstance(error.field, str)
+                        and tui_rejections.STANDARD_FIELD.fullmatch(error.field)):
+                    code = f'{code}:{error.field}'
+            self.emit('control_error', request_id, code=code)
         finally:
             done.set()
             with self.condition:
@@ -4295,6 +4305,35 @@ class TuiSupervisor:
                     if not self.closed:
                         atomic_json(state, restore)
                         self._clear_dialogue_guard(value)
+            elif (current is not value and not waiting_tools
+                    and not current.get('tool_results_delivered')
+                    and isinstance(error, tui_history.AttachmentTooLarge)):
+                # 热工具轮忙态挂图在工具结果交付前因原厂拒挂超限媒体而终止，原进程已物理关闭；
+                # 检查点回落至本批前的已确认前缀（不写入超限工具结果与 unresolved），
+                # 并签发 BeforeSendRejected 交网关退役旧源并归还回执资格，允许客户端缩小附件后沿历史接续重提。
+                if scoped:
+                    prior = previous or {}
+                    has_pinned_prior = bool(
+                        previous
+                        and (previous.get('phase') == 'ready'
+                             or 'stop_history_key' in previous
+                             or previous.get('parked_tool'))
+                    )
+                    prompt_state = value if mcp_upgrade or not has_pinned_prior else prior
+                    checkpoint = {'phase': 'empty', 'model': value['model'], 'kernel': kernel,
+                        'workspace': UUID(value['request_id']).hex, 'stop_history_key': history_prefix,
+                        'visible_history': prior.get('visible_history'),
+                        'agent_system_sha256': prompt_state.get('agent_system_sha256'),
+                        'effective_progress_prompt': prompt_state.get('effective_progress_prompt'),
+                        'effective_subagent_prompt': prompt_state.get('effective_subagent_prompt'),
+                        'reminder_sha256': prior.get('reminder_sha256')}
+                    if value['history_prompt_key']:
+                        checkpoint['history_prompt_key'] = True
+                    with self.condition:
+                        if not self.closed:
+                            self._clear_dialogue_guard(value)
+                            atomic_json(state, checkpoint)
+                raise BeforeSendRejected(error) from error
             elif (scoped and (closed_tool_cancel or recoverable_tool
                     or not waiting_tools and (not ready or 'history_key' in ready)
                     and (text_timeout or parked_timeout or current is not value or not cancelled.is_set()))):
@@ -4822,7 +4861,11 @@ class TuiSupervisor:
                                         {'contents': [{'role': 'user', 'parts': [{'text': candidate_prompt + '\n\n' + _checkpoint_reminder(value)}]}]},
                                         contents_offset=len(value['body']['contents']) - 1,
                                     )
-                            tail_note = _image_order_note(len(tail_images), len(value['current_images']))
+                            tail_note = _image_order_note(
+                                len(tail_images),
+                                len(value['current_images']),
+                                has_video=any(item.get('type') == 'video' for item in (*tail_images, *value['current_images'])),
+                            )
                             if (not value['agent_system'].strip() and value['tool_definitions']
                                     and tui_caller_tools.has_lazy_tools(value['tool_definitions'])):
                                 saved_lazy = saved.get('lazy_hint_step')
@@ -4917,9 +4960,13 @@ class TuiSupervisor:
                                 until=until,
                                 cancelled=cancelled,
                             )
-                            # 历史图片会在 Conversation.ask 中前置并追加附件说明；先按历史偏移拼装当前 PDF 名称标签，再执行 192KB 预算守卫。
+                            # 历史媒体会在 Conversation.ask 中前置并追加附件说明；先按历史偏移拼装当前 PDF 名称标签，再执行 192KB 预算守卫。
                             history_images = value['native_history'][1]
-                            tail_note = _image_order_note(len(history_images), len(value['current_images']))
+                            tail_note = _image_order_note(
+                                len(history_images),
+                                len(value['current_images']),
+                                has_video=any(item.get('type') == 'video' for item in (*history_images, *value['current_images'])),
+                            )
                             if current_label_spans or current_pdf_notes:
                                 prompt = _append_pdf_suffix(
                                     prompt, current_label_spans, current_pdf_notes, value,
@@ -4974,7 +5021,7 @@ class TuiSupervisor:
                 except InputError as error:
                     if cancelled.is_set():
                         raise
-                    if str(error).partition(':')[0] in ('pdf_conversion_limit', 'agy_pdf_renderer_unavailable', 'invalid_gemini_media'):
+                    if str(error).partition(':')[0] in ('pdf_conversion_limit', 'agy_pdf_renderer_unavailable', 'invalid_gemini_media', 'media_too_large'):
                         local_rejection = BeforeSendRejected(error)
                     else:
                         local_rejection = error
@@ -5105,7 +5152,7 @@ class TuiSupervisor:
                 # 网关写前断连或首输出超时触发的取消在尚未进入 _turn()（含排队、影子等待、PDF/历史准备与回滚等待阶段）时，
                 # 100% 未越过原厂写入边界，统一签发写前拒绝，防止落盘 failed 409；保留直连 cancel() 的 job_finalized 既有契约。
                 error = BeforeSendRejected(error)
-            if isinstance(error, BeforeSendRejected) or code == 'agy_tui_session_uncertain':
+            if isinstance(error, BeforeSendRejected) or code in ('agy_tui_session_uncertain', 'media_too_large'):
                 local_rejection = error
             else:
                 upstream = None

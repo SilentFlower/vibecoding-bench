@@ -57,6 +57,7 @@ CODE_FIELDS = {
     'invalid_gemini_png': '/body/contents',
     'unsupported_gemini_media_type': '/body/contents',
     'pdf_conversion_limit': '/body/contents',
+    'media_too_large': '/body/contents',
     'agy_pdf_renderer_unavailable': None,
     'invalid_gemini_contents': '/body/contents',
     'invalid_gemini_object': '/body',
