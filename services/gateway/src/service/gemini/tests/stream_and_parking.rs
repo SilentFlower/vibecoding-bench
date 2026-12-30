@@ -910,3 +910,1226 @@ async fn replay_reader_keeps_the_original_output_alive_after_disconnect() {
     assert!(output.detached_without_readers());
     assert!(futures_util::poll!(Box::pin(output.closed())).is_pending());
 }
+
+/// 核对 V2 `text_history` 在 `worker_acquired` 后、`prompt_write` 前主连接断开且无重读订阅者时：
+/// 1) 网关立刻置位收口并发送带 `x-v3-agy-first-output-timeout: 1` 的 `/internal/agy/cancel`；
+/// 2) 收到受信 `rejected(before_send=true)` 后直接置位 `unsent_rejection` 退出收口，不发冗余 `x-v3-agy-await-finalized` 对账；
+/// 3) `claim.restore_unsent()` 删回执释放内存重放，紧接着同文重试直接获准认领无 409/503。@return 无。
+#[tokio::test]
+async fn pre_write_text_history_disconnect_cancels_before_prompt_write_and_restores_receipt() {
+    use axum::routing::{get, post};
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    crate::store::db::migrate(&pool, "sqlite").await.unwrap();
+    let service = Arc::new(GeminiService::new(pool.clone()));
+    let account_store = Arc::new(crate::store::account_store::AccountStore::new(
+        pool.clone(),
+        "sqlite".into(),
+    ));
+    let account_svc = Arc::new(AccountService::new(
+        account_store.clone(),
+        Arc::new(crate::store::memory::MemoryStore::new()),
+        Arc::new(crate::store::settings_store::SettingsStore::new(
+            pool.clone(),
+        )),
+    ));
+    let mut account: Account = serde_json::from_value(json!({
+        "id": 0,
+        "name": "pre-write-cancel",
+        "email": "pre-write@example.test",
+        "platform": "antigravity",
+        "status": "active",
+        "device_id": "synthetic-device",
+        "canonical_env": {},
+        "canonical_prompt_env": {},
+        "canonical_process": {},
+        "concurrency": 4,
+        "priority": 50,
+        "created_at": Utc::now(),
+        "updated_at": Utc::now(),
+    }))
+    .unwrap();
+    account_store.create(&mut account).await.unwrap();
+    let account_id = account.id;
+    let env_id = "env-pre-write-cancel-test".to_string();
+    let env_gen = 9u64;
+    let cred_gen = 301i64;
+    let revision = "c".repeat(64);
+    let attempt_id = Uuid::new_v4().to_string();
+
+    let worker_emitted = Arc::new(Notify::new());
+    let cancel_received = Arc::new(Notify::new());
+    let cancel_calls = Arc::new(AtomicUsize::new(0));
+    let cancel_had_retry_header = Arc::new(AtomicBool::new(false));
+    let reconcile_calls = Arc::new(AtomicUsize::new(0));
+
+    let stream_handler = {
+        let worker_emitted = worker_emitted.clone();
+        let cancel_received = cancel_received.clone();
+        let env_id = env_id.clone();
+        let revision = revision.clone();
+        let attempt_id = attempt_id.clone();
+        move || {
+            let worker_emitted = worker_emitted.clone();
+            let cancel_received = cancel_received.clone();
+            let env_id = env_id.clone();
+            let revision = revision.clone();
+            let attempt_id = attempt_id.clone();
+            async move {
+                let (tx, rx) = mpsc::channel::<Result<Bytes, IoError>>(8);
+                tokio::spawn(async move {
+                    let acquired = json!({
+                        "type": "native_event",
+                        "request_id": attempt_id,
+                        "account_id": account_id,
+                        "backend": "agy_tui",
+                        "protocol_version": 2,
+                        "source_sha256": AGY_CANDIDATE_SHA256,
+                        "adapter_revision": revision,
+                        "credential_generation": cred_gen,
+                        "environment_id": env_id,
+                        "environment_generation": env_gen,
+                        "event": {"type": "worker_acquired"}
+                    });
+                    let _ = tx.send(Ok(Bytes::from(format!("{acquired}\n")))).await;
+                    worker_emitted.notify_one();
+                    // 阻塞在 prompt_write 之前，等待网关写前断连取消。
+                    cancel_received.notified().await;
+                    let rejected = json!({
+                        "type": "rejected",
+                        "request_id": attempt_id,
+                        "account_id": account_id,
+                        "code": "request_cancelled",
+                        "before_send": true,
+                        "backend": "agy_tui",
+                        "protocol_version": 2,
+                        "source_sha256": AGY_CANDIDATE_SHA256,
+                        "adapter_revision": revision,
+                        "credential_generation": cred_gen,
+                        "environment_id": env_id,
+                        "environment_generation": env_gen,
+                    });
+                    let _ = tx.send(Ok(Bytes::from(format!("{rejected}\n")))).await;
+                });
+                Body::from_stream(ReceiverStream::new(rx))
+            }
+        }
+    };
+    let cancel_handler = {
+        let cancel_received = cancel_received.clone();
+        let cancel_calls = cancel_calls.clone();
+        let cancel_had_retry_header = cancel_had_retry_header.clone();
+        let reconcile_calls = reconcile_calls.clone();
+        move |headers: HeaderMap| {
+            let cancel_received = cancel_received.clone();
+            let cancel_calls = cancel_calls.clone();
+            let cancel_had_retry_header = cancel_had_retry_header.clone();
+            let reconcile_calls = reconcile_calls.clone();
+            async move {
+                if headers.contains_key("x-v3-agy-await-finalized") {
+                    reconcile_calls.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    cancel_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                if headers
+                    .get("x-v3-agy-first-output-timeout")
+                    .is_some_and(|v| v == "1")
+                {
+                    cancel_had_retry_header.store(true, Ordering::SeqCst);
+                }
+                cancel_received.notify_one();
+                StatusCode::NO_CONTENT
+            }
+        }
+    };
+    let app = axum::Router::new()
+        .route("/stream", get(stream_handler))
+        .route("/internal/agy/cancel", post(cancel_handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let token = ApiToken {
+        id: 21,
+        token: "tok-pre-write".into(),
+        name: "pre-write".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let session = "d9db85fff2da4dd69796febe8ac4ec59d9db85fff2da4dd69796febe8ac4ec59";
+    let model = "gemini-4-neon";
+    let body = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "第一轮"}]},
+            {"role": "model", "parts": [{"text": "第一轮答复"}]},
+            {"role": "user", "parts": [{"text": "啥进度了"}]}
+        ]
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let identity = ReplayKey::new(token.id, model, &body).unwrap().digest();
+    let key = BatchKey::text_history(token.id, model, session, &identity);
+    let Continuation::Generate(_, _, mut claim) = service
+        .begin_history(
+            &key,
+            identity.clone(),
+            None,
+            &token,
+            &account,
+            model,
+            &AgyModelId::Number(36),
+            ResponseProtocol::Messages,
+            Some(session),
+            "http-pre-write-1",
+            deadline,
+            None,
+            &body,
+            &[],
+        )
+        .unwrap()
+    else {
+        panic!("text_history 首次应取得发送权");
+    };
+    claim.begin_submission(&attempt_id, deadline).await.unwrap();
+
+    let (primary_tx, primary_rx) = mpsc::channel(4);
+    let mut output = GeminiOutput {
+        primary: Some(primary_tx),
+        replay: Some(claim.replay.clone()),
+        protocol: ResponseProtocol::Messages,
+        first_output_deadline: Some(Instant::now() + Duration::from_secs(30)),
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+        first_output_ready: false,
+        terminal_observed: false,
+    };
+    let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        account_id,
+        endpoint.clone(),
+        env_id,
+        env_gen,
+        true,
+    ));
+    let upstream = reqwest::Client::new()
+        .get(format!("{endpoint}/stream"))
+        .send()
+        .await
+        .unwrap();
+    let admission = acquire_admission(&account_svc, &account, deadline)
+        .await
+        .unwrap();
+    let scheduling = account_svc.begin_agy_scheduling(Some(session), model, true);
+    let snapshot = AgyAccessSnapshot {
+        account_id,
+        credential_generation: cred_gen,
+        access_token: "synthetic".into(),
+        expires_at: runtime_transport::now_ms() as i64 + 600_000,
+        email: account.email.clone(),
+    };
+
+    // 收到 worker_acquired 后（仍在 prompt_write 之前）断开下游主连接。
+    let drop_task = tokio::spawn(async move {
+        worker_emitted.notified().await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        drop(primary_rx);
+    });
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        drive(
+            upstream,
+            service.clone(),
+            "http-pre-write-1",
+            attempt_id.clone(),
+            Utc::now(),
+            None,
+            None,
+            true,
+            false,
+            false,
+            None,
+            token.id,
+            account.clone(),
+            RoutedModel {
+                requested: model.into(),
+                resolved: model.into(),
+            },
+            body.clone(),
+            Vec::new(),
+            None,
+            deadline,
+            admission,
+            transport,
+            account_svc,
+            snapshot,
+            None,
+            AgyModelId::Number(36),
+            AgySystemPromptPolicy::default(),
+            false,
+            false,
+            scheduling,
+            Some(session.into()),
+            ResponseProtocol::Messages,
+            Some(session.into()),
+            None,
+            None,
+            None,
+            true,
+            false,
+            None,
+            None,
+            Some(&mut claim),
+            &mut output,
+            stops::VisibleStops::new(&body).unwrap(),
+        ),
+    )
+    .await
+    .expect("写前断连取消必须在短窗口内收口")
+    .unwrap_err();
+    drop_task.await.unwrap();
+    output.fail(err.clone()).await;
+
+    assert!(matches!(err, AppError::BadGateway(msg) if msg == "客户端已取消"));
+    assert_eq!(cancel_calls.load(Ordering::SeqCst), 1, "必须触发一次写前取消");
+    assert!(
+        cancel_had_retry_header.load(Ordering::SeqCst),
+        "写前断连取消须携带可重试头，避免监督器落 cancelled/ 墓碑"
+    );
+    assert_eq!(
+        reconcile_calls.load(Ordering::SeqCst),
+        0,
+        "收到受信 before_send 拒绝后不得发起冗余终态对账"
+    );
+    assert!(claim.settled, "restore_unsent 须已结算并清理回执");
+    assert!(
+        service.receipts.find(&key).await.unwrap().is_none(),
+        "未发送的全新 text_history 回执应被撤回"
+    );
+
+    // 紧接着同文重试必须干净重新认领，不触发 409/503。
+    let retry = service
+        .text_history_replay(&key, &identity, &token, session, deadline)
+        .await
+        .unwrap();
+    assert!(
+        matches!(retry, Continuation::History(next_key, _, None) if next_key.exact == key.exact),
+        "写前退回后同文重试应以全新身份重新认领"
+    );
+    server.abort();
+}
+
+/// 核对 `ToolReplay` 原子订阅与写前收口两种精确交错顺序：
+/// 1) 订阅抢先：主连接断连时 `try_mark_closing_if_no_readers()` 返回 `false`，流保活，订阅者收到完整帧；
+/// 2) 收口抢先：`try_subscribe_text_history()` 返回 `None`，`text_history_replay()` 留在规划循环等待结算后再认领，不产生 503。
+/// @return 无。
+#[tokio::test]
+async fn pre_write_disconnect_interleaving_with_replay_subscription_has_no_503_race() {
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    crate::store::db::migrate(&pool, "sqlite").await.unwrap();
+    let service = Arc::new(GeminiService::new(pool.clone()));
+    let account_store = Arc::new(crate::store::account_store::AccountStore::new(
+        pool.clone(),
+        "sqlite".into(),
+    ));
+    let mut account: Account = serde_json::from_value(json!({
+        "id": 0,
+        "name": "interleave",
+        "email": "i@example.test",
+        "platform": "antigravity",
+        "status": "active",
+        "device_id": "synthetic-device",
+        "canonical_env": {},
+        "canonical_prompt_env": {},
+        "canonical_process": {},
+        "concurrency": 4,
+        "priority": 50,
+        "created_at": Utc::now(),
+        "updated_at": Utc::now(),
+    }))
+    .unwrap();
+    account_store.create(&mut account).await.unwrap();
+    let token = ApiToken {
+        id: 22,
+        token: "tok-interleave".into(),
+        name: "interleave".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let session = "e1e2e3e4e5e6e7e8e1e2e3e4e5e6e7e8e1e2e3e4e5e6e7e8e1e2e3e4e5e6e7e8";
+    let model = "gemini-4-neon";
+    let body = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "前文"}]},
+            {"role": "model", "parts": [{"text": "前答"}]},
+            {"role": "user", "parts": [{"text": "追问"}]}
+        ]
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let identity = ReplayKey::new(token.id, model, &body).unwrap().digest();
+    let key = BatchKey::text_history(token.id, model, session, &identity);
+
+    // 交错 1：并发同文重读先在锁内订阅，主连接随后断连，收口抢占必须失败并保留输出给重读者。
+    let Continuation::Generate(_, _, mut claim1) = service
+        .begin_history(
+            &key,
+            identity.clone(),
+            None,
+            &token,
+            &account,
+            model,
+            &AgyModelId::Number(36),
+            ResponseProtocol::Messages,
+            Some(session),
+            "http-interleave-1",
+            deadline,
+            None,
+            &body,
+            &[],
+        )
+        .unwrap()
+    else {
+        panic!("应取得首次发送权");
+    };
+    claim1.begin_submission("attempt-1", deadline).await.unwrap();
+    let Continuation::Replay(subscribed) = service
+        .text_history_replay(&key, &identity, &token, session, deadline)
+        .await
+        .unwrap()
+    else {
+        panic!("并发同文重读应持锁订阅原流");
+    };
+    assert!(
+        !claim1.replay.try_mark_closing_if_no_readers(),
+        "已有持锁订阅的重读者时，写前断连不得抢占收口"
+    );
+    claim1.replay.push(&json!({
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "共享答复"}]}, "finishReason": "STOP"}]
+    }));
+    claim1.replay.finish(Ok(()));
+    claim1.finish_success().await;
+    let resp = replay_response(subscribed, false, ResponseProtocol::Messages, model, false)
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reply["content"][0]["text"], "共享答复");
+
+    // 交错 2：先收口抢占成功，并发同文重读留在 text_history_replay 规划循环等结算后重新认领，不返 503。
+    let body2 = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "前文"}]},
+            {"role": "model", "parts": [{"text": "前答"}]},
+            {"role": "user", "parts": [{"text": "第二问"}]}
+        ]
+    });
+    let identity2 = ReplayKey::new(token.id, model, &body2).unwrap().digest();
+    let key2 = BatchKey::text_history(token.id, model, session, &identity2);
+    let Continuation::Generate(_, _, mut claim2) = service
+        .begin_history(
+            &key2,
+            identity2.clone(),
+            None,
+            &token,
+            &account,
+            model,
+            &AgyModelId::Number(36),
+            ResponseProtocol::Messages,
+            Some(session),
+            "http-interleave-2",
+            deadline,
+            None,
+            &body2,
+            &[],
+        )
+        .unwrap()
+    else {
+        panic!("第二问应取得首次发送权");
+    };
+    claim2.begin_submission("attempt-2", deadline).await.unwrap();
+    assert!(
+        claim2.replay.try_mark_closing_if_no_readers(),
+        "无重读者时收口抢占必须成功"
+    );
+    assert!(
+        claim2.replay.try_subscribe_text_history(Instant::now()).is_none(),
+        "已进入收口后锁内订阅必须返回 None"
+    );
+
+    let svc_waiter = service.clone();
+    let key_waiter = key2.clone();
+    let id_waiter = identity2.clone();
+    let tok_waiter = token.clone();
+    let waiter = tokio::spawn(async move {
+        svc_waiter
+            .text_history_replay(&key_waiter, &id_waiter, &tok_waiter, session, deadline)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    // 原作业收到 before_send 拒绝后执行 restore_unsent 并终结 replay。
+    claim2.restore_unsent().await.unwrap();
+    claim2
+        .replay
+        .finish(Err(AppError::BadGateway("客户端已取消".into())));
+
+    let next = waiter.await.unwrap().expect("等待结算后不应返回 503");
+    assert!(
+        matches!(next, Continuation::History(k, _, None) if k.exact == key2.exact),
+        "原作业退回后等待方应直接重新认领"
+    );
+}
+
+/// 核对写前断连取消严格限定于 `!submission_progress && text_history`：
+/// 1) 收到 `prompt_write` 越过写入边界后客户端断开，仍保活 `ToolReplay` 供同文重试读取；
+/// 2) 非 `text_history`（停放工具冷回填）在写前断连不触发取消，防止满槽排队断连锁死批次。@return 无。
+#[tokio::test]
+async fn post_prompt_write_and_parked_tool_cold_backfill_keep_replay_alive_on_disconnect() {
+    use axum::routing::{get, post};
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    crate::store::db::migrate(&pool, "sqlite").await.unwrap();
+    let account_store = Arc::new(crate::store::account_store::AccountStore::new(
+        pool.clone(),
+        "sqlite".into(),
+    ));
+    let mut account: Account = serde_json::from_value(json!({
+        "id": 0,
+        "name": "keep-alive",
+        "email": "keep-alive@example.test",
+        "platform": "antigravity",
+        "status": "active",
+        "device_id": "synthetic-device",
+        "canonical_env": {},
+        "canonical_prompt_env": {},
+        "canonical_process": {},
+        "concurrency": 4,
+        "priority": 50,
+        "created_at": Utc::now(),
+        "updated_at": Utc::now(),
+    }))
+    .unwrap();
+    account_store.create(&mut account).await.unwrap();
+    let account_id = account.id;
+    let env_id = "env-keep-alive-test".to_string();
+    let env_gen = 5u64;
+    let cred_gen = 401i64;
+    let revision = "f".repeat(64);
+
+    for (label, is_text_history) in [("post_prompt_write", true), ("parked_tool_cold", false)] {
+        let stage_ready = Arc::new(Notify::new());
+        let allow_finish = Arc::new(Notify::new());
+        let cancel_seen = Arc::new(AtomicBool::new(false));
+        let attempt_id = Uuid::new_v4().to_string();
+
+        let stream_handler = {
+            let stage_ready = stage_ready.clone();
+            let allow_finish = allow_finish.clone();
+            let env_id = env_id.clone();
+            let revision = revision.clone();
+            let attempt_id = attempt_id.clone();
+            move || {
+                let stage_ready = stage_ready.clone();
+                let allow_finish = allow_finish.clone();
+                let env_id = env_id.clone();
+                let revision = revision.clone();
+                let attempt_id = attempt_id.clone();
+                async move {
+                    let (tx, rx) = mpsc::channel::<Result<Bytes, IoError>>(8);
+                    tokio::spawn(async move {
+                        let first_event = if is_text_history {
+                            // 模拟已越过 prompt_write（submission_progress = true）。
+                            json!({
+                                "type": "native_event",
+                                "request_id": attempt_id,
+                                "account_id": account_id,
+                                "backend": "agy_tui",
+                                "protocol_version": 2,
+                                "source_sha256": AGY_CANDIDATE_SHA256,
+                                "adapter_revision": revision,
+                                "credential_generation": cred_gen,
+                                "environment_id": env_id,
+                                "environment_generation": env_gen,
+                                "event": {"type": "prompt_write"}
+                            })
+                        } else {
+                            // 停放工具冷回填仍在 worker_acquired 写前阶段。
+                            json!({
+                                "type": "native_event",
+                                "request_id": attempt_id,
+                                "account_id": account_id,
+                                "backend": "agy_tui",
+                                "protocol_version": 2,
+                                "source_sha256": AGY_CANDIDATE_SHA256,
+                                "adapter_revision": revision,
+                                "credential_generation": cred_gen,
+                                "environment_id": env_id,
+                                "environment_generation": env_gen,
+                                "event": {"type": "worker_acquired"}
+                            })
+                        };
+                        let _ = tx.send(Ok(Bytes::from(format!("{first_event}\n")))).await;
+                        stage_ready.notify_one();
+                        allow_finish.notified().await;
+                        let accepted = json!({
+                            "type": "native_event",
+                            "request_id": attempt_id,
+                            "account_id": account_id,
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "source_sha256": AGY_CANDIDATE_SHA256,
+                            "adapter_revision": revision,
+                            "credential_generation": cred_gen,
+                            "environment_id": env_id,
+                            "environment_generation": env_gen,
+                            "event": {"type": "request_accepted"}
+                        });
+                        let _ = tx.send(Ok(Bytes::from(format!("{accepted}\n")))).await;
+                        let frame = STANDARD.encode(
+                            serde_json::to_vec(&json!({
+                                "candidates": [{"content": {"role": "model", "parts": [{"text": "断连后仍保活输出"}]}, "finishReason": "STOP"}]
+                            }))
+                            .unwrap(),
+                        );
+                        let resp_ev = json!({
+                            "type": "native_event",
+                            "request_id": attempt_id,
+                            "account_id": account_id,
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "source_sha256": AGY_CANDIDATE_SHA256,
+                            "adapter_revision": revision,
+                            "credential_generation": cred_gen,
+                            "environment_id": env_id,
+                            "environment_generation": env_gen,
+                            "event": {
+                                "type": "gemini_response",
+                                "native_cascade_id": "7f36dd53-067b-41c2-bbb8-ba2feee4ab23",
+                                "worker_id": "w1",
+                                "data": {"data_base64": frame}
+                            }
+                        });
+                        let _ = tx.send(Ok(Bytes::from(format!("{resp_ev}\n")))).await;
+                        let completed = json!({
+                            "type": "native_event",
+                            "request_id": attempt_id,
+                            "account_id": account_id,
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "source_sha256": AGY_CANDIDATE_SHA256,
+                            "adapter_revision": revision,
+                            "credential_generation": cred_gen,
+                            "environment_id": env_id,
+                            "environment_generation": env_gen,
+                            "event": {
+                                "type": "completed",
+                                "native_cascade_id": "7f36dd53-067b-41c2-bbb8-ba2feee4ab23",
+                                "cli_model": "gemini-4-neon",
+                                "worker_id": "w1",
+                                "native_tool_pending": false
+                            }
+                        });
+                        let _ = tx.send(Ok(Bytes::from(format!("{completed}\n")))).await;
+                        let finalized = json!({
+                            "type": "job_finalized",
+                            "request_id": attempt_id,
+                            "account_id": account_id,
+                            "status": "completed",
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "source_sha256": AGY_CANDIDATE_SHA256,
+                            "adapter_revision": revision,
+                            "credential_generation": cred_gen,
+                            "environment_id": env_id,
+                            "environment_generation": env_gen,
+                        });
+                        let _ = tx.send(Ok(Bytes::from(format!("{finalized}\n")))).await;
+                    });
+                    Body::from_stream(ReceiverStream::new(rx))
+                }
+            }
+        };
+        let cancel_handler = {
+            let cancel_seen = cancel_seen.clone();
+            move || {
+                let cancel_seen = cancel_seen.clone();
+                async move {
+                    cancel_seen.store(true, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            }
+        };
+        let app = axum::Router::new()
+            .route("/stream", get(stream_handler))
+            .route("/internal/agy/cancel", post(cancel_handler));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let service = Arc::new(GeminiService::new(pool.clone()));
+        let account_svc = Arc::new(AccountService::new(
+            account_store.clone(),
+            Arc::new(crate::store::memory::MemoryStore::new()),
+            Arc::new(crate::store::settings_store::SettingsStore::new(
+                pool.clone(),
+            )),
+        ));
+        let token = ApiToken {
+            id: 23,
+            token: format!("tok-{label}"),
+            name: label.into(),
+            allowed_accounts: String::new(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let session = if is_text_history {
+            "a1a2a3a4a5a6a7a8a1a2a3a4a5a6a7a8a1a2a3a4a5a6a7a8a1a2a3a4a5a6a7a8"
+        } else {
+            "b1b2b3b4b5b6b7b8b1b2b3b4b5b6b7b8b1b2b3b4b5b6b7b8b1b2b3b4b5b6b7b8"
+        };
+        let model = "gemini-4-neon";
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (body, mut claim) = if is_text_history {
+            let body = json!({
+                "contents": [
+                    {"role": "user", "parts": [{"text": "问"}]},
+                    {"role": "model", "parts": [{"text": "答"}]},
+                    {"role": "user", "parts": [{"text": "写后断连"}]}
+                ]
+            });
+            let identity = ReplayKey::new(token.id, model, &body).unwrap().digest();
+            let key = BatchKey::text_history(token.id, model, session, &identity);
+            let Continuation::Generate(_, _, claim) = service
+                .begin_history(
+                    &key,
+                    identity,
+                    None,
+                    &token,
+                    &account,
+                    model,
+                    &AgyModelId::Number(36),
+                    ResponseProtocol::Messages,
+                    Some(session),
+                    "http-keep-text",
+                    deadline,
+                    None,
+                    &body,
+                    &[],
+                )
+                .unwrap()
+            else {
+                panic!("应取得 text_history 发送权");
+            };
+            (body, claim)
+        } else {
+            let body = json!({
+                "contents": [
+                    {"role": "user", "parts": [{"text": "读文件"}]},
+                    {"role": "model", "parts": [{"functionCall": {"id": "call-p1", "name": "Read", "args": {"path": "a.txt"}}}]},
+                    {"role": "user", "parts": [{"functionResponse": {"id": "call-p1", "name": "Read", "response": {"result": "ok"}}}]}
+                ]
+            });
+            let batch = ToolBatch::read(&body).unwrap().unwrap();
+            let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+            let parked_receipt = Receipt::new(
+                &key,
+                account_id,
+                receipt_scope(TUI_PARKED_SCOPE, Some(session)),
+                Some("src-parked-1"),
+                vec![None],
+            );
+            assert!(service.receipts.insert(&key, &parked_receipt).await.unwrap());
+            service
+                .receipts
+                .source_closed(&key.exact, "src-parked-1")
+                .await
+                .unwrap();
+            let identity = ReplayKey::new(token.id, model, &body).unwrap().digest();
+            let Continuation::Generate(_, _, claim) = service
+                .begin_history(
+                    &key,
+                    identity,
+                    service.receipts.find(&key).await.unwrap(),
+                    &token,
+                    &account,
+                    model,
+                    &AgyModelId::Number(36),
+                    ResponseProtocol::Messages,
+                    Some(session),
+                    "http-keep-parked",
+                    deadline,
+                    None,
+                    &body,
+                    &[],
+                )
+                .unwrap()
+            else {
+                panic!("应取得停放冷回填发送权");
+            };
+            (body, claim)
+        };
+        claim.begin_submission(&attempt_id, deadline).await.unwrap();
+        let shared_replay = claim.replay.clone();
+        let (primary_tx, primary_rx) = mpsc::channel(4);
+        let mut output = GeminiOutput {
+            primary: Some(primary_tx),
+            replay: Some(shared_replay.clone()),
+            protocol: ResponseProtocol::Messages,
+            first_output_deadline: Some(Instant::now() + Duration::from_secs(30)),
+            delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+            first_output_ready: false,
+            terminal_observed: false,
+        };
+        let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+            account_id,
+            endpoint.clone(),
+            env_id.clone(),
+            env_gen,
+            true,
+        ));
+        let upstream = reqwest::Client::new()
+            .get(format!("{endpoint}/stream"))
+            .send()
+            .await
+            .unwrap();
+        let admission = acquire_admission(&account_svc, &account, deadline)
+            .await
+            .unwrap();
+        let scheduling = account_svc.begin_agy_scheduling(Some(session), model, true);
+        let snapshot = AgyAccessSnapshot {
+            account_id,
+            credential_generation: cred_gen,
+            access_token: "synthetic".into(),
+            expires_at: runtime_transport::now_ms() as i64 + 600_000,
+            email: account.email.clone(),
+        };
+
+        let drop_and_release = tokio::spawn(async move {
+            stage_ready.notified().await;
+            // 确保 drive 已从流中读取首条阶段事件（如 prompt_write）再模拟下游断连。
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            drop(primary_rx);
+            // 给驱动循环留出调度窗口确认未误发取消，再放行上游完成响应。
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            allow_finish.notify_one();
+        });
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            drive(
+                upstream,
+                service.clone(),
+                "http-keep",
+                attempt_id,
+                Utc::now(),
+                None,
+                None,
+                true,
+                false,
+                false,
+                None,
+                token.id,
+                account.clone(),
+                RoutedModel {
+                    requested: model.into(),
+                    resolved: model.into(),
+                },
+                body.clone(),
+                Vec::new(),
+                None,
+                deadline,
+                admission,
+                transport,
+                account_svc,
+                snapshot,
+                None,
+                AgyModelId::Number(36),
+                AgySystemPromptPolicy::default(),
+                false,
+                false,
+                scheduling,
+                Some(session.into()),
+                ResponseProtocol::Messages,
+                Some(session.into()),
+                None,
+                None,
+                None,
+                is_text_history,
+                false,
+                None,
+                None,
+                Some(&mut claim),
+                &mut output,
+                stops::VisibleStops::new(&body).unwrap(),
+            ),
+        )
+        .await
+        .expect("驱动循环应正常完成")
+        .expect("该场景下客户端断连不得触发取消");
+        let _ = res;
+        drop_and_release.await.unwrap();
+        assert!(
+            !cancel_seen.load(Ordering::SeqCst),
+            "case {label}: 不得发送 /internal/agy/cancel"
+        );
+        // 断连后同文重读依然能完整读出生成结果。
+        let resp = replay_response(shared_replay, false, ResponseProtocol::Messages, model, false)
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["content"][0]["text"], "断连后仍保活输出");
+        server.abort();
+    }
+}
+
+/// P1-1 回归测试：当 `prompt_write` 已到达流缓冲区且下游主连接同时已断开时，
+/// `biased;` 下 `reader.next()` 必须优先于 `wait_pre_write_detached()` 消费 `prompt_write`，
+/// 将 `submission_progress` 置真后继续保活完成并供同文重读，绝不误发写前取消。@return 无。
+#[tokio::test]
+async fn pre_write_disconnect_drains_ready_prompt_write_first_under_biased_select() {
+    use axum::routing::{get, post};
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    crate::store::db::migrate(&pool, "sqlite").await.unwrap();
+    let account_store = Arc::new(crate::store::account_store::AccountStore::new(
+        pool.clone(),
+        "sqlite".into(),
+    ));
+    let mut account: Account = serde_json::from_value(json!({
+        "id": 0,
+        "name": "biased-prompt-write",
+        "email": "biased@example.test",
+        "platform": "antigravity",
+        "status": "active",
+        "device_id": "synthetic-device",
+        "canonical_env": {},
+        "canonical_prompt_env": {},
+        "canonical_process": {},
+        "concurrency": 4,
+        "priority": 50,
+        "created_at": Utc::now(),
+        "updated_at": Utc::now(),
+    }))
+    .unwrap();
+    account_store.create(&mut account).await.unwrap();
+    let account_id = account.id;
+    let env_id = "env-biased-test".to_string();
+    let env_gen = 7u64;
+    let cred_gen = 501i64;
+    let revision = "b".repeat(64);
+    let attempt_id = Uuid::new_v4().to_string();
+    let prompt_sent = Arc::new(Notify::new());
+    let cancel_seen = Arc::new(AtomicBool::new(false));
+
+    let stream_handler = {
+        let prompt_sent = prompt_sent.clone();
+        let env_id = env_id.clone();
+        let revision = revision.clone();
+        let attempt_id = attempt_id.clone();
+        move || {
+            let prompt_sent = prompt_sent.clone();
+            let env_id = env_id.clone();
+            let revision = revision.clone();
+            let attempt_id = attempt_id.clone();
+            async move {
+                let (tx, rx) = mpsc::channel::<Result<Bytes, IoError>>(8);
+                tokio::spawn(async move {
+                    let prompt_ev = json!({
+                        "type": "native_event",
+                        "request_id": attempt_id,
+                        "account_id": account_id,
+                        "backend": "agy_tui",
+                        "protocol_version": 2,
+                        "source_sha256": AGY_CANDIDATE_SHA256,
+                        "adapter_revision": revision,
+                        "credential_generation": cred_gen,
+                        "environment_id": env_id,
+                        "environment_generation": env_gen,
+                        "event": {"type": "prompt_write"}
+                    });
+                    let _ = tx.send(Ok(Bytes::from(format!("{prompt_ev}\n")))).await;
+                    prompt_sent.notify_one();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let frame = STANDARD.encode(
+                        serde_json::to_vec(&json!({
+                            "candidates": [{"content": {"role": "model", "parts": [{"text": "写后并发断连保活成功"}]}, "finishReason": "STOP"}]
+                        }))
+                        .unwrap(),
+                    );
+                    for ev in [
+                        json!({
+                            "type": "native_event",
+                            "request_id": attempt_id,
+                            "account_id": account_id,
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "source_sha256": AGY_CANDIDATE_SHA256,
+                            "adapter_revision": revision,
+                            "credential_generation": cred_gen,
+                            "environment_id": env_id,
+                            "environment_generation": env_gen,
+                            "event": {
+                                "type": "gemini_response",
+                                "native_cascade_id": "2c8736a9-912c-414b-a1fa-6404231802f9",
+                                "worker_id": "w1",
+                                "data": {"data_base64": frame}
+                            }
+                        }),
+                        json!({
+                            "type": "native_event",
+                            "request_id": attempt_id,
+                            "account_id": account_id,
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "source_sha256": AGY_CANDIDATE_SHA256,
+                            "adapter_revision": revision,
+                            "credential_generation": cred_gen,
+                            "environment_id": env_id,
+                            "environment_generation": env_gen,
+                            "event": {
+                                "type": "completed",
+                                "native_cascade_id": "2c8736a9-912c-414b-a1fa-6404231802f9",
+                                "cli_model": "gemini-4-neon",
+                                "worker_id": "w1",
+                                "native_tool_pending": false
+                            }
+                        }),
+                        json!({
+                            "type": "job_finalized",
+                            "request_id": attempt_id,
+                            "account_id": account_id,
+                            "status": "completed",
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "source_sha256": AGY_CANDIDATE_SHA256,
+                            "adapter_revision": revision,
+                            "credential_generation": cred_gen,
+                            "environment_id": env_id,
+                            "environment_generation": env_gen,
+                        }),
+                    ] {
+                        let _ = tx.send(Ok(Bytes::from(format!("{ev}\n")))).await;
+                    }
+                });
+                Body::from_stream(ReceiverStream::new(rx))
+            }
+        }
+    };
+    let cancel_handler = {
+        let cancel_seen = cancel_seen.clone();
+        move || {
+            let cancel_seen = cancel_seen.clone();
+            async move {
+                cancel_seen.store(true, Ordering::SeqCst);
+                StatusCode::NO_CONTENT
+            }
+        }
+    };
+    let app = axum::Router::new()
+        .route("/stream", get(stream_handler))
+        .route("/internal/agy/cancel", post(cancel_handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let service = Arc::new(GeminiService::new(pool.clone()));
+    let account_svc = Arc::new(AccountService::new(
+        account_store,
+        Arc::new(crate::store::memory::MemoryStore::new()),
+        Arc::new(crate::store::settings_store::SettingsStore::new(
+            pool.clone(),
+        )),
+    ));
+    let token = ApiToken {
+        id: 24,
+        token: "tok-biased".into(),
+        name: "biased".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let session = "c1c2c3c4c5c6c7c8c1c2c3c4c5c6c7c8c1c2c3c4c5c6c7c8c1c2c3c4c5c6c7c8";
+    let model = "gemini-4-neon";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let body = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "前文"}]},
+            {"role": "model", "parts": [{"text": "前答"}]},
+            {"role": "user", "parts": [{"text": "与 prompt_write 同时断连"}]}
+        ]
+    });
+    let identity = ReplayKey::new(token.id, model, &body).unwrap().digest();
+    let key = BatchKey::text_history(token.id, model, session, &identity);
+    let Continuation::Generate(_, _, mut claim) = service
+        .begin_history(
+            &key,
+            identity,
+            None,
+            &token,
+            &account,
+            model,
+            &AgyModelId::Number(36),
+            ResponseProtocol::Messages,
+            Some(session),
+            "http-biased",
+            deadline,
+            None,
+            &body,
+            &[],
+        )
+        .unwrap()
+    else {
+        panic!("应取得 text_history 发送权");
+    };
+    claim.begin_submission(&attempt_id, deadline).await.unwrap();
+    let shared_replay = claim.replay.clone();
+    let (primary_tx, primary_rx) = mpsc::channel(4);
+    let mut output = GeminiOutput {
+        primary: Some(primary_tx),
+        replay: Some(shared_replay.clone()),
+        protocol: ResponseProtocol::Messages,
+        first_output_deadline: Some(Instant::now() + Duration::from_secs(30)),
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+        first_output_ready: false,
+        terminal_observed: false,
+    };
+    let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        account_id,
+        endpoint.clone(),
+        env_id,
+        env_gen,
+        true,
+    ));
+    let upstream = reqwest::Client::new()
+        .get(format!("{endpoint}/stream"))
+        .send()
+        .await
+        .unwrap();
+    // 等 prompt_write 已发往本地 socket 缓冲区后，在进入 drive() 前即刻断开主连接，
+    // 制造 reader.next() 与 wait_pre_write_detached() 在首轮 select! 同时就绪的精确交错。
+    prompt_sent.notified().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(primary_rx);
+
+    let admission = acquire_admission(&account_svc, &account, deadline)
+        .await
+        .unwrap();
+    let scheduling = account_svc.begin_agy_scheduling(Some(session), model, true);
+    let snapshot = AgyAccessSnapshot {
+        account_id,
+        credential_generation: cred_gen,
+        access_token: "synthetic".into(),
+        expires_at: runtime_transport::now_ms() as i64 + 600_000,
+        email: account.email.clone(),
+    };
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        drive(
+            upstream,
+            service.clone(),
+            "http-biased",
+            attempt_id,
+            Utc::now(),
+            None,
+            None,
+            true,
+            false,
+            false,
+            None,
+            token.id,
+            account.clone(),
+            RoutedModel {
+                requested: model.into(),
+                resolved: model.into(),
+            },
+            body.clone(),
+            Vec::new(),
+            None,
+            deadline,
+            admission,
+            transport,
+            account_svc,
+            snapshot,
+            None,
+            AgyModelId::Number(36),
+            AgySystemPromptPolicy::default(),
+            false,
+            false,
+            scheduling,
+            Some(session.into()),
+            ResponseProtocol::Messages,
+            Some(session.into()),
+            None,
+            None,
+            None,
+            true,
+            false,
+            None,
+            None,
+            Some(&mut claim),
+            &mut output,
+            stops::VisibleStops::new(&body).unwrap(),
+        ),
+    )
+    .await
+    .expect("驱动循环应正常完成")
+    .expect("已缓冲 prompt_write 须优先于断连分支消费，不得误杀");
+    assert!(
+        !cancel_seen.load(Ordering::SeqCst),
+        "已到达 prompt_write 的请求不得触发 /internal/agy/cancel"
+    );
+    let resp = replay_response(shared_replay, false, ResponseProtocol::Messages, model, false)
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reply["content"][0]["text"], "写后并发断连保活成功");
+    server.abort();
+}

@@ -2813,6 +2813,439 @@ class CheckpointTests(TestCase):
                 m1_release.set()
                 wait_req(raw_m1['request_id'])
 
+    def _populate_transcripts_and_chunks(self, actor, suffix_line):
+        """在模拟原生工作区写入真实三份转录与 1.6.1 分片镜像，供回滚截断与分片清理实测。
+        @param actor 模拟 CLI 实例。@param suffix_line 本轮追加的文本行。
+        @return (transcript, compact, full, chunks_dir)。
+        """
+        brain = actor.home / interactive.TRANSCRIPT / actor.resume
+        logs = brain / '.system_generated/logs'
+        chunks = logs / 'chunks'
+        chunks.mkdir(parents=True, exist_ok=True)
+        transcript = brain / 'transcript.jsonl'
+        compact = logs / 'transcript.jsonl'
+        full = logs / 'transcript_full.jsonl'
+        for path in (transcript, compact, full):
+            with path.open('a', encoding='utf-8') as stream:
+                stream.write(suffix_line + '\n')
+        (chunks / f'{suffix_line}.chunk').write_text(suffix_line, encoding='utf-8')
+        return transcript, compact, full, chunks
+
+    def test_pre_turn_queue_cancel_with_timeout_flag_emits_before_send_rejected(self):
+        """在 _wait_for_worker_slot 排队阶段收到带 first_output_timeout 的取消须签发 rejected(before_send=True)，且不落 cancelled 墓碑。@return 无。"""
+        self.owner.close()
+        self.owner = tui_supervisor.TuiSupervisor(dict(
+            account_id=14, environment_id='1' * 32, environment_generation=1,
+            source_sha256=interactive.SOURCE_SHA, memory_mib=0, proxy_url='', max_workers=1,
+            work_root=str(self.root / 'work'), binary_path=str(self.root / 'binary'),
+            session_root=str(self.root / 'runtime/native/agy-tui-sessions' / self.revision)))
+        self.owner.revision = self.revision
+        self.owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+        self.owner.emit = lambda kind, req=None, **kw: self.events.put((kind, req, kw))
+
+        hold = Event()
+        entered_first = Event()
+        orig_ask = FixtureActor.ask
+
+        def slow_first(actor, prompt, until, cancelled, *, before_write, **options):
+            if prompt == '占满单工位':
+                before_write()
+                entered_first.set()
+                hold.wait(5)
+                return dict(session=actor.resume, step=1, user_step=0, text='一', usage={}, worker_id='w1')
+            return orig_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+
+        with patch.object(FixtureActor, 'ask', slow_first):
+            first = self._submission([{'role': 'user', 'parts': [{'text': '占满单工位'}]}], messages=True)
+            first['client_session'] = '1' * 64
+            self.owner.submit(first)
+            self.assertTrue(entered_first.wait(3))
+
+            queued = self._submission([{'role': 'user', 'parts': [{'text': '排队中被断连取消'}]}], messages=True)
+            queued['client_session'] = '2' * 64
+            self.owner.submit(queued)
+            time.sleep(0.05)
+            self.assertTrue(self.owner.cancel(queued['request_id'], 3, first_output_timeout=True))
+            ev_kind = ev_data = None
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == queued['request_id'] and kind in ('rejected', 'job_finalized'):
+                    ev_kind, ev_data = kind, data
+                    break
+            hold.set()
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == first['request_id'] and kind == 'job_finalized':
+                    break
+        self.assertEqual(ev_kind, 'rejected', ev_data)
+        self.assertEqual(ev_data.get('code'), 'request_cancelled')
+        self.assertTrue(ev_data.get('before_send'), ev_data)
+        retry = self._submission([{'role': 'user', 'parts': [{'text': '排队中被断连取消'}]}], messages=True)
+        retry['client_session'] = '2' * 64
+        self.owner.submit(retry)
+        while True:
+            kind, req, data = self.events.get(timeout=5)
+            if req == retry['request_id'] and kind in ('rejected', 'job_finalized'):
+                self.assertEqual(kind, 'job_finalized', data)
+                self.assertEqual(data.get('status'), 'completed', data)
+                break
+
+    def test_rollback_recovers_after_post_write_disconnect_completed_turn(self):
+        """复刻线上 e8ef4c63 → db28f338：Turn 2 写后断连完成并推进原生库，Turn 3 携 Turn 1 历史改问时无损回滚并复用原会话与检查点。@return 无。"""
+        q1 = {'role': 'user', 'parts': [{'text': '第一轮问题'}]}
+        q2 = {'role': 'user', 'parts': [{'text': '断连未收到的第二轮'}]}
+        q3 = {'role': 'user', 'parts': [{'text': '啥进度了'}]}
+        scope = self._scope_hash()
+        folder = self.owner.sessions / scope
+
+        self._send([q1], messages=True, tools=True, client_cwd='/workspace')
+        actor1 = self.actors[-1]
+        conv_id = actor1.resume
+        t1, c1, f1, chunks = self._populate_transcripts_and_chunks(actor1, 'turn-1')
+        t1_size, c1_size, f1_size = t1.stat().st_size, c1.stat().st_size, f1.stat().st_size
+
+        self._send([q1, ANSWER, q2], messages=True, tools=True, client_cwd='/workspace')
+        self._populate_transcripts_and_chunks(actor1, 'turn-2-unseen-by-client')
+        with closing(sqlite3.connect(actor1.db)) as db:
+            steps_after_t2 = [r[0] for r in db.execute('SELECT idx FROM steps ORDER BY idx').fetchall()]
+        self.assertEqual(steps_after_t2, [0, 1, 2])
+        self.assertTrue((folder / 'rollback' / 'restore.json').is_file())
+
+        observed_before_ask = {}
+        orig_ask = FixtureActor.ask
+
+        def inspect_before_turn3(actor, prompt, until, cancelled, *, before_write, **options):
+            if prompt == '啥进度了':
+                with closing(sqlite3.connect(actor.db)) as db:
+                    observed_before_ask['steps'] = [r[0] for r in db.execute('SELECT idx FROM steps ORDER BY idx').fetchall()]
+                observed_before_ask['sizes'] = (t1.stat().st_size, c1.stat().st_size, f1.stat().st_size)
+                observed_before_ask['chunks_exists'] = chunks.exists()
+                observed_before_ask['previous'] = deepcopy(actor.previous)
+                observed_before_ask['seed'] = actor.seed
+            return orig_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+
+        with patch.object(FixtureActor, 'ask', inspect_before_turn3):
+            diag = self._send([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace')
+
+        self.assertFalse(actor1.alive(), '回滚前必须先关闭旧热进程')
+        self.assertIsNone(observed_before_ask['seed'], '命中回滚不得走冷导入 native_history')
+        self.assertEqual(observed_before_ask['previous']['session'], conv_id, '必须原地复用原原生 conversation_id')
+        self.assertEqual(observed_before_ask['previous']['step'], 1, 'chosen 元组必须同步切回 Turn 1 检查点')
+        self.assertEqual(observed_before_ask['steps'], [0, 1], 'SQLite 必须已回滚移除 Turn 2 步骤')
+        self.assertEqual(observed_before_ask['sizes'], (t1_size, c1_size, f1_size), '三份转录必须精确截断回 Turn 1')
+        self.assertFalse(observed_before_ask['chunks_exists'], '1.6.1 chunks 分片镜像必须已清除')
+        self.assertEqual(diag.get('checkpoint_resume'), 'rollback', diag)
+        self.assertEqual(self.actors[-1].resume, conv_id)
+
+    def test_rollback_recovers_after_client_disconnected_parked_tool(self):
+        """复刻线上 b143502c：断连停放工具后，无 functionResponse 改问走回滚恢复；带合法 functionResponse 仍走正常停放续轮。@return 无。"""
+        q1 = {'role': 'user', 'parts': [{'text': '先聊一轮'}]}
+        q_tool = {'role': 'user', 'parts': [{'text': '读取'}]}
+        q_new = {'role': 'user', 'parts': [{'text': '改发新问题'}]}
+
+        self._send([q1], messages=True, tools=True, client_cwd='/workspace')
+        conv_a = self.actors[-1].resume
+        self._populate_transcripts_and_chunks(self.actors[-1], 'turn-1-a')
+        self._send([q1, ANSWER, q_tool], messages=True, tools=True, client_cwd='/workspace')
+        scope_a = self._scope_hash()
+        state_parked = json.loads((self.owner.sessions / scope_a / 'session.json').read_text())
+        self.assertIn('parked_tool', state_parked)
+        self.assertTrue((self.owner.sessions / scope_a / 'rollback' / 'restore.json').is_file())
+
+        diag = self._send([q1, ANSWER, q_new], messages=True, tools=True, client_cwd='/workspace')
+        self.assertEqual(diag.get('checkpoint_resume'), 'rollback', diag)
+        self.assertIsNone(self.actors[-1].seed)
+        self.assertEqual(self.actors[-1].resume, conv_a)
+
+        self.session = 'e' * 64
+        self._send([q1], messages=True, tools=True, client_cwd='/workspace')
+        self._send([q1, ANSWER, q_tool], messages=True, tools=True, client_cwd='/workspace')
+        # P1-2：有效停放检查点期间收到带 Turn 1 历史的无工具 Messages 侧路时，绝不可覆写停放检查点；
+        # 随后真实的 functionResponse 回填必须仍按 parked_tool 正常恢复。
+        scope_b = self._scope_hash()
+        parked_before = (self.owner.sessions / scope_b / 'session.json').read_bytes()
+        with self.assertRaisesRegex(InputError, '^gemini_pending_history_mismatch$'):
+            self.owner.submit(self._submission([q1, ANSWER, q_new], messages=True, tools=False, client_cwd='/workspace'))
+        self.assertEqual((self.owner.sessions / scope_b / 'session.json').read_bytes(), parked_before)
+        call_turn = {'role': 'model', 'parts': [{'functionCall': CALL}]}
+        diag_b = self._send([q1, ANSWER, q_tool, call_turn, REPLY], messages=True, tools=True, client_cwd='/workspace')
+        self.assertEqual(diag_b.get('checkpoint_resume'), 'parked_tool', diag_b)
+
+    def test_rollback_preserves_timed_out_input_and_guards(self):
+        """回滚不得覆盖 timed_out_input 既有恢复优先级，且严格遵守 cancelled/、unresolved/、recovery- 与系统词变更拦截。@return 无。"""
+        q1 = {'role': 'user', 'parts': [{'text': '首轮基线'}]}
+        q2 = {'role': 'user', 'parts': [{'text': '第二轮推进'}]}
+        q3 = {'role': 'user', 'parts': [{'text': '第三轮改问'}]}
+        scope = self._scope_hash()
+        folder = self.owner.sessions / scope
+
+        self._send([q1], messages=True, tools=True, client_cwd='/workspace')
+        self._send([q1, ANSWER, q2], messages=True, tools=True, client_cwd='/workspace')
+        self.assertTrue((folder / 'rollback' / 'restore.json').is_file())
+
+        blocked_hash = hashlib.sha256('第三轮改问'.encode()).hexdigest()
+        atomic_json(tui_supervisor.private_dir(folder / 'cancelled') / (blocked_hash + '.json'), {'request_id': str(uuid4())})
+        with self.assertRaisesRegex(InputError, '^agy_tui_turn_cancelled$'):
+            self.owner.submit(self._submission([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace'))
+        (folder / 'cancelled' / (blocked_hash + '.json')).unlink()
+
+        atomic_json(tui_supervisor.private_dir(folder / 'unresolved') / (blocked_hash + '.json'), {'request_id': str(uuid4())})
+        with self.assertRaisesRegex(InputError, '^agy_tui_session_uncertain$'):
+            self.owner.submit(self._submission([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace'))
+        (folder / 'unresolved' / (blocked_hash + '.json')).unlink()
+
+        recovery_key = 'recovery-' + tui_supervisor._history_key([q3])
+        atomic_json(tui_supervisor.private_dir(folder / 'unresolved') / (recovery_key + '.json'), {'request_id': str(uuid4())})
+        with self.assertRaisesRegex(InputError, '^agy_tui_session_uncertain$'):
+            self.owner.submit(self._submission([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace'))
+        (folder / 'unresolved' / (recovery_key + '.json')).unlink()
+
+        changed_sys = self._submission([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace')
+        changed_sys['system_prompt_policy'] = system_prompt.default_policy()
+        changed_sys['body']['systemInstruction'] = {'parts': [{'text': '全新篡改系统词'}]}
+        with patch.object(system_prompt, '_rule', return_value=({}, 'a' * 64)):
+            with self.assertRaisesRegex(InputError, '^agy_tui_system_prompt_session_changed$'):
+                self.owner.submit(changed_sys)
+
+        # P2-1：构造真实可恢复的 timed_out_input，验证同文重放按 agy_tui_text_timeout_replay 拦截、
+        # 新问题按 _text_timeout_history 携带原超时输入冷恢复（而非被 rollback 覆盖）。
+        state_path = folder / 'session.json'
+        saved_state = json.loads(state_path.read_text())
+        saved_state['phase'] = 'empty'
+        saved_state['stop_history_key'] = tui_supervisor._history_key([q1, ANSWER])
+        saved_state['timed_out_input'] = tui_supervisor._save_visible_history(folder, None, [q2], [q2], None)
+        saved_state['history_prompt_key'] = True
+        atomic_json(state_path, saved_state)
+
+        rej_same = self._send([q1, ANSWER, q2], messages=True, tools=True, client_cwd='/workspace', rejected=True)
+        self.assertEqual(rej_same.get('code'), 'agy_tui_session_uncertain', rej_same)
+        self.assertTrue(rej_same.get('tui_text_timeout_replay'), rej_same)
+
+        diag_recovered = self._send([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace')
+        self.assertNotEqual(diag_recovered.get('checkpoint_resume'), 'rollback', diag_recovered)
+        self.assertIsNotNone(self.actors[-1].seed, 'timed_out_input 须走既有超时历史冷恢复而非回滚')
+        self.assertTrue(any('第二轮推进' in str(item) for item in self.actors[-1].seed), self.actors[-1].seed)
+
+    def test_rollback_deferred_until_prechecks_and_slot_pass(self):
+        """P1-3：首次回滚须延后至 PDF 预处理、工位等待与凭据代次核验全部通过后再提交，任一写前失败不得破坏原盘。@return 无。"""
+        from agy_runtime import pdf_render
+
+        q1 = {'role': 'user', 'parts': [{'text': '基线第一轮'}]}
+        q2 = {'role': 'user', 'parts': [{'text': '已写入第二轮'}]}
+        q3 = {'role': 'user', 'parts': [{'text': '第三轮改问'}]}
+        scope = self._scope_hash()
+        folder = self.owner.sessions / scope
+
+        self._send([q1], messages=True, tools=True, client_cwd='/workspace')
+        actor1 = self.actors[-1]
+        conv_id = actor1.resume
+        t1, c1, f1, chunks = self._populate_transcripts_and_chunks(actor1, 'line-1')
+        self._send([q1, ANSWER, q2], messages=True, tools=True, client_cwd='/workspace')
+        self._populate_transcripts_and_chunks(actor1, 'line-2')
+        t2_size = t1.stat().st_size
+        state_before = (folder / 'session.json').read_bytes()
+
+        # 1) 携带触发渲染失败的 PDF 命中回滚：返回写前拒绝，但 DB、转录、chunks、session.json 与 rollback/ 全部原封不动。
+        bad_pdf_q3 = {
+            'role': 'user',
+            'parts': [
+                {'text': '带坏PDF的改问'},
+                {'inlineData': {'mimeType': 'application/pdf', 'data': base64.b64encode(b'%PDF-bad').decode('ascii')}},
+            ],
+        }
+        with patch.object(pdf_render, 'expand_current_media', side_effect=InputError('invalid_gemini_media')):
+            rej_pdf = self._send([q1, ANSWER, bad_pdf_q3], messages=True, tools=True, client_cwd='/workspace', rejected=True)
+        self.assertEqual(rej_pdf.get('code'), 'invalid_gemini_media', rej_pdf)
+        self.assertTrue(rej_pdf.get('before_send'), rej_pdf)
+        with closing(sqlite3.connect(actor1.db)) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT idx FROM steps ORDER BY idx').fetchall()], [0, 1, 2])
+        self.assertEqual(t1.stat().st_size, t2_size)
+        self.assertTrue(chunks.exists())
+        self.assertEqual((folder / 'session.json').read_bytes(), state_before)
+        self.assertTrue((folder / 'rollback' / 'restore.json').is_file())
+
+        # 2) 排队期间凭据换代（stale_credential_generation）：同样不得破坏原盘。
+        orig_wait = self.owner._wait_for_worker_slot
+
+        def bump_generation(*args, **kwargs):
+            self.owner.credential_generation += 1
+            return orig_wait(*args, **kwargs)
+
+        with patch.object(self.owner, '_wait_for_worker_slot', side_effect=bump_generation):
+            rej_stale = self._send([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace', rejected=True)
+        self.assertEqual(rej_stale.get('code'), 'stale_credential_generation', rej_stale)
+        with closing(sqlite3.connect(actor1.db)) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT idx FROM steps ORDER BY idx').fetchall()], [0, 1, 2])
+        self.assertEqual(t1.stat().st_size, t2_size)
+        self.assertTrue(chunks.exists())
+        self.assertEqual((folder / 'session.json').read_bytes(), state_before)
+        self.assertTrue((folder / 'rollback' / 'restore.json').is_file())
+
+        # 2b) ImagePool.acquire() 失败及加载期间取消：原库、转录、chunks 与 session.json 均保持原状。
+        orig_acquire = self.owner.pool.acquire.side_effect
+        self.owner.pool.acquire.side_effect = OSError('image-acquire-failed')
+        try:
+            raw_img_err = self._submission([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace')
+            raw_img_err['credential_snapshot']['credential_generation'] = self.owner.credential_generation
+            self.owner.submit(raw_img_err)
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == raw_img_err['request_id'] and kind in ('job_finalized', 'rejected'):
+                    self.assertEqual(kind, 'job_finalized', data)
+                    self.assertEqual(data.get('status'), 'error', data)
+                    break
+        finally:
+            self.owner.pool.acquire.side_effect = orig_acquire
+        with closing(sqlite3.connect(actor1.db)) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT idx FROM steps ORDER BY idx').fetchall()], [0, 1, 2])
+        self.assertEqual(t1.stat().st_size, t2_size)
+        self.assertTrue(chunks.exists())
+        self.assertEqual((folder / 'session.json').read_bytes(), state_before)
+        self.assertTrue((folder / 'rollback' / 'restore.json').is_file())
+
+        raw_img_cancel = self._submission([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace')
+        raw_img_cancel['credential_snapshot']['credential_generation'] = self.owner.credential_generation
+
+        def cancel_during_acquire():
+            self.owner.cancel(raw_img_cancel['request_id'], 3, first_output_timeout=True)
+            return orig_acquire()
+
+        self.owner.pool.acquire.side_effect = cancel_during_acquire
+        try:
+            self.owner.submit(raw_img_cancel)
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == raw_img_cancel['request_id'] and kind in ('job_finalized', 'rejected'):
+                    self.assertEqual(kind, 'rejected', data)
+                    self.assertTrue(data.get('before_send'), data)
+                    self.assertEqual(data.get('code'), 'request_cancelled', data)
+                    break
+        finally:
+            self.owner.pool.acquire.side_effect = orig_acquire
+        with closing(sqlite3.connect(actor1.db)) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT idx FROM steps ORDER BY idx').fetchall()], [0, 1, 2])
+        self.assertEqual(t1.stat().st_size, t2_size)
+        self.assertTrue(chunks.exists())
+        self.assertEqual((folder / 'session.json').read_bytes(), state_before)
+        self.assertTrue((folder / 'rollback' / 'restore.json').is_file())
+
+        # 3) 用新代次正常提交：此时才真正应用回滚并复用原会话。
+        raw_ok = self._submission([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace')
+        raw_ok['credential_snapshot']['credential_generation'] = self.owner.credential_generation
+        self.owner.submit(raw_ok)
+        while True:
+            kind, req, data = self.events.get(timeout=5)
+            if req == raw_ok['request_id'] and kind in ('job_finalized', 'rejected'):
+                self.assertEqual(kind, 'job_finalized', data)
+                self.assertEqual(data.get('status'), 'completed', data)
+                self.assertEqual(data.get('tui_diagnostic', {}).get('checkpoint_resume'), 'rollback', data)
+                break
+        self.assertEqual(self.actors[-1].resume, conv_id)
+
+    def test_rollback_survives_shadow_fork_and_staged_crash_recovery(self):
+        """验证 away_summary 影子克隆不破坏 rollback/、换库前失败撤回哨兵、换库后崩溃保留 applying.json 并阻断影子、下轮幂等补完恢复。@return 无。"""
+        q1 = {'role': 'user', 'parts': [{'text': '一轮'}]}
+        q2 = {'role': 'user', 'parts': [{'text': '二轮'}]}
+        q3 = {'role': 'user', 'parts': [{'text': '三轮'}]}
+        scope = self._scope_hash()
+        folder = self.owner.sessions / scope
+
+        self._send([q1], messages=True, tools=True, client_cwd='/workspace')
+        actor1 = self.actors[-1]
+        conv_id = actor1.resume
+        t1, c1, f1, chunks = self._populate_transcripts_and_chunks(actor1, 'line-1')
+        t1_size = t1.stat().st_size
+
+        self._send([q1, ANSWER, q2], messages=True, tools=True, client_cwd='/workspace')
+        self._populate_transcripts_and_chunks(actor1, 'line-2')
+        restore_manifest = json.loads((folder / 'rollback' / 'restore.json').read_text())
+
+        shadow_info = {
+            'folder': folder, 'source_root': folder, 'source_db': actor1.db,
+            'session': conv_id, 'step': 2,
+        }
+        actor1.close()
+        shadow_folder, reason = tui_supervisor._clone_shadow_checkpoint(shadow_info)
+        self.assertIsNone(reason)
+        self.assertEqual(shadow_folder, folder)
+        tui_supervisor._recover_shadow_backup(folder)
+        self.assertTrue((folder / 'rollback' / 'restore.json').is_file())
+
+        with patch.object(tui_supervisor, '_replace_database', side_effect=OSError('pre-swap-io')):
+            rej = self._send([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace', rejected=True)
+        self.assertEqual(rej.get('code'), 'agy_tui_history_mismatch')
+        self.assertTrue(rej.get('before_send'))
+        self.assertFalse((folder / 'rollback' / 'applying.json').exists(), '换库前失败必须撤回 applying.json')
+        self.assertEqual(json.loads((folder / 'session.json').read_text())['step'], 2)
+
+        with patch.object(tui_supervisor.os, 'truncate', side_effect=OSError('post-swap-truncate-io')):
+            rej2 = self._send([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace', rejected=True)
+        self.assertEqual(rej2.get('code'), 'agy_tui_history_mismatch')
+        self.assertTrue(rej2.get('before_send'))
+        self.assertTrue((folder / 'rollback' / 'applying.json').is_file(), '换库后失败必须保留 applying.json 供补偿')
+        self.assertFalse((folder / 'rollback' / 'backup.db').exists(), 'backup.db 已移入主库')
+
+        shadow_val = {'model': 'gemini-3-flash', 'messages_history': True, 'tool_definitions': []}
+        with self.owner.condition:
+            self.assertIsNone(self.owner._select_shadow_fork(
+                scope, shadow_val, [q1, ANSWER], 'away_summary', tui_supervisor._history_key([q1, ANSWER, q3]),
+            ))
+
+        diag = self._send([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace')
+        self.assertEqual(diag.get('checkpoint_resume'), 'rollback', diag)
+        self.assertFalse((folder / 'rollback' / 'applying.json').exists())
+        self.assertEqual(t1.stat().st_size, t1_size)
+        self.assertFalse(chunks.exists())
+        self.assertEqual(self.actors[-1].resume, conv_id)
+        self.assertEqual(restore_manifest['checkpoint']['session'], conv_id)
+
+    def test_rollback_publish_invalidates_old_manifest_and_fails_open_on_corrupt_or_symlink(self):
+        """验证滚动快照发布先失效旧清单防错配，以及缺库/损坏/符号链接越界时 fail-open 退回 agy_tui_history_mismatch。@return 无。"""
+        q1 = {'role': 'user', 'parts': [{'text': '首问'}]}
+        q2 = {'role': 'user', 'parts': [{'text': '次问'}]}
+        q3 = {'role': 'user', 'parts': [{'text': '三问'}]}
+        scope = self._scope_hash()
+        folder = self.owner.sessions / scope
+
+        self._send([q1], messages=True, tools=True, client_cwd='/workspace')
+        self._send([q1, ANSWER, q2], messages=True, tools=True, client_cwd='/workspace')
+        self.assertTrue((folder / 'rollback' / 'restore.json').is_file())
+
+        state = json.loads((folder / 'session.json').read_text())
+        with patch.object(tui_supervisor.sqlite3, 'connect', side_effect=sqlite3.OperationalError('busy')):
+            ok = tui_supervisor._save_rollback_checkpoint(folder, state)
+        self.assertFalse(ok)
+        self.assertFalse((folder / 'rollback' / 'restore.json').exists())
+
+        self.assertTrue(tui_supervisor._save_rollback_checkpoint(folder, state))
+        orig_manifest = json.loads((folder / 'rollback' / 'restore.json').read_text())
+        orig_manifest['checkpoint']['history_key'] = tui_supervisor._history_key([q1, ANSWER])
+        atomic_json(folder / 'rollback' / 'restore.json', orig_manifest)
+
+        (folder / 'rollback' / 'backup.db').unlink()
+        rej_missing = self._send([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace', rejected=True)
+        self.assertEqual(rej_missing.get('code'), 'agy_tui_history_mismatch')
+        self.assertEqual(json.loads((folder / 'session.json').read_text())['step'], 2)
+
+        outside = self.root / 'outside.db'
+        outside.write_bytes(b'not-a-db')
+        (folder / 'rollback' / 'backup.db').symlink_to(outside)
+        rej_sym = self._send([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace', rejected=True)
+        self.assertEqual(rej_sym.get('code'), 'agy_tui_history_mismatch')
+        self.assertEqual(json.loads((folder / 'session.json').read_text())['step'], 2)
+
+        # P1-4：损坏的普通 backup.db 文件必须在换库前被 SQLite 只读校验拦截，绝不覆写可用主库。
+        (folder / 'rollback' / 'backup.db').unlink()
+        (folder / 'rollback' / 'backup.db').write_bytes(b'corrupt-ordinary-file-not-sqlite')
+        live_db = self.actors[-1].db
+        rej_corrupt = self._send([q1, ANSWER, q3], messages=True, tools=True, client_cwd='/workspace', rejected=True)
+        self.assertEqual(rej_corrupt.get('code'), 'agy_tui_history_mismatch')
+        self.assertTrue(rej_corrupt.get('before_send'))
+        self.assertFalse((folder / 'rollback' / 'applying.json').exists())
+        self.assertEqual(json.loads((folder / 'session.json').read_text())['step'], 2)
+        with closing(sqlite3.connect(live_db)) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT idx FROM steps ORDER BY idx').fetchall()], [0, 1, 2])
+
 
 class SteerAndFallbackTests(TestCase):
     """覆盖超 10KB 工具输出 send-immediately steer 拆分、状态机、转录门禁与降级防线的真实行为单测。"""

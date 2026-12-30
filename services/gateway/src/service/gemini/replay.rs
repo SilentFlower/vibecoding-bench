@@ -1,6 +1,7 @@
 //! 已受理工具续轮的提交回执和短期响应缓存。
 
 use std::mem::size_of;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use futures_util::{Stream, stream};
@@ -328,6 +329,26 @@ impl ToolReplay {
         self.changes.receiver_count() > 0
     }
 
+    /// 等待所有活跃的重读订阅者退出（`watch::Sender::closed()` 在订阅数为 0 时就绪）。
+    /// @return 所有重读订阅者均已断开。
+    pub(super) async fn wait_no_readers(&self) {
+        self.changes.closed().await;
+    }
+
+    /// 在状态锁内原子核验当前无重读订阅者并置位收口标志，消除与并发同文重读订阅之间的竞态。
+    /// @return 成功抢占收口权时为真；若此时已有并发重读者持锁订阅则返回假。
+    pub(super) fn try_mark_closing_if_no_readers(&self) -> bool {
+        let mut state = self
+            .frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.changes.receiver_count() > 0 {
+            return false;
+        }
+        state.closing = true;
+        true
+    }
+
     /// 同步首输出截止，让重读者直接看到期限变化。@param deadline 当前首输出截止或空。@return 无。
     pub(super) fn set_first_output_deadline(&self, deadline: Option<Instant>) {
         self.frames
@@ -344,13 +365,7 @@ impl ToolReplay {
             .closing = true;
     }
 
-    /// 首输出或生成截止当下即进入收口，避免读到仍在等待取消的原响应。
-    /// @param now 当前单调时刻。@return 未终结且需要等待收口时为真。
-    pub(super) fn is_closing(&self, now: Instant) -> bool {
-        let state = self
-            .frames
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+    fn is_closing_locked(&self, state: &ReplayState, now: Instant) -> bool {
         state.terminal.is_none()
             && (state.closing
                 || now >= self.deadline()
@@ -359,14 +374,51 @@ impl ToolReplay {
                     .is_some_and(|deadline| now >= deadline))
     }
 
+    fn text_history_readable_locked(&self, state: &ReplayState) -> bool {
+        state.terminal.is_none()
+            || matches!(state.terminal, Some(Ok(()))) && self.unavailable_error(state).is_none()
+    }
+
+    /// 首输出或生成截止当下即进入收口，避免读到仍在等待取消的原响应。
+    /// @param now 当前单调时刻。@return 未终结且需要等待收口时为真。
+    pub(super) fn is_closing(&self, now: Instant) -> bool {
+        let state = self
+            .frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.is_closing_locked(&state, now)
+    }
+
     /// 判断同文续问是否可以订阅原流或读取成功回复。@return 原响应仍可重读时为真。
     pub(super) fn text_history_readable(&self) -> bool {
         let state = self
             .frames
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        state.terminal.is_none()
-            || matches!(state.terminal, Some(Ok(()))) && self.unavailable_error(&state).is_none()
+        self.text_history_readable_locked(&state)
+    }
+
+    /// 在状态锁内原子完成未收口/可读核验并持有 `watch::Receiver` 订阅守卫，
+    /// 防止规划层判定可读后、响应流开始读取前与写前断连取消交错导致 503。
+    /// @param now 当前单调时刻。@return 成功订阅时返回携带守卫的回放句柄；已收口或不可读时返回 `None`。
+    pub(super) fn try_subscribe_text_history(
+        self: &Arc<Self>,
+        now: Instant,
+    ) -> Option<ReplayHandle> {
+        let state = self
+            .frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.is_closing_locked(&state, now) || !self.text_history_readable_locked(&state) {
+            return None;
+        }
+        // 在仍持有 frames 锁时创建 watch 订阅，使 try_mark_closing_if_no_readers 必然观察到活跃读者。
+        let changes = self.changes.subscribe();
+        Some(ReplayHandle {
+            replay: self.clone(),
+            changes: Some(changes),
+            closing_wait: false,
+        })
     }
 
     /// 为同一 V2 生成的任意 SSE 读者启用保活。@return 无。
@@ -494,7 +546,16 @@ impl ToolReplay {
     /// 从首帧读取，慢读者仅保留自身游标。
     /// @return 带原终态及原截止的响应流。
     pub(super) fn read(self: &Arc<Self>) -> impl Stream<Item = Result<Value, AppError>> + use<> {
-        let cursor = (self.clone(), self.changes.subscribe(), 0);
+        self.read_with_changes(self.changes.subscribe())
+    }
+
+    /// 沿已预先持锁订阅的 `watch::Receiver` 读取共享帧流。
+    /// @param changes 规划阶段已订阅的变更通知句柄。@return 带原终态及原截止的响应流。
+    pub(super) fn read_with_changes(
+        self: &Arc<Self>,
+        changes: watch::Receiver<()>,
+    ) -> impl Stream<Item = Result<Value, AppError>> + use<> {
+        let cursor = (self.clone(), changes, 0);
         stream::unfold(Some(cursor), |cursor| async move {
             let (replay, mut changes, index) = cursor?;
             loop {
@@ -529,6 +590,56 @@ impl ToolReplay {
                 }
             }
         })
+    }
+}
+
+/// 携带可选预订阅守卫的共享回放句柄；使规划层到响应流建立之间保持活跃读者计数不断档。
+#[derive(Clone)]
+pub(super) struct ReplayHandle {
+    replay: Arc<ToolReplay>,
+    changes: Option<watch::Receiver<()>>,
+    closing_wait: bool,
+}
+
+impl ReplayHandle {
+    /// 构造需要调用方先等待收口结算的回放句柄（用于同步 `begin_history` 遇到并发收口时）。
+    /// @param replay 正在收口的原共享回放。@return 携带等待收口标记的句柄。
+    pub(super) fn closing(replay: Arc<ToolReplay>) -> Self {
+        Self {
+            replay,
+            changes: None,
+            closing_wait: true,
+        }
+    }
+
+    /// 判断是否因竞态落入已收口原流而需先等待原作业结算再重查。@return 为真时调用方应 `wait_terminal` 后重试。
+    pub(super) fn needs_close_wait(&self) -> bool {
+        self.closing_wait
+    }
+
+    /// 消费句柄并构造带预订阅守卫的共享响应流。
+    /// @return 带原终态及原截止的响应流。
+    pub(super) fn into_stream(self) -> impl Stream<Item = Result<Value, AppError>> + use<> {
+        let changes = self.changes.unwrap_or_else(|| self.replay.changes.subscribe());
+        self.replay.read_with_changes(changes)
+    }
+}
+
+impl From<Arc<ToolReplay>> for ReplayHandle {
+    fn from(replay: Arc<ToolReplay>) -> Self {
+        Self {
+            replay,
+            changes: None,
+            closing_wait: false,
+        }
+    }
+}
+
+impl Deref for ReplayHandle {
+    type Target = Arc<ToolReplay>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.replay
     }
 }
 

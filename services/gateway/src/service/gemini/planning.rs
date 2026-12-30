@@ -295,7 +295,7 @@ impl GeminiService {
                     if let Some(replay) = scoped_replay(entry)
                         .filter(|r| r.body_key == entry.body && r.text_history_readable())
                     {
-                        return Ok(Some(Continuation::Replay(replay)));
+                        return Ok(Some(Continuation::Replay(replay.into())));
                     }
                     if entry.phase == "success" {
                         return Err(AppError::AgyToolResponseExpired);
@@ -461,6 +461,7 @@ impl GeminiService {
                     // 热路径的恢复可以覆盖原回执。只允许重读这次已完成的恢复。
                     return replay
                         .filter(|replay| readable(origin, replay))
+                        .map(ReplayHandle::from)
                         .map(Continuation::Replay)
                         .map(Some)
                         .ok_or(AppError::AgyToolResponseExpired);
@@ -492,7 +493,7 @@ impl GeminiService {
                     && let Some(replay) = replay.as_ref().filter(|replay| replay.pending())
                 {
                     if readable(origin, replay) {
-                        return Ok(Some(Continuation::Replay(replay.clone())));
+                        return Ok(Some(Continuation::Replay(replay.clone().into())));
                     }
                     return Err(continuation_terminal(origin, "原工具轮正被另一笔请求领取"));
                 }
@@ -614,7 +615,7 @@ impl GeminiService {
                         || (receipt.phase == "orphaned" && replay.pending())
                         || replay.request_id != receipt.attempt
                 }) {
-                    return Ok(Some(Continuation::Replay(replay.clone())));
+                    return Ok(Some(Continuation::Replay(replay.clone().into())));
                 }
             }
             let now = Instant::now();
@@ -884,7 +885,7 @@ impl GeminiService {
                     && (replay.pending()
                         || saved.phase == "success" && replay.response_error().is_none())
                 {
-                    return Ok(Some(Continuation::Replay(replay)));
+                    return Ok(Some(Continuation::Replay(replay.into())));
                 }
             }
             if saved.phase == "sending" {
@@ -999,7 +1000,7 @@ impl GeminiService {
                 saved = self.receipts.find(&key).await?;
             }
             if replay.text_history_readable() {
-                return Ok(Continuation::Replay(replay));
+                return Ok(Continuation::Replay(replay.into()));
             }
             break;
         }
@@ -1103,7 +1104,12 @@ impl GeminiService {
                 {
                     return Err(tool_mismatch(None));
                 }
-                if replay.is_closing(Instant::now()) {
+                let now = Instant::now();
+                // 持 frames 锁原子判断未收口/可读并提前创建订阅守卫，避免返回后与写前断连取消竞态 503。
+                if let Some(subscribed) = replay.try_subscribe_text_history(now) {
+                    return Ok(Continuation::Replay(subscribed));
+                }
+                if replay.is_closing(now) {
                     replay
                         .wait_terminal(deadline.min(Instant::now() + AGY_JOB_CLOSE_LIMIT))
                         .await;
@@ -1111,9 +1117,6 @@ impl GeminiService {
                         return Err(AppError::AgyToolReplayUnavailable);
                     }
                     continue;
-                }
-                if replay.text_history_readable() {
-                    return Ok(Continuation::Replay(replay));
                 }
             }
             if let Some(receipt) = latest
@@ -1337,7 +1340,19 @@ impl GeminiService {
                 {
                     return Err(tool_mismatch(None));
                 }
-                return Ok(Continuation::Replay(previous.clone()));
+                if key.text_history {
+                    let now = Instant::now();
+                    if let Some(subscribed) = previous.try_subscribe_text_history(now) {
+                        return Ok(Continuation::Replay(subscribed));
+                    }
+                    if previous.is_closing(now) {
+                        return Ok(Continuation::Replay(ReplayHandle::closing(
+                            previous.clone(),
+                        )));
+                    }
+                } else {
+                    return Ok(Continuation::Replay(previous.clone().into()));
+                }
             }
             if receipt.delivery_account() != account.id {
                 return Err(AppError::SchedulingConflict);

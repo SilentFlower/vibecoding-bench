@@ -763,7 +763,7 @@ export interface DiagnosticContext {
     shadow_fork_fallback?: 'db_changed' | 'clone_error' | null
     tool_park_reason?: 'requested' | 'hot_wait' | null
     checkpoint_step?: number | null
-    checkpoint_resume?: 'upgrade' | 'upgrade_tool' | 'parked_tool' | null
+    checkpoint_resume?: 'upgrade' | 'upgrade_tool' | 'parked_tool' | 'rollback' | null
   } | null
   tui_reservation_id?: string | null
   tui_body_source?: 'interactive_cli' | 'account_sender' | null

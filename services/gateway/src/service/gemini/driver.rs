@@ -127,6 +127,18 @@ impl GeminiOutput {
         }
     }
 
+    /// 仅用于 `text_history` 写前阶段：等待主连接与全部并发重读订阅者均断开。
+    /// @return 所有读者均已断开；无主连接时保持挂起。
+    pub(super) async fn wait_pre_write_detached(&self) {
+        let Some(primary) = &self.primary else {
+            return std::future::pending::<()>().await;
+        };
+        primary.closed().await;
+        if let Some(replay) = &self.replay {
+            replay.wait_no_readers().await;
+        }
+    }
+
     /// 判断本轮输出是否已交付至少一条可公开首帧或原生终态帧（`finishReason`/`blockReason`）。
     /// @return 为真表示主连接与重放流均可正常收口，不会在 `gemini_response` 触发提前结束 502。
     pub(super) fn has_deliverable_or_terminal(&self) -> bool {
@@ -484,6 +496,7 @@ pub(super) async fn drive(
     let mut tui_terminal_reported = false;
     let mut input_rejected = false;
     let mut unsent_rejection = false;
+    let mut pre_write_downstream_closed = false;
     let mut registered = false;
     let mut submission_progress = false;
     let mut tui_results_delivered = false;
@@ -684,6 +697,26 @@ pub(super) async fn drive(
                     return Err(error);
                 }
             },
+            _ = output.wait_pre_write_detached(),
+                if text_history
+                    && transport.is_agy_tui()
+                    && !submission_progress
+                    && previous_tui_tool.is_none()
+                    && !cutting_over
+                    && output.replay.is_some() =>
+            {
+                // 排在 reader.next() 之后：已到达流缓冲区的 prompt_write 必先被消费，
+                // 仅当尚无写进展且主连接与重读者全断时，才持 frames 锁抢占收口权。
+                if output
+                    .replay
+                    .as_ref()
+                    .is_some_and(|replay| !replay.try_mark_closing_if_no_readers())
+                {
+                    continue;
+                }
+                pre_write_downstream_closed = true;
+                return Err(AppError::BadGateway("客户端已取消".into()));
+            }
         };
         let Some(event) = event else {
             break;
@@ -1789,9 +1822,10 @@ pub(super) async fn drive(
     }
     Err(AppError::BadGateway("AGY原生作业提前结束".into()))
     }.await;
-    let downstream_closed = result.is_err()
-        && output.replay.is_none()
-        && output.primary.as_ref().is_some_and(mpsc::Sender::is_closed);
+    let downstream_closed = pre_write_downstream_closed
+        || (result.is_err()
+            && output.replay.is_none()
+            && output.primary.as_ref().is_some_and(mpsc::Sender::is_closed));
     let first_output_timed_out = result.is_err() && output.first_output_expired();
     let generation_timed_out = result.is_err()
         && tui_results_delivered
@@ -1845,6 +1879,8 @@ pub(super) async fn drive(
                     claim.used_history && claim.receipt.scope.starts_with(TUI_PARKED_SCOPE)
                 }))
             && matches!(protocol, ResponseProtocol::Messages);
+        // 写前无读者断连复用既有可重试取消通道，避免监督器在未写原厂时落 cancelled/ 墓碑误拦立即重试。
+        let allow_unsent_retry_cancel = text_timeout || pre_write_downstream_closed;
         if reconcile_normal {
             // 原生失败可以先回给调用方。保留原私有流核对独立的物理收口。
             if tui_terminal_reported
@@ -1865,7 +1901,7 @@ pub(super) async fn drive(
                     let cancel_deadline = reader.deadline;
                     tokio::spawn(async move {
                         let _ = cancel_transport
-                            .cancel_agy(&cancel_id, token_id, cancel_deadline, text_timeout)
+                            .cancel_agy(&cancel_id, token_id, cancel_deadline, allow_unsent_retry_cancel)
                             .await;
                     });
                 }
@@ -1890,6 +1926,15 @@ pub(super) async fn drive(
                             && event["before_send"] == true
                             && event_environment_matches(&event, location.as_ref())
                         {
+                            let verified_before_send = event["request_id"] == attempt_id
+                                && event["account_id"].as_i64() == Some(account.id)
+                                && tui_adapter_revision(&event).is_some()
+                                && tui_rejected_before_send(
+                                    &event,
+                                    registered,
+                                    submission_progress,
+                                    snapshot.credential_generation,
+                                );
                             if let Some(observer) = observation.as_mut() {
                                 observer.source(&event);
                                 observer.tui_diagnostic(&event);
@@ -1911,6 +1956,11 @@ pub(super) async fn drive(
                                     pty_pending_input_bytes = report.get("pty_pending_input_bytes").and_then(|v| v.as_u64()),
                                     "AGY V2 写前阶段中止诊断"
                                 );
+                            }
+                            if verified_before_send {
+                                // 监督器已确认本次取消未越过写入边界，立刻结束收口并交由下游 restore_unsent 退回回执。
+                                unsent_rejection = true;
+                                break;
                             }
                         }
                         if let Some(observer) = observation.as_mut() {
@@ -1990,13 +2040,14 @@ pub(super) async fn drive(
                 }
             }
         }
-        // 原私有事件流已提前 EOF（含升级排空取消途中 EOF）或在收口等待途中中断，经既有 `/internal/agy/cancel` 短步长对账取回终态。
-        if !finalized && Instant::now() < reader.deadline {
+        // 原私有事件流已提前 EOF（含升级排空取消途中 EOF）或在收口等待途中中断，经既有 `/internal/agy/cancel` 短步长对账取回终态；
+        // 已核验写前拒绝（unsent_rejection）时发送器不会缓存 job_finalized，直接跳过冗余对账。
+        if !finalized && !unsent_rejection && Instant::now() < reader.deadline {
             if let Some(replay) = &output.replay {
                 replay.mark_closing();
             }
             if let Some(proof) = transport
-                .reconcile_agy_closure(&attempt_id, token_id, reader.deadline, text_timeout)
+                .reconcile_agy_closure(&attempt_id, token_id, reader.deadline, allow_unsent_retry_cancel)
                 .await
             {
                 maybe_disable_agy_account(

@@ -1204,37 +1204,52 @@ pub(super) async fn execute(
             let (key, identity) = effective
                 .as_ref()
                 .map_or((key, identity), |(k, id)| (k, id));
-            let (key, receipt) = match service
-                .text_history_replay(key, identity, &token, session_key, deadline)
-                .await?
-            {
-                Continuation::Replay(replay) => {
-                    return replay_response(replay, streaming, protocol, model, request_has_safeguard).await;
+            loop {
+                let (key, receipt) = match service
+                    .text_history_replay(key, identity, &token, session_key, deadline)
+                    .await?
+                {
+                    Continuation::Replay(replay) => {
+                        return replay_response(replay, streaming, protocol, model, request_has_safeguard).await;
+                    }
+                    Continuation::History(key, _, receipt) => (key, receipt),
+                    Continuation::Generate(..) => unreachable!("文本历史只返回重读或认领身份"),
+                };
+                match service.begin_history(
+                    &key,
+                    identity.clone(),
+                    receipt,
+                    &token,
+                    &current,
+                    &resolved_model,
+                    &native_model,
+                    protocol,
+                    explicit_session,
+                    &http_request_id,
+                    deadline,
+                    cutover.clone(),
+                    &body,
+                    &system_context,
+                )? {
+                    Continuation::Replay(replay) => {
+                        if replay.needs_close_wait() {
+                            // 并发同文重试恰在 begin_history 窗口撞上写前取消收口：等旧作业结算后重查认领。
+                            replay
+                                .wait_terminal(deadline.min(Instant::now() + AGY_JOB_CLOSE_LIMIT))
+                                .await;
+                            if replay.pending() {
+                                return Err(AppError::AgyToolReplayUnavailable);
+                            }
+                            continue;
+                        }
+                        return replay_response(replay, streaming, protocol, model, request_has_safeguard).await;
+                    }
+                    Continuation::Generate(_, _, current) => {
+                        claim = Some(current);
+                        break;
+                    }
+                    Continuation::History(..) => unreachable!("文本历史已完成准备"),
                 }
-                Continuation::History(key, _, receipt) => (key, receipt),
-                Continuation::Generate(..) => unreachable!("文本历史只返回重读或认领身份"),
-            };
-            match service.begin_history(
-                &key,
-                identity.clone(),
-                receipt,
-                &token,
-                &current,
-                &resolved_model,
-                &native_model,
-                protocol,
-                explicit_session,
-                &http_request_id,
-                deadline,
-                cutover.clone(),
-                &body,
-                &system_context,
-            )? {
-                Continuation::Replay(replay) => {
-                    return replay_response(replay, streaming, protocol, model, request_has_safeguard).await;
-                }
-                Continuation::Generate(_, _, current) => claim = Some(current),
-                Continuation::History(..) => unreachable!("文本历史已完成准备"),
             }
         }
         let send_deadline = if search.is_some() {
@@ -1943,12 +1958,14 @@ pub(super) async fn acquire_admission(
 }
 
 pub(super) async fn replay_response(
-    replay: Arc<ToolReplay>,
+    replay: impl Into<ReplayHandle>,
     streaming: bool,
     protocol: ResponseProtocol,
     model: &str,
     request_has_safeguard: bool,
 ) -> Result<Response, AppError> {
+    let handle = replay.into();
+    let replay: Arc<ToolReplay> = Arc::clone(&handle);
     let trace = diagnostics::current_trace();
     if let Some(trace) = trace.as_ref() {
         let attempt = replay.attempt();
@@ -1968,7 +1985,7 @@ pub(super) async fn replay_response(
         return Err(error);
     }
     let deadline = replay.deadline();
-    let stream = replay.read().inspect(move |frame| {
+    let stream = handle.into_stream().inspect(move |frame| {
         if frame.is_err()
             && let Some(trace) = trace.as_ref()
         {

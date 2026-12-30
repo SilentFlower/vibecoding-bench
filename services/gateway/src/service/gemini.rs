@@ -89,7 +89,7 @@ use crate::service::v3_scheduling::{RequestPhase, SchedulingRequest, SendPermit}
 use crate::service::{native_capture, runtime_bridge};
 use crate::store::usage_store::UsageStore;
 use receipts::{BatchKey, Receipt, ReceiptStore, session_scope};
-use replay::{ReplayKey, SortedJson, ToolReplay};
+use replay::{ReplayHandle, ReplayKey, SortedJson, ToolReplay};
 use sqlx::AnyPool;
 use usage::AgyUsageRecorder;
 use websearch::{SearchRequest, SearchTurn};

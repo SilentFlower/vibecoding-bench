@@ -166,7 +166,7 @@ pub(super) struct ContinuationClaim {
 
 pub(super) enum Continuation {
     Generate(Account, Option<Arc<Admission>>, ContinuationClaim),
-    Replay(Arc<ToolReplay>),
+    Replay(ReplayHandle),
     History(BatchKey, String, Option<Receipt>),
 }
 

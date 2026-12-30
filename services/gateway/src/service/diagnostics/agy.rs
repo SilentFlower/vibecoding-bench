@@ -423,7 +423,12 @@ impl AgyAttemptTrace {
             checkpoint_step: report["checkpoint_step"].as_u64(),
             checkpoint_resume: report["checkpoint_resume"]
                 .as_str()
-                .filter(|kind| matches!(*kind, "upgrade" | "upgrade_tool" | "parked_tool"))
+                .filter(|kind| {
+                    matches!(
+                        *kind,
+                        "upgrade" | "upgrade_tool" | "parked_tool" | "rollback"
+                    )
+                })
                 .map(str::to_owned),
             tool_park_reason: report["tool_park_reason"]
                 .as_str()
@@ -2305,6 +2310,7 @@ mod tests {
             "credential_generation": 1,
             "tui_diagnostic": {
                 "shadow_fork": "tail",
+                "checkpoint_resume": "rollback",
                 "shadow_fork_fallback": "db_changed"
             }
         });
@@ -2319,6 +2325,10 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(fallback_diag.shadow_fork.as_deref(), Some("tail"));
+        assert_eq!(
+            fallback_diag.checkpoint_resume.as_deref(),
+            Some("rollback")
+        );
         assert_eq!(
             fallback_diag.shadow_fork_fallback.as_deref(),
             Some("db_changed")

@@ -1,6 +1,7 @@
 """账号发送器的 AGY 官方交互监督器。"""
 import argparse
 import base64
+import copy
 import hashlib
 import json
 import logging
@@ -861,6 +862,217 @@ def _recover_shadow_backup(folder):
     (database.parent.parent / TOKEN_PATH.name).unlink(missing_ok=True)
     marker.unlink()
     _clear_directory(directory)
+
+
+def _rollback_paths_valid(folder, saved, *, require_backup=True):
+    """校验单槽主会话回滚清单的路径边界、符号链接、检查点坐标与转录长度字段。
+    @param folder 主会话作用域目录。@param saved 回滚清单字典。
+    @param require_backup 尚未换库时要求 backup.db 必须存在。
+    @return (source_db, backup, transcript, compact, full, chunks)。
+    """
+    if (not isinstance(saved, dict) or saved.get('schema_version') != 1
+            or saved.get('scope') != folder.name):
+        raise ValueError('回滚清单格式或作用域不符')
+    checkpoint = saved.get('checkpoint')
+    if not isinstance(checkpoint, dict) or checkpoint.get('phase') != 'ready':
+        raise ValueError('回滚检查点未就绪')
+    session_id = checkpoint.get('session')
+    step = checkpoint.get('step')
+    workspace = checkpoint.get('workspace')
+    if (not isinstance(session_id, str) or str(UUID(session_id)) != session_id
+            or type(step) is not int or step < 0):
+        raise ValueError('回滚检查点会话或步数无效')
+    if workspace is not None and (not isinstance(workspace, str) or not WORKSPACE_KEY.fullmatch(workspace)):
+        raise ValueError('回滚检查点工作区无效')
+    if saved.get('workspace') != workspace:
+        raise ValueError('回滚清单工作区不一致')
+    for key in ('transcript_size', 'compact_size', 'full_size'):
+        size = saved.get(key)
+        if size is not None and (type(size) is not int or size < 0):
+            raise ValueError('回滚转录长度无效')
+    folder_resolved = folder.resolve()
+    if folder.is_symlink() or folder_resolved != folder:
+        raise ValueError('回滚作用域目录异常')
+    rollback_dir = folder / 'rollback'
+    backup = rollback_dir / 'backup.db'
+    source_root = (folder / 'workspaces' / workspace) if workspace else folder
+    source_db = source_root / 'home/.gemini/antigravity-cli/conversations' / (session_id + '.db')
+    brain = source_root / 'home' / interactive.TRANSCRIPT / session_id
+    transcript = brain / 'transcript.jsonl'
+    logs = brain / '.system_generated/logs'
+    compact = logs / 'transcript.jsonl'
+    full = logs / 'transcript_full.jsonl'
+    chunks = logs / 'chunks'
+    if (saved.get('source_db') != str(source_db)
+            or saved.get('backup_db') != str(backup)
+            or saved.get('transcript') != str(transcript)):
+        raise ValueError('回滚路径清单不匹配')
+    checked_paths = (
+        rollback_dir, backup, source_root, source_db.parent, source_db,
+        brain, transcript, logs, compact, full, chunks,
+    )
+    for path in checked_paths:
+        if path.is_symlink() or not path.is_relative_to(folder):
+            raise ValueError('回滚路径存在符号链接或越界')
+        # 逐级校验现有路径不经由软链逃逸，尚未创建的文件至少校验其实际解析位置仍严格对齐自身。
+        if path.resolve() != path:
+            raise ValueError('回滚路径解析越界')
+    if require_backup and not backup.is_file():
+        raise ValueError('回滚备份库缺失')
+    return source_db, backup, transcript, compact, full, chunks
+
+
+def _save_rollback_checkpoint(folder, ready):
+    """在主轮写入前用 SQLite 在线备份拍摄单槽滚动回滚快照；发布前先失效旧清单，失败则 fail-open 降级。
+    @param folder 主会话作用域目录。@param ready 当前已确认 ready 检查点。
+    @return 成功落盘快照时返回 True，否则清理残余并返回 False。
+    """
+    rollback_dir = None
+    try:
+        if not isinstance(ready, dict) or ready.get('phase') != 'ready':
+            return False
+        session_id = ready.get('session')
+        step = ready.get('step')
+        workspace = ready.get('workspace')
+        if (not isinstance(session_id, str) or str(UUID(session_id)) != session_id
+                or type(step) is not int or step < 0):
+            return False
+        if workspace is not None and (not isinstance(workspace, str) or not WORKSPACE_KEY.fullmatch(workspace)):
+            return False
+        if folder.is_symlink() or folder.resolve() != folder:
+            return False
+        rollback_dir = private_dir(folder / 'rollback')
+        if rollback_dir.is_symlink() or rollback_dir.resolve() != rollback_dir:
+            return False
+        source_root = (folder / 'workspaces' / workspace) if workspace else folder
+        source_db = source_root / 'home/.gemini/antigravity-cli/conversations' / (session_id + '.db')
+        brain = source_root / 'home' / interactive.TRANSCRIPT / session_id
+        transcript = brain / 'transcript.jsonl'
+        logs = brain / '.system_generated/logs'
+        compact = logs / 'transcript.jsonl'
+        full = logs / 'transcript_full.jsonl'
+        chunks = logs / 'chunks'
+        if any(path.is_symlink() or not path.is_relative_to(folder) or path.resolve() != path
+               for path in (source_root, source_db.parent, source_db, brain, transcript, logs, compact, full, chunks)):
+            return False
+        if not source_db.is_file():
+            return False
+        # 先失效旧恢复清单再写入新备份库，杜绝滚动中途崩溃留下“新数据库配旧清单”错配。
+        (rollback_dir / 'restore.json').unlink(missing_ok=True)
+        (rollback_dir / 'applying.json').unlink(missing_ok=True)
+        tmp_backup = rollback_dir / 'backup.db.tmp'
+        tmp_backup.unlink(missing_ok=True)
+        with closing(sqlite3.connect(source_db.as_uri() + '?mode=ro', uri=True, timeout=0)) as src:
+            src.execute('BEGIN')
+            latest = src.execute(
+                'SELECT idx, step_type, status FROM steps '
+                'WHERE EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id=?) '
+                'ORDER BY idx DESC LIMIT 1', (session_id,)).fetchone()
+            if latest != (step, 15, 3):
+                _clear_directory(rollback_dir)
+                return False
+            with closing(sqlite3.connect(tmp_backup)) as dst:
+                src.backup(dst)
+        tmp_backup.chmod(0o600)
+        backup = rollback_dir / 'backup.db'
+        os.replace(tmp_backup, backup)
+        manifest = {
+            'schema_version': 1,
+            'scope': folder.name,
+            'workspace': workspace,
+            'source_db': str(source_db),
+            'backup_db': str(backup),
+            'transcript': str(transcript),
+            'transcript_size': transcript.stat().st_size if transcript.exists() else None,
+            'compact_size': compact.stat().st_size if compact.exists() else None,
+            'full_size': full.stat().st_size if full.exists() else None,
+            'checkpoint': copy.deepcopy(ready),
+        }
+        atomic_json(rollback_dir / 'restore.json', manifest)
+        return True
+    except (OSError, ValueError, sqlite3.Error) as error:
+        if rollback_dir is not None:
+            _clear_directory(rollback_dir)
+        logging.getLogger(__name__).warning('AGY 主会话回滚快照拍摄跳过：%s', type(error).__name__)
+        return False
+
+
+def _apply_rollback_backup(folder, saved, *, resuming=False):
+    """在确认热进程与影子均已退出后原子应用回滚快照；换库后遇故障保留 applying.json 供补偿恢复。
+    @param folder 主会话作用域目录。@param saved 已校验的回滚清单。
+    @param resuming 是否为崩溃后由 applying.json 触发的幂等补偿。@return 无。
+    """
+    source_db, backup, transcript, compact, full, chunks = _rollback_paths_valid(
+        folder, saved, require_backup=not resuming,
+    )
+    if backup.exists():
+        # 写哨兵和换库前先只读校验普通备份文件的 SQLite 完整性与末步坐标，防止损坏备份覆写可用主库。
+        checkpoint = saved['checkpoint']
+        with closing(sqlite3.connect(backup.as_uri() + '?mode=ro', uri=True, timeout=0)) as check:
+            latest = check.execute(
+                'SELECT idx, step_type, status FROM steps '
+                'WHERE EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id=?) '
+                'ORDER BY idx DESC LIMIT 1', (checkpoint['session'],)).fetchone()
+        if latest != (checkpoint['step'], 15, 3):
+            raise ValueError('回滚备份库校验失败')
+    rollback_dir = folder / 'rollback'
+    applying = rollback_dir / 'applying.json'
+    if not resuming:
+        atomic_json(applying, saved)
+    db_replaced = resuming and not backup.exists()
+    try:
+        if backup.exists():
+            _replace_database(backup, source_db)
+            db_replaced = True
+        for path, key in ((transcript, 'transcript_size'), (compact, 'compact_size'), (full, 'full_size')):
+            if key in saved and path.exists():
+                if saved[key] is None:
+                    path.unlink()
+                elif path.stat().st_size > saved[key]:
+                    # 仅截断回滚点之后追加的字节，防止原文件较短时 os.truncate 补零破坏 JSONL。
+                    os.truncate(path, saved[key])
+        # AGY 1.6.1 维护 logs/chunks/ 分片镜像，必须同步清除防 appendMissingFromChunks 复活被回滚步骤。
+        if chunks.is_dir():
+            shutil.rmtree(chunks)
+        (source_db.parent.parent / TOKEN_PATH.name).unlink(missing_ok=True)
+        atomic_json(folder / 'session.json', saved['checkpoint'])
+    except (OSError, ValueError):
+        # 换库前失败可直接撤回哨兵保持原会话不动；换库后失败必须保留 applying.json 以便下次幂等补完。
+        if not db_replaced:
+            with suppress(OSError):
+                applying.unlink(missing_ok=True)
+        raise
+    applying.unlink(missing_ok=True)
+    _clear_directory(rollback_dir)
+
+
+def _clear_rollback_backup(folder):
+    """在安全切往新工作区后清理指向旧工作区的过期回滚快照（若正在补偿应用则不触碰）。
+    @param folder 主会话作用域目录。@return 无。
+    """
+    rollback_dir = folder / 'rollback'
+    applying = rollback_dir / 'applying.json'
+    try:
+        if applying.exists() or applying.is_symlink():
+            return
+        _clear_directory(rollback_dir)
+    except OSError:
+        pass
+
+
+def _canonical_history_guard_keys(previous, value, history, full_key):
+    """按已启用 history_prompt_key 的检查点推导规范化防重键列表与 prompt_sha256。
+    @param previous 已匹配检查点。@param value 当前提交参数。
+    @param history 入站前文历史。@param full_key 本轮完整内容摘要。
+    @return (canonical_key, keys)。
+    """
+    known_history = previous.get('history_key') or previous.get('stop_history_key')
+    if not value.get('cold_tool_receipt') and len(history) < len(value['body']['contents']):
+        canonical_key = _history_key(value['body']['contents'][len(history):], known_history)
+    else:
+        canonical_key = full_key
+    keys = [canonical_key] if canonical_key == full_key else [canonical_key, full_key]
+    return canonical_key, keys
 
 
 def _guard_prompt_receipts(folder, keys):
@@ -1844,6 +2056,44 @@ class TuiSupervisor:
                 uncertain_attempt = previous.pop('uncertain_attempt', None)
                 parked = previous.get('parked_tool')
                 dialogue_guard_key = single_turn_full_key
+            if (shadow_fork is None and checkpoint_scope and history
+                    and not followup and not cold_receipt and not history_fork and original is None
+                    and chosen[4] is None and not uncertain_attempt
+                    and not value.get('rollback_pending')
+                    and 'timed_out_input' not in previous and 'stop_history_key' not in previous):
+                ready_mismatch = (
+                    previous.get('phase') == 'ready'
+                    and bool(previous.get('history_key'))
+                    and not _matches_history(previous, value, _history_key(history), history=history)
+                )
+                parked_without_response = bool(
+                    parked and not parked_side_query
+                    and not (not value['tool_definitions'] and parked.get('tool_definitions'))
+                    and not any(
+                        'functionResponse' in part
+                        for turn in body['contents'][parked['prefix_count']:]
+                        for part in turn.get('parts', ())
+                    )
+                )
+                if ready_mismatch or parked_without_response:
+                    rollback = self._select_rollback_candidate(
+                        self.sessions / checkpoint_scope,
+                        scope,
+                        checkpoint_scope,
+                        no_tools_scope,
+                        value,
+                        history,
+                        chosen,
+                        initial_prompt_sha256,
+                        initial_history_prompt_key,
+                    )
+                    if rollback is not None:
+                        previous = copy.deepcopy(rollback['checkpoint'])
+                        # 同步切换 chosen 元组，保证 _execute() 与 _turn() 沿回滚目标检查点校验并 --resume。
+                        chosen = (previous, *chosen[1:])
+                        parked = None
+                        parked_side_query = False
+                        value['rollback_from'] = rollback
             if followup:
                 history_key = _history_key(history)
                 if cold_followup:
@@ -2814,6 +3064,10 @@ class TuiSupervisor:
             if candidate_scope in self.attached or candidate_scope in shadow_attached:
                 continue
             candidate_folder = self.sessions / candidate_scope
+            applying_marker = candidate_folder / 'rollback' / 'applying.json'
+            if applying_marker.exists() or applying_marker.is_symlink():
+                # 主会话正待崩溃回滚补偿，影子入口严禁借用该工作区，直接跳过走冷降级。
+                continue
             try:
                 _recover_shadow_backup(candidate_folder)
                 candidate = read_private(candidate_folder / 'session.json')
@@ -3199,18 +3453,82 @@ class TuiSupervisor:
                 self.controls.pop(request_id, None)
                 self.condition.notify_all()
 
+    def _select_rollback_candidate(self, folder, public_scope, checkpoint_scope, no_tools_scope, value, history, chosen,
+                                   initial_prompt_sha256, initial_history_prompt_key):
+        """在 submit() 持条件锁期间只读校验单槽回滚候选，不修改磁盘；若命中防重回执则原样抛错。
+        @param folder 目标检查点目录。@param public_scope 公开会话作用域。
+        @param checkpoint_scope 检查点作用域。@param no_tools_scope 隔离无工具作用域。@param value 当前提交参数。
+        @param history 入站前文历史。@param chosen 当前 _choose() 返回元组。
+        @param initial_prompt_sha256 _choose() 前原始提示摘要。@param initial_history_prompt_key 原始历史键标记。
+        @return 命中的回滚清单字典，或不满足条件时返回 None。
+        """
+        manifest_path = folder / 'rollback' / 'restore.json'
+        if not manifest_path.exists() or manifest_path.is_symlink():
+            return None
+        try:
+            saved = read_private(manifest_path)
+            _rollback_paths_valid(folder, saved, require_backup=True)
+        except (OSError, ValueError):
+            return None
+        cand = saved['checkpoint']
+        if (cand.get('phase') != 'ready'
+                or not cand.get('history_key') or cand.get('model') != value['model']):
+            return None
+        if (not value['tool_definitions'] and checkpoint_scope != no_tools_scope
+                and self._ready_mcp_capability(checkpoint_scope, cand) is True):
+            # 无工具侧路严禁借回滚覆写带工具主工作区（尤其避免破坏等待回填的有效停放检查点）。
+            return None
+        if cand.get('kernel', BUILTIN) != chosen[1]:
+            return None
+        point = cand.get('restart')
+        if not isinstance(point, dict):
+            return None
+        origin = point.get('origin')
+        if origin not in (public_scope, checkpoint_scope):
+            return None
+        if not _valid_restart(point, origin, chosen[2], value['environment_generation']):
+            return None
+        if point.get('source_sha256') != interactive.SOURCE_SHA:
+            return None
+        if not _matches_history(cand, value, _history_key(history), history=history):
+            return None
+        # 严格沿用 _choose() 规范化防重键校验，保留 cancelled/、unresolved/ 及 recovery- 拦截。
+        full_key = _history_key(value['body']['contents'])
+        if cand.get('history_prompt_key') is True:
+            canonical_key, keys = _canonical_history_guard_keys(cand, value, history, full_key)
+            value['prompt_sha256'] = canonical_key
+            value['history_prompt_key'] = True
+        else:
+            value['prompt_sha256'] = initial_prompt_sha256
+            value['history_prompt_key'] = initial_history_prompt_key
+            keys = [initial_prompt_sha256, full_key]
+        if value.get('plain_input_key') is not None:
+            keys.append('recovery-' + value['plain_input_key'])
+        _guard_prompt_receipts(folder, keys)
+        return saved
+
     def _choose(self, scope, value, history, *, verified_history=False, side_candidate=False):
         previous = None
         required_actor = None
         skip_pinned_kernel = False
+        value.pop('rollback_pending', None)
         model = value['model']
         prompt_sha256 = value.get('prompt_sha256')
         if scope:
             folder = self.sessions / scope
+            applying_marker = folder / 'rollback' / 'applying.json'
             try:
-                if scope not in getattr(self, 'shadow_attached', ()):
-                    _recover_shadow_backup(folder)
-                previous = read_private(folder / 'session.json')
+                if applying_marker.exists() or applying_marker.is_symlink():
+                    # 上次回滚在换库后中断：此处在条件锁内只做只读校验与检查点读取，
+                    # 真正磁盘补完推迟至 _execute() 取得 attached 独占且影子/回收退出后执行。
+                    pending_rollback = read_private(applying_marker)
+                    _rollback_paths_valid(folder, pending_rollback, require_backup=False)
+                    value['rollback_pending'] = pending_rollback
+                    previous = copy.deepcopy(pending_rollback['checkpoint'])
+                else:
+                    if scope not in getattr(self, 'shadow_attached', ()):
+                        _recover_shadow_backup(folder)
+                    previous = read_private(folder / 'session.json')
             except FileNotFoundError:
                 pass
             except (OSError, ValueError):
@@ -3278,11 +3596,7 @@ class TuiSupervisor:
                 if history and known_history and _matches_history(previous, value, _history_key(history), history=history):
                     # 仅对含新增尾轮的等价前缀锚定至检查点主历史摘要，防止剥离变体绕过取消防重；
                     # 冷回填（len(history) == len(contents)）保持原 full_key，避免破坏 tool_recovery_key 核对。
-                    if not value.get('cold_tool_receipt') and len(history) < len(value['body']['contents']):
-                        canonical_key = _history_key(value['body']['contents'][len(history):], known_history)
-                    else:
-                        canonical_key = full_key
-                    keys = [canonical_key] if canonical_key == full_key else [canonical_key, full_key]
+                    canonical_key, keys = _canonical_history_guard_keys(previous, value, history, full_key)
                     value['prompt_sha256'] = canonical_key
                 else:
                     # 缺少当前前缀的请求仍受旧版短指令回执保护。
@@ -3489,6 +3803,15 @@ class TuiSupervisor:
             accept_policy()
 
         if scoped:
+            if (ready and ready.get('phase') == 'ready'
+                    and ready.get('history_key') and not imported and not value.get('mcp_upgrade')
+                    and not required_actor):
+                point = ready.get('restart')
+                if (isinstance(point, dict)
+                        and _valid_restart(point, point.get('origin'), chosen[2], value['environment_generation'])
+                        and point.get('source_sha256') == interactive.SOURCE_SHA):
+                    # 在将 session.json 置为 active 与向原厂写入之前拍摄 1 槽滚动快照（失败 fail-open 降级）。
+                    _save_rollback_checkpoint(folder, ready)
             if pending := value.get('uncertain_attempt'):
                 marker = private_dir(folder / 'unresolved') / (pending['prompt_sha256'] + '.json')
                 # 先保留原防重依据。任一步中断时，原问题都无法再从磁盘状态重新提交。
@@ -3858,6 +4181,9 @@ class TuiSupervisor:
                         atomic_json(state, restore)
                     else:
                         atomic_json(state, checkpoint)
+                        if ready is None or checkpoint.get('workspace') != ready.get('workspace'):
+                            # 切换至新工作区并确认 ready 后，清理指向旧工作区的过期回滚快照。
+                            _clear_rollback_backup(folder)
                         self._remember_history_workspace(value, folder.name, public['key'])
                         if 'astrbot_history_key' in checkpoint:
                             self._remember_history_workspace(value, folder.name, checkpoint['astrbot_history_key'])
@@ -4332,6 +4658,38 @@ class TuiSupervisor:
                     _recover_shadow_backup(self.sessions / scope)
                 except (OSError, ValueError):
                     raise InputError('agy_tui_session_uncertain') from None
+            rollback_pending = value.pop('rollback_pending', None)
+            rollback_from = value.pop('rollback_from', None)
+            if scope and rollback_pending is not None:
+                # 仅崩溃补偿入口（applying.json 已完成换库）须在读取转录前先补完收尾；
+                # 首次回滚 rollback_from 延后至附件预检、工位等待、凭据代次核验与旧热进程退役完成后再原子提交。
+                with self.condition:
+                    idle = self.idle.pop(scope, None)
+                    reaping_entry = self._begin_reap_locked(scope, idle.actor) if idle else None
+                if reaping_entry is not None:
+                    self._close_reaping_entry(reaping_entry)
+                with self.condition:
+                    if not self.condition.wait_for(
+                        lambda: scope not in self._reaping_scopes() or cancelled.is_set() or self.closed,
+                        timeout=max(0, until - time.monotonic()),
+                    ):
+                        raise InputError('request_deadline_exceeded')
+                    if cancelled.is_set():
+                        raise InputError('request_cancelled')
+                    if self.closed:
+                        raise InputError('agy_tui_session_uncertain')
+                try:
+                    _apply_rollback_backup(
+                        self.sessions / scope,
+                        rollback_pending,
+                        resuming=True,
+                    )
+                    if diagnostic is not None:
+                        diagnostic.facts['checkpoint_resume'] = 'rollback'
+                except (OSError, ValueError, sqlite3.Error):
+                    # 补偿遇故障保留 applying.json 供下轮重试；本次走独立冷路径隔离原工作区。
+                    local_rejection = BeforeSendRejected(InputError('agy_tui_history_mismatch', field='/body/contents'))
+                    return
             if shadow is not None:
                 # 若主轮已抢先取消该影子，不再白白退役主会话的空闲热进程。
                 if cancelled.is_set():
@@ -4606,7 +4964,7 @@ class TuiSupervisor:
                             archive.prompt(prompt, archive.reader, current_image_count=len(value['current_images']))
                             value['client_history'] = archive
                             del archive
-                    elif previous_key is not None and chosen[0].get('structured_history'):
+                    elif previous_key is not None and (chosen[0].get('structured_history') or rollback_from is not None):
                         if not _matches_history(chosen[0], value, _history_key(history), history=history):
                             raise InputError('agy_tui_history_mismatch')
                     else:
@@ -4646,7 +5004,8 @@ class TuiSupervisor:
                     idle_tools_ok = bool(retained and tui_caller_tools.same_tool_definitions(
                         getattr(retained.actor, 'tools', None) or [], value['tool_definitions'],
                     ))
-                    reusable = (retained and not mcp_upgrade and retained.revision == revision and retained.generation == generation
+                    reusable = (retained and not mcp_upgrade and rollback_from is None
+                                and retained.revision == revision and retained.generation == generation
                                 and not value.get('recovered_ready')
                                 and value.get('native_history') is None
                                 and not value.get('cold_followup')
@@ -4683,6 +5042,25 @@ class TuiSupervisor:
                 self._close_reaping_batch(to_close)
             image = self.pool.acquire()
             try:
+                if scope and rollback_from is not None:
+                    # 映像 FD 就绪且所有写前预检（PDF/历史/工位/热进程退役/映像加载）通过后再核对取消与代次并提交回滚。
+                    if cancelled.is_set():
+                        raise InputError('request_cancelled')
+                    with self.condition:
+                        if generation != self.credential_generation:
+                            local_rejection = InputError('stale_credential_generation')
+                            return
+                    try:
+                        _apply_rollback_backup(
+                            self.sessions / scope,
+                            rollback_from,
+                            resuming=False,
+                        )
+                        if diagnostic is not None:
+                            diagnostic.facts['checkpoint_resume'] = 'rollback'
+                    except (OSError, ValueError, sqlite3.Error):
+                        local_rejection = BeforeSendRejected(InputError('agy_tui_history_mismatch', field='/body/contents'))
+                        return
                 progress('worker_acquired')
                 report_capture()
                 if scope or shadow_folder is not None:
@@ -4722,6 +5100,11 @@ class TuiSupervisor:
                 diagnostic.failure(error)
             status = 'cancelled' if cancelled.is_set() else 'error'
             code = str(error) if isinstance(error, InputError) else 'agy_tui_execution_failed'
+            if (not entered_turn and value.get('first_output_timeout') is True and cancelled.is_set()
+                    and isinstance(error, InputError) and str(error) == 'request_cancelled'):
+                # 网关写前断连或首输出超时触发的取消在尚未进入 _turn()（含排队、影子等待、PDF/历史准备与回滚等待阶段）时，
+                # 100% 未越过原厂写入边界，统一签发写前拒绝，防止落盘 failed 409；保留直连 cancel() 的 job_finalized 既有契约。
+                error = BeforeSendRejected(error)
             if isinstance(error, BeforeSendRejected) or code == 'agy_tui_session_uncertain':
                 local_rejection = error
             else:
