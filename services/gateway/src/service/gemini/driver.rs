@@ -1684,6 +1684,9 @@ pub(super) async fn drive(
                                 && native["native_tui_tool_client_args"] == true)
                                 .then(|| parse_tui_call_arg_schemas(native))
                                 .flatten(),
+                            bash_cd_strip: tui
+                                && native["native_tui_tool_client_args"] == true
+                                && native["native_tui_tool_bash_cd_strip"] == true,
                             tui_text_followup_system: (tui && native["native_tui_tool_text_followup"] == true)
                                 .then(|| receipts::digest(&body["systemInstruction"])),
                             system_prompt_policy: system_prompt_policy.clone(),

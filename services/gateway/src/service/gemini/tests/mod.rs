@@ -624,6 +624,7 @@ async fn side_query_tool_turn_fixture() -> (Arc<GeminiService>, ApiToken, ToolTu
         tui_text_followup_system: None,
         client_args: true,
         call_arg_schemas: None,
+        bash_cd_strip: false,
         system_prompt_policy: AgySystemPromptPolicy::default(),
         receipt_body: None,
         retained: false,

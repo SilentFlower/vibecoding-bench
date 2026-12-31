@@ -1127,14 +1127,130 @@ pub(super) fn parse_tui_call_arg_schemas(native: &Value) -> Option<HashMap<Strin
     Some(parsed)
 }
 
-/// 核对新 V2 内核在精确调用 ID 下收到的客户端工具参数：允许补齐默认键、剥离非必填的 `null` 键及未在
-/// 原工具轮 `properties` 中声明的额外键，但严格拒绝任何共有业务键值篡改、必填键删除（含可空必填键）及已声明非空键删除。
+/// 核对被剥离的 Bash `cd` 目标仅限当前目录标识（`.` / `./`）或不含 `..` 穿越段的规范绝对路径
+/// （POSIX `/...` 或 Windows 盘符 `X:/...` / `X:\...`），严格拒绝相对子目录、父目录、`~` 展开与控制字符。
+/// @param dir 从 `cd <dir> && ` 提取出的目录字符串。@return 是否允许作为等价剥离目标。
+fn is_valid_bash_cd_dir(dir: &str) -> bool {
+    if dir.is_empty()
+        || dir.starts_with("//")
+        || dir.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    if dir == "." || dir == "./" {
+        return true;
+    }
+    let b = dir.as_bytes();
+    let is_windows_drive =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\');
+    if !dir.starts_with('/') && !is_windows_drive {
+        return false;
+    }
+    !dir.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// 核对客户端是否仅从 Bash 命令头部剥离了单段无注入风险的 `cd <dir> && ` 前缀。
+/// Claude Code 在当前工作目录执行 Bash 工具时会自动把前导 `cd <cwd> && ` 从回写历史中剥除；
+/// 此处要求 `<dir>` 仅为 `.` / `./` 或无 `..` 穿越段的规范绝对路径且不含 shell 元字符与控制字符，
+/// 剩余命令逐字节完全一致。
+/// @param actual_cmd 客户端回传的 command 字符串。@param expected_cmd 原工具轮下发的 command 字符串。
+/// @return 仅剥离单段合法 `cd <dir> && ` 前缀时返回 `true`。
+fn bash_cd_prefix_stripped(actual_cmd: &str, expected_cmd: &str) -> bool {
+    if actual_cmd.is_empty() {
+        return false;
+    }
+    let Some(after_cd) = expected_cmd.strip_prefix("cd") else {
+        return false;
+    };
+    // `cd` 后必须紧跟至少一个水平空白，禁止换行拆分命令。
+    let after_ws = after_cd.trim_start_matches([' ', '\t']);
+    if after_ws.len() == after_cd.len() || after_ws.is_empty() {
+        return false;
+    }
+    let (directory, after_dir) = if let Some(rest) = after_ws.strip_prefix('\'') {
+        let Some(end) = rest.find('\'') else {
+            return false;
+        };
+        let dir = &rest[..end];
+        if !is_valid_bash_cd_dir(dir) {
+            return false;
+        }
+        (dir, &rest[end + 1..])
+    } else if let Some(rest) = after_ws.strip_prefix('"') {
+        let Some(end) = rest.find('"') else {
+            return false;
+        };
+        let dir = &rest[..end];
+        if dir
+            .bytes()
+            .any(|b| matches!(b, b'$' | b'`' | b'\\'))
+            || !is_valid_bash_cd_dir(dir)
+        {
+            return false;
+        }
+        (dir, &rest[end + 1..])
+    } else {
+        let end = after_ws
+            .find([' ', '\t', '\n', '\r'])
+            .unwrap_or(after_ws.len());
+        let dir = &after_ws[..end];
+        if dir.bytes().any(|b| {
+            matches!(
+                b,
+                b';' | b'|'
+                    | b'&'
+                    | b'<'
+                    | b'>'
+                    | b'$'
+                    | b'`'
+                    | b'('
+                    | b')'
+                    | b'\''
+                    | b'"'
+                    | b'\\'
+                    | b'*'
+                    | b'?'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | 0
+            )
+        }) || !is_valid_bash_cd_dir(dir)
+        {
+            return false;
+        }
+        (dir, &after_ws[end..])
+    };
+    debug_assert!(!directory.is_empty());
+    // 目录与 `&&` 之间及 `&&` 之后必须有水平空白，且剩余子串与客户端回传逐字节相等。
+    let before_and = after_dir.trim_start_matches([' ', '\t']);
+    if before_and.len() == after_dir.len() {
+        return false;
+    }
+    let Some(after_and) = before_and.strip_prefix("&&") else {
+        return false;
+    };
+    let rest = after_and.trim_start_matches([' ', '\t']);
+    if rest.len() == after_and.len() || rest.is_empty() {
+        return false;
+    }
+    rest == actual_cmd
+}
+
+/// 核对新 V2 内核在精确调用 ID 下收到的客户端工具参数：允许补齐默认键、剥离非必填的 `null` 键、
+/// 未在原工具轮 `properties` 中声明的额外键，以及在内核声明 `bash_cd_strip` 且存在冻结工具 schema 时
+/// 放行 Bash 仅剥离单段规范 `cd <dir> && ` 前缀，但严格拒绝任何共有业务键值篡改、必填键删除（含可空必填键）及已声明非空键删除。
 /// @param actual 客户端回填的工具实参。@param expected 原工具轮交付的原始实参。
-/// @param schema 原工具轮冻结的该工具参数白名单。@return 匹配返回 `Ok(())`，否则返回脱敏受控差异枚举。
+/// @param schema 原工具轮冻结的该工具参数白名单。@param tool_name 原工具轮调用的工具名。
+/// @param bash_cd_strip 监督器是否已声明支持 Bash `cd <dir> && ` 剥离等价核对。
+/// @return 匹配返回 `Ok(())`，否则返回脱敏受控差异枚举。
 fn match_tui_client_call_args(
     actual: &Value,
     expected: &Value,
     schema: Option<&ToolArgSchema>,
+    tool_name: Option<&str>,
+    bash_cd_strip: bool,
 ) -> Result<(), &'static str> {
     let (Some(actual_map), Some(expected_map)) = (actual.as_object(), expected.as_object()) else {
         return if json_matches(actual, expected, true) {
@@ -1150,7 +1266,19 @@ fn match_tui_client_call_args(
         }
         match actual_map.get(key) {
             Some(act_val) => {
-                if is_transport_field(key, act_val) || !json_matches(act_val, orig_val, true) {
+                if is_transport_field(key, act_val)
+                    || (!json_matches(act_val, orig_val, true)
+                        && !(bash_cd_strip
+                            && schema.is_some()
+                            && tool_name == Some("Bash")
+                            && key == "command"
+                            && act_val
+                                .as_str()
+                                .zip(orig_val.as_str())
+                                .is_some_and(|(act_cmd, orig_cmd)| {
+                                    bash_cd_prefix_stripped(act_cmd, orig_cmd)
+                                })))
+                {
                     return Err("value_changed");
                 }
             }
@@ -1343,10 +1471,15 @@ pub(super) fn inspect_tool_turn_match(
                 } else if id.as_str().is_some_and(|text| !text.is_empty())
                     && let Some(schemas) = turn.call_arg_schemas.as_ref()
                 {
-                    let schema = expected["name"]
-                        .as_str()
-                        .and_then(|name| schemas.get(name));
-                    match_tui_client_call_args(args, original, schema)
+                    let tool_name = expected["name"].as_str();
+                    let schema = tool_name.and_then(|name| schemas.get(name));
+                    match_tui_client_call_args(
+                        args,
+                        original,
+                        schema,
+                        tool_name,
+                        turn.bash_cd_strip,
+                    )
                 } else if json_matches(args, original, true) {
                     Ok(())
                 } else {

@@ -985,6 +985,7 @@ async fn tui_hot_claim_restores_the_native_args_for_client_filled_defaults() {
                 tui_text_followup_system: None,
                 client_args,
                 call_arg_schemas: None,
+                bash_cd_strip: false,
                 system_prompt_policy: AgySystemPromptPolicy::default(),
                 receipt_body: None,
                 retained: false,
@@ -1684,6 +1685,7 @@ async fn missing_supervisor_turn_recovers_through_the_persisted_receipt() {
             tui_text_followup_system: None,
             client_args: true,
             call_arg_schemas: None,
+            bash_cd_strip: false,
             system_prompt_policy: AgySystemPromptPolicy::default(),
             receipt_body: None,
             retained: false,
@@ -2185,6 +2187,7 @@ async fn tui_call_arg_schemas_allows_undeclared_and_optional_null_stripping_only
                     tui_text_followup_system: None,
                     client_args: true,
                     call_arg_schemas: schemas,
+                    bash_cd_strip: false,
                     system_prompt_policy: AgySystemPromptPolicy::default(),
                     receipt_body: None,
                     retained: false,
@@ -2485,4 +2488,293 @@ async fn tui_call_arg_schemas_allows_undeclared_and_optional_null_stripping_only
         panic!("裁剪全部额外/可选空键后省略整个 args 的精确 ID 回填应命中热认领");
     };
     assert!(omit_claim.runtime_contents.is_none());
+}
+
+/// 核对 V2 监督器声明 `native_tui_tool_bash_cd_strip=true` 时，网关对精确 ID 的 Bash 工具放行
+/// 单段合法 `cd <dir> && ` 前缀剥离并命中热认领，同时对旧内核缺省能力位、无 ID 批次、非 Bash 工具、
+/// 含 shell 元字符/选项前缀的目录及命令主体改写严格拒绝并输出脱敏 `call_args_diff="value_changed"`。
+/// @return 无。
+#[tokio::test]
+async fn tui_bash_cd_prefix_strip_hot_claim_and_guards() {
+    let native_event = json!({
+        "native_tui_tool_client_args": true,
+        "native_tui_tool_bash_cd_strip": true,
+        "native_tui_tool_arg_schemas": {
+            "Bash": {
+                "properties": ["command", "description", "timeout"],
+                "required": ["command"]
+            },
+            "CustomTool": {
+                "properties": ["command"],
+                "required": ["command"]
+            }
+        }
+    });
+    let frozen_schemas = parse_tui_call_arg_schemas(&native_event).expect("合法 schema 应解析成功");
+
+    let (service, token, base_turn, _) = side_query_tool_turn_fixture().await;
+    let model = base_turn.model.requested.clone();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let session = "bash-cd-strip";
+
+    let seed_bash_turn = |tag: &str, call: Value, bash_cd_strip: bool| {
+        let service = service.clone();
+        let token = token.clone();
+        let account = base_turn.account.clone();
+        let transport = base_turn.transport.clone();
+        let model = model.clone();
+        let schemas = frozen_schemas.clone();
+        let tag = tag.to_owned();
+        async move {
+            let prefix = json!([{"role": "user", "parts": [{"text": format!("bash 任务 {tag}")}]}]);
+            let calls = vec![call];
+            let key = BatchKey::new(token.id, &model, prefix.as_array().unwrap(), &calls);
+            let source = format!("source-{tag}");
+            let waiting = Receipt::new(
+                &key,
+                account.id,
+                tool_scope(true, Some(session)),
+                Some(&source),
+                vec![None],
+            );
+            assert!(service.receipts.insert(&key, &waiting).await.unwrap());
+            service.registry().turns.insert(
+                source,
+                ToolTurn {
+                    token_id: token.id,
+                    derived_session_id: None,
+                    account,
+                    model: RoutedModel {
+                        requested: model.clone(),
+                        resolved: model,
+                    },
+                    contents: prefix.clone(),
+                    runtime_contents: None,
+                    calls,
+                    call_signatures: vec![None],
+                    strict_signatures: true,
+                    deadline,
+                    admission: None,
+                    transport,
+                    previous_request_id: format!("attempt-{tag}"),
+                    tui_revision: Some("fixture-revision".into()),
+                    tui_snapshot: None,
+                    tui_credential_relay: false,
+                    tui_text_followup_system: None,
+                    client_args: true,
+                    call_arg_schemas: Some(schemas),
+                    bash_cd_strip,
+                    system_prompt_policy: AgySystemPromptPolicy::default(),
+                    receipt_body: None,
+                    retained: false,
+                    claimed: false,
+                    cutover: None,
+                    search: None,
+                    configured_mode: AgyToolContinuationMode::Claim,
+                    mode: AgyToolContinuationMode::Claim,
+                    native_model: AgyModelId::Number(36),
+                    history_closed: None,
+                    pending_tool_bytes: 0,
+                    physical_closed: false,
+                    parked_batch: None,
+                    session_scope: Some(session.into()),
+                    base_session_scope: None,
+                    _history_bytes: None,
+                    unbudgeted_history: false,
+                },
+            );
+            prefix
+        }
+    };
+
+    let make_body = |prefix: &Value, call: Value, resp_id: Option<&str>, name: &str| {
+        let mut resp = json!({"name": name, "response": {"result": "ok"}});
+        if let Some(id) = resp_id {
+            resp["id"] = json!(id);
+        }
+        json!({
+            "contents": [
+                prefix[0],
+                {"role": "model", "parts": [{"functionCall": call}]},
+                {"role": "user", "parts": [{"functionResponse": resp}]}
+            ]
+        })
+    };
+
+    // 1. 正向放行：未加引号路径（对应线上 -43B / -53B）、单引号含空格路径与双引号 UTF-8 路径剥离均命中热认领。
+    for (tag, orig_cmd, stripped_cmd) in [
+        (
+            "unquoted-43b",
+            "cd /home/mudssky/projects/dev-workspace && rg -n foo src/",
+            "rg -n foo src/",
+        ),
+        (
+            "unquoted-worktree",
+            "cd /home/mudssky/.worktrees/melo-lyrics-custom-fonts && git status",
+            "git status",
+        ),
+        (
+            "single-quoted",
+            "cd '/home/my user/work dir'  &&  npm test",
+            "npm test",
+        ),
+        (
+            "double-quoted-utf8",
+            "cd \"/home/user/项目目录\" && pwd",
+            "pwd",
+        ),
+        (
+            "dot-current-dir",
+            "cd . && cargo check",
+            "cargo check",
+        ),
+        (
+            "dot-slash-current-dir",
+            "cd ./ && ls -la",
+            "ls -la",
+        ),
+        (
+            "windows-drive-path",
+            "cd C:/work/repo && git status",
+            "git status",
+        ),
+        (
+            "windows-single-quoted",
+            "cd 'C:\\work\\my repo' && git status",
+            "git status",
+        ),
+    ] {
+        let cid = format!("call_{tag}");
+        let prefix = seed_bash_turn(
+            tag,
+            json!({"id": cid, "name": "Bash", "args": {"command": orig_cmd, "description": "run"}}),
+            true,
+        )
+        .await;
+        let body = make_body(
+            &prefix,
+            json!({"id": cid, "name": "Bash", "args": {"command": stripped_cmd, "description": "run"}}),
+            Some(&cid),
+            "Bash",
+        );
+        let Some(Continuation::Generate(_, _, claim)) = service
+            .continuation(
+                &token,
+                &model,
+                &body,
+                &[],
+                Some(session),
+                ResponseProtocol::Messages,
+                false,
+                &format!("req-{tag}"),
+                deadline,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("合法 Bash cd 前缀剥离应命中热认领: {tag}");
+        };
+        assert!(claim.runtime_contents.is_none());
+    }
+
+    // 2. 滚动升级兼容与白名单缺失守卫：旧内核未声明 bash_cd_strip，或冻结白名单缺失 Bash 条目时，均须维持严格拒绝。
+    let prefix_old = seed_bash_turn(
+        "old-kernel",
+        json!({"id": "call_old", "name": "Bash", "args": {"command": "cd /work && echo hi"}}),
+        false,
+    )
+    .await;
+    let body_old = make_body(
+        &prefix_old,
+        json!({"id": "call_old", "name": "Bash", "args": {"command": "echo hi"}}),
+        Some("call_old"),
+        "Bash",
+    );
+    let batch_old = ToolBatch::read(&body_old).unwrap().unwrap();
+    let old_err = {
+        let registry = service.registry();
+        let turn_old = registry.turns.get("source-old-kernel").unwrap();
+        inspect_tool_turn_match(turn_old, &model, &batch_old, ResponseProtocol::Messages)
+            .expect_err("旧内核缺省能力位不得放行 Bash cd 前缀剥离")
+    };
+    assert_eq!(old_err.mismatch_kind.as_deref(), Some("call_args"));
+    assert_eq!(old_err.call_args_diff.as_deref(), Some("value_changed"));
+
+    let prefix_empty_schema = seed_bash_turn(
+        "missing-bash-schema",
+        json!({"id": "call_missing_schema", "name": "Bash", "args": {"command": "cd /work && echo hi"}}),
+        true,
+    )
+    .await;
+    service
+        .registry()
+        .turns
+        .get_mut("source-missing-bash-schema")
+        .unwrap()
+        .call_arg_schemas = Some(HashMap::new());
+    let body_empty_schema = make_body(
+        &prefix_empty_schema,
+        json!({"id": "call_missing_schema", "name": "Bash", "args": {"command": "echo hi"}}),
+        Some("call_missing_schema"),
+        "Bash",
+    );
+    let batch_empty_schema = ToolBatch::read(&body_empty_schema).unwrap().unwrap();
+    let missing_schema_err = {
+        let registry = service.registry();
+        let turn_missing = registry.turns.get("source-missing-bash-schema").unwrap();
+        inspect_tool_turn_match(
+            turn_missing,
+            &model,
+            &batch_empty_schema,
+            ResponseProtocol::Messages,
+        )
+        .expect_err("冻结白名单缺失 Bash 条目时必须退回严格比较，与监督器保持一致")
+    };
+    assert_eq!(missing_schema_err.mismatch_kind.as_deref(), Some("call_args"));
+    assert_eq!(missing_schema_err.call_args_diff.as_deref(), Some("value_changed"));
+
+    // 3. 安全反例：非 Bash 工具、命令主体被篡改、多段串联剥离、相对子目录/父目录/`..`穿越/`~`展开、
+    //    目录含元字符/控制字符/选项前缀、空命令与无 ID 批次均严格拒绝。
+    for (tag, tool_name, orig_cmd, act_cmd, with_id) in [
+        ("non-bash", "CustomTool", "cd /work && echo hi", "echo hi", true),
+        ("body-changed", "Bash", "cd /work && echo a", "echo b", true),
+        ("double-cd", "Bash", "cd /a && cd /b && echo hi", "echo hi", true),
+        ("rel-subdir", "Bash", "cd packages/api && npm test", "npm test", true),
+        ("rel-dot-subdir", "Bash", "cd ./packages/api && npm test", "npm test", true),
+        ("rel-parent", "Bash", "cd .. && npm test", "npm test", true),
+        ("abs-traversal", "Bash", "cd /repo/../other && npm test", "npm test", true),
+        ("win-traversal", "Bash", "cd 'C:\\repo\\..\\other' && npm test", "npm test", true),
+        ("tilde-expand", "Bash", "cd ~/project && npm test", "npm test", true),
+        ("ctrl-in-quote", "Bash", "cd '/work\tdir' && echo hi", "echo hi", true),
+        ("semi-inject", "Bash", "cd /tmp;evil && echo hi", "echo hi", true),
+        ("subshell-inject", "Bash", "cd $(id) && echo hi", "echo hi", true),
+        ("dq-expand", "Bash", "cd \"$HOME/work\" && echo hi", "echo hi", true),
+        ("dash-opt", "Bash", "cd - && echo hi", "echo hi", true),
+        ("unc-prefix", "Bash", "cd //server/share && echo hi", "echo hi", true),
+        ("empty-rest", "Bash", "cd /work && echo hi", "", true),
+        ("no-id", "Bash", "cd /work && echo hi", "echo hi", false),
+    ] {
+        let cid = format!("call_{tag}");
+        let prefix = seed_bash_turn(
+            tag,
+            json!({"id": cid, "name": tool_name, "args": {"command": orig_cmd}}),
+            true,
+        )
+        .await;
+        let mut call_val = json!({"name": tool_name, "args": {"command": act_cmd}});
+        if with_id {
+            call_val["id"] = json!(cid);
+        }
+        let body = make_body(&prefix, call_val, with_id.then_some(cid.as_str()), tool_name);
+        let batch = ToolBatch::read(&body).unwrap().unwrap();
+        let err = {
+            let registry = service.registry();
+            let turn = registry.turns.get(&format!("source-{tag}")).unwrap();
+            inspect_tool_turn_match(turn, &model, &batch, ResponseProtocol::Messages)
+                .expect_err(&format!("安全反例必须拒绝: {tag}"))
+        };
+        assert_eq!(err.mismatch_kind.as_deref(), Some("call_args"), "case={tag}");
+        assert_eq!(err.call_args_diff.as_deref(), Some("value_changed"), "case={tag}");
+    }
 }

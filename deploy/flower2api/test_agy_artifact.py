@@ -8585,6 +8585,348 @@ with tempfile.TemporaryDirectory() as folder:
         subprocess.run([sys.executable, '-I', '-c', program, str(candidate), str(artifact.REPO / 'services/orchestrator')],
                        check=True, timeout=60)
 
+    def test_tui_supervisor_bash_cd_prefix_strip_hot_and_parked_and_followup(self) -> None:
+        """在真实 TuiSupervisor 状态机内验证 Bash 单段合法 `cd <dir> && ` 剥离：
+        工具等待事件声明 native_tui_tool_bash_cd_strip=True；客户端回传剥离前缀的 Bash.command 在热续轮与
+        停放冷恢复双路径均通过校验，且 visible_history 保留客户端表示使后续轮次零 agy_tui_history_mismatch；
+        同时严格拦截非 Bash 工具、元字符注入、命令主体篡改与无 ID 批次。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive, system_prompt
+from agy_runtime import tui_supervisor as supervisor
+
+system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
+
+bash_schema = {'properties': ['command', 'description', 'timeout'], 'required': ['command']}
+# 1. 单元测试 _bash_cd_prefix_stripped 与 _client_args_match 正反矩阵
+assert supervisor._client_args_match(
+    {'command': 'rg -n foo src/', 'description': 'search'},
+    {'command': 'cd /home/mudssky/projects/dev-workspace && rg -n foo src/', 'description': 'search'},
+    bash_schema, tool_name='Bash',
+)
+assert supervisor._client_args_match(
+    {'command': 'npm test'},
+    {'command': "cd '/home/my user/work dir'  &&  npm test"},
+    bash_schema, tool_name='Bash',
+)
+assert supervisor._client_args_match(
+    {'command': 'pwd'},
+    {'command': 'cd "/home/user/项目目录" && pwd'},
+    bash_schema, tool_name='Bash',
+)
+assert supervisor._client_args_match(
+    {'command': 'cargo check'},
+    {'command': 'cd . && cargo check'},
+    bash_schema, tool_name='Bash',
+)
+assert supervisor._client_args_match(
+    {'command': 'ls -la'},
+    {'command': 'cd ./ && ls -la'},
+    bash_schema, tool_name='Bash',
+)
+assert supervisor._client_args_match(
+    {'command': 'git status'},
+    {'command': 'cd C:/work/repo && git status'},
+    bash_schema, tool_name='Bash',
+)
+assert supervisor._client_args_match(
+    {'command': 'git status'},
+    {'command': "cd 'C:\\work\\my repo' && git status"},
+    bash_schema, tool_name='Bash',
+)
+# 缺失 Bash 白名单条目时退回严格比较，与网关 schema.is_some() 保持一致。
+assert not supervisor._client_args_match(
+    {'command': 'echo hi'},
+    {'command': 'cd /work && echo hi'},
+    None, tool_name='Bash',
+)
+for bad_tool, bad_act, bad_exp in [
+    ('CustomTool', 'echo hi', 'cd /work && echo hi'),
+    (None, 'echo hi', 'cd /work && echo hi'),
+    ('Bash', 'echo b', 'cd /work && echo a'),
+    ('Bash', 'echo hi', 'cd /a && cd /b && echo hi'),
+    ('Bash', 'npm test', 'cd packages/api && npm test'),
+    ('Bash', 'npm test', 'cd ./packages/api && npm test'),
+    ('Bash', 'npm test', 'cd .. && npm test'),
+    ('Bash', 'npm test', 'cd /repo/../other && npm test'),
+    ('Bash', 'npm test', "cd 'C:\\repo\\..\\other' && npm test"),
+    ('Bash', 'npm test', 'cd ~/project && npm test'),
+    ('Bash', 'echo hi', "cd '/work\tdir' && echo hi"),
+    ('Bash', 'echo hi', 'cd /tmp;evil && echo hi'),
+    ('Bash', 'echo hi', 'cd $(id) && echo hi'),
+    ('Bash', 'echo hi', 'cd "$HOME/work" && echo hi'),
+    ('Bash', 'echo hi', 'cd - && echo hi'),
+    ('Bash', 'echo hi', 'cd //server/share && echo hi'),
+    ('Bash', '', 'cd /work && echo hi'),
+]:
+    assert not supervisor._client_args_match(
+        {'command': bad_act}, {'command': bad_exp}, bash_schema, tool_name=bad_tool,
+    ), f'expected reject for {(bad_tool, bad_act, bad_exp)}'
+
+# 2. 真实 TuiSupervisor 状态机端到端验证：能力位下发 + 负测拦截 + 热续轮 + 下一轮同进程前缀续聊 + 停放冷恢复
+bash_tools_raw = [{'functionDeclarations': [{
+    'name': 'Bash',
+    'description': '运行命令',
+    'parametersJsonSchema': {
+        'type': 'object',
+        'properties': {'command': {'type': 'string'}, 'description': {'type': 'string'}},
+        'required': ['command'],
+        'additionalProperties': False,
+    },
+}]}]
+
+created_actors = []
+events = []
+tool_waiting = Event()
+
+def capture(event):
+    events.append(event)
+    if event.get('event', {}).get('native_tool_pending'):
+        tool_waiting.set()
+
+class FakeConversation:
+    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, extra_tools=None,
+                 native_history=None, system='', compact='', relay=None, history=None):
+        self.folder = folder
+        self.home = folder / 'home'
+        self.tools = list(tools or [])
+        self.caller = SimpleNamespace(batch=None) if self.tools else None
+        self.after_planner = None
+        self.can_add_tools = False
+        self.page_reader = None
+        self.inherit_mcp = bool(self.tools)
+        self.compact = compact
+        self.native_history = native_history
+        self.resume = previous['session'] if previous else str(uuid4())
+        self.step = previous['step'] if previous else -1
+        self.worker_id = str(uuid4())
+        self.closed = False
+        self.last_text = ''
+        created_actors.append(self)
+
+    def alive(self):
+        return not self.closed
+
+    def close(self):
+        self.closed = True
+
+    def ask(self, prompt, until, cancelled, *, before_write=None, **options):
+        if before_write:
+            before_write()
+        self.step += 2
+        db_path = self.home / '.gemini/antigravity-cli/conversations' / f'{self.resume}.db'
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not db_path.exists():
+            db_path.write_bytes(b'sqlite-fixture')
+        if prompt.startswith('trigger-bash-hot'):
+            return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                    'user_step': self.step - 1, 'text': '', 'usage': {},
+                    'calls': [{
+                        'id': 'call_bash_hot',
+                        'name': 'Bash',
+                        'args': {
+                            'command': 'cd /home/mudssky/projects/dev-workspace && rg -n foo src/',
+                            'description': 'search',
+                        },
+                    }]}
+        if prompt.startswith('trigger-bash-park'):
+            return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                    'user_step': self.step - 1, 'text': '', 'usage': {},
+                    'calls': [{
+                        'id': 'call_bash_park',
+                        'name': 'Bash',
+                        'args': {
+                            'command': 'cd /home/mudssky/.worktrees/melo-lyrics-custom-fonts && git status',
+                            'description': 'status',
+                        },
+                    }]}
+        self.last_text = 'ok:' + prompt[:24]
+        return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                'user_step': self.step - 1, 'text': self.last_text, 'usage': {}}
+
+    def resume_tools(self, results, until, cancelled, *, on_delivered=None, **options):
+        if on_delivered:
+            on_delivered()
+        self.step += 2
+        return {'session': self.resume, 'worker_id': self.worker_id, 'step': self.step,
+                'user_step': self.step - 1, 'text': 'bash-done', 'usage': {}}
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    binding = {'account_id': 19, 'environment_id': '4' * 32, 'environment_generation': 1}
+    now = time.time_ns() // 1_000_000
+    config = {**binding, 'source_sha256': interactive.SOURCE_SHA, 'memory_mib': 0, 'proxy_url': '',
+              'work_root': str(root / 'work'), 'session_root': str(root / 'sessions'),
+              'binary_path': str(root / 'synthetic-image'), 'max_workers': 2}
+    with (patch.object(supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}),
+          patch.object(supervisor, 'ImagePool'), patch.object(supervisor, 'Output') as output,
+          patch.object(interactive, 'Conversation', FakeConversation)):
+        output.return_value.emit.side_effect = capture
+        owner = supervisor.TuiSupervisor(config)
+        owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+
+        def submit(contents, session, *, tools_raw=bash_tools_raw, **fields):
+            req = str(uuid4())
+            body = {'contents': contents, **({'tools': tools_raw} if tools_raw is not None else {})}
+            owner.submit({'type': 'submit', 'schema_version': 1, **binding, 'request_id': req,
+                'client_session': session, 'messages_history': True, 'api_token_id': 5,
+                'credential_snapshot': {'account_id': 19, 'credential_generation': 1, 'access_token': 'tok',
+                    'expires_at': now + 60000, 'email': 'u@example.invalid'},
+                'model': 'gemini-4-neon-high', 'native_model': 'MODEL_PLACEHOLDER_M325',
+                'deadline_unix_ms': now + 15000, 'body': body,
+                'system_prompt_policy': system_prompt.default_policy(), **fields})
+            return req
+
+        def wait_done(req):
+            deadline_at = time.monotonic() + 5
+            while time.monotonic() < deadline_at:
+                matched = [e for e in events if e.get('request_id') == req]
+                if any(e.get('type') in ('job_finalized', 'rejected') for e in matched):
+                    return matched
+                time.sleep(0.01)
+            raise AssertionError(f'request {req} did not finalize')
+
+        def finish_tools(prev_req, contents):
+            fid = str(uuid4())
+            done = Event()
+            owner.finish_tools({'request_id': fid, 'previous_request_id': prev_req, 'api_token_id': 5,
+                                'body': {'contents': contents, 'tools': bash_tools_raw}}, done)
+            assert done.wait(5)
+            return [e for e in events if e.get('request_id') == fid][-1]
+
+        try:
+            # A) 热续轮：验证 native_tui_tool_bash_cd_strip=True、负测拦截、合法 cd 前缀剥离放行及下一轮同进程复用
+            sess_hot = 'a' * 64
+            h0 = [{'role': 'user', 'parts': [{'text': 'trigger-bash-hot'}]}]
+            tool_waiting.clear()
+            r1 = submit(h0, sess_hot)
+            assert tool_waiting.wait(5)
+            wait_evt = [e['event'] for e in events if e.get('request_id') == r1 and e.get('event', {}).get('native_tool_pending')][-1]
+            assert wait_evt.get('native_tui_tool_bash_cd_strip') is True
+
+            # 篡改命令主体 -> 必须拒绝 gemini_pending_call_mismatch
+            bad_cmd = [*h0,
+                       {'role': 'model', 'parts': [{'functionCall': {'id': 'call_bash_hot', 'name': 'Bash', 'args': {
+                           'command': 'rg -n bar src/', 'description': 'search',
+                       }}}]},
+                       {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_bash_hot', 'name': 'Bash', 'response': {'result': 'ok'}}}]}]
+            assert finish_tools(r1, bad_cmd)['code'] == 'gemini_pending_call_mismatch'
+
+            # 无 ID 批次剥离 cd 前缀 -> 必须拒绝
+            noid_cmd = [*h0,
+                        {'role': 'model', 'parts': [{'functionCall': {'name': 'Bash', 'args': {
+                            'command': 'rg -n foo src/', 'description': 'search',
+                        }}}]},
+                        {'role': 'user', 'parts': [{'functionResponse': {'name': 'Bash', 'response': {'result': 'ok'}}}]}]
+            assert finish_tools(r1, noid_cmd)['code'] == 'gemini_pending_call_mismatch'
+
+            # 合法剥离单段 cd <cwd> && 前缀 -> 放行热续，且下一轮携带精简历史仍命中同一热进程
+            h1_stripped = [*h0,
+                           {'role': 'model', 'parts': [{'functionCall': {'id': 'call_bash_hot', 'name': 'Bash', 'args': {
+                               'command': 'rg -n foo src/', 'description': 'search',
+                           }}}]},
+                           {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_bash_hot', 'name': 'Bash', 'response': {'result': 'hit'}}}]}]
+            assert finish_tools(r1, h1_stripped)['type'] == 'tools_finished'
+            r1_follow = submit(h1_stripped, sess_hot, tools_raw=None,
+                               previous_tool_attempt=r1, previous_tool_revision=owner.revision)
+            assert wait_done(r1_follow)[-1]['status'] == 'completed'
+            assert len(created_actors) == 1
+
+            h2 = [*h1_stripped, {'role': 'model', 'parts': [{'text': 'bash-done'}]},
+                  {'role': 'user', 'parts': [{'text': 'continue-after-bash'}]}]
+            r2 = submit(h2, sess_hot)
+            assert wait_done(r2)[-1]['status'] == 'completed'
+            assert len(created_actors) == 1, f'预期第 2 轮复用同一热进程，实际启动了 {len(created_actors)} 个'
+
+            # B) 停放检查点原生冷恢复：注入真实 restart 坐标并验证 checkpoint_resume='parked_tool'、
+            #    原会话身份延续、负测拦截及恢复后下一轮继续复用同进程
+            sess_park = 'b' * 64
+            p0 = [{'role': 'user', 'parts': [{'text': 'trigger-bash-park'}]}]
+            tool_waiting.clear()
+            rp1 = submit(p0, sess_park)
+            assert tool_waiting.wait(5)
+            park_actor = created_actors[-1]
+            orig_park_session = park_actor.resume
+            park_actor.after_planner = park_actor.step
+            park_actor.caller.batch = {
+                'session': park_actor.resume,
+                'step': park_actor.step,
+                'results': None,
+                'planner_sha256': '2' * 64,
+                'calls': [{
+                    'id': 'call_bash_park',
+                    'name': 'Bash',
+                    'args': {
+                        'command': 'cd /home/mudssky/.worktrees/melo-lyrics-custom-fonts && git status',
+                        'description': 'status',
+                    },
+                }],
+            }
+            pfid = str(uuid4()); pdone = Event()
+            owner.finish_tools({'request_id': pfid, 'previous_request_id': rp1, 'api_token_id': 5, 'body': {'tuiPark': True}}, pdone)
+            assert pdone.wait(5) and wait_done(rp1)[-1]['status'] == 'completed'
+            park_scope = supervisor.hashlib.sha256(
+                supervisor.json.dumps([19, '4' * 32, 1, 5, sess_park]).encode()
+            ).hexdigest()
+            parked_cp = supervisor.read_private(owner.sessions / park_scope / 'session.json')
+            assert 'parked_tool' in parked_cp and 'restart' in parked_cp, parked_cp
+
+            # 停放恢复负测：篡改命令主体必须拒绝且不得消费停放检查点
+            p1_bad = [*p0,
+                      {'role': 'model', 'parts': [{'functionCall': {'id': 'call_bash_park', 'name': 'Bash', 'args': {
+                          'command': 'git diff', 'description': 'status',
+                      }}}]},
+                      {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_bash_park', 'name': 'Bash', 'response': {'result': 'clean'}}}]}]
+            try:
+                submit(p1_bad, sess_park)
+                raise AssertionError('停放恢复篡改命令主体必须拒绝')
+            except supervisor.InputError as err:
+                assert str(err) == 'gemini_pending_call_mismatch', str(err)
+
+            p1_stripped = [*p0,
+                           {'role': 'model', 'parts': [{'functionCall': {'id': 'call_bash_park', 'name': 'Bash', 'args': {
+                               'command': 'git status', 'description': 'status',
+                           }}}]},
+                           {'role': 'user', 'parts': [{'functionResponse': {'id': 'call_bash_park', 'name': 'Bash', 'response': {'result': 'clean'}}}]}]
+            def fake_resume_copy(source, destination, session_id, step, tail, planner_sha, **kw):
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(b'resumed-db')
+                return step + len(tail)
+            with patch.object(supervisor.tui_native_history, 'resume_copy', side_effect=fake_resume_copy):
+                rp_resume = submit(p1_stripped, sess_park)
+                rp_resume_evts = wait_done(rp_resume)
+            assert rp_resume_evts[-1]['status'] == 'completed', rp_resume_evts
+            assert rp_resume_evts[-1].get('tui_diagnostic', {}).get('checkpoint_resume') == 'parked_tool', rp_resume_evts[-1]
+            resumed_actor = created_actors[-1]
+            assert resumed_actor.native_history is None
+            assert resumed_actor.resume == orig_park_session
+            assert supervisor.read_private(owner.sessions / park_scope / 'session.json')['phase'] == 'ready'
+
+            # 停放原生恢复后的下一轮携带剥离后的精简历史，仍命中同一恢复进程（不重导）
+            actors_before_follow = len(created_actors)
+            p2_follow = [*p1_stripped,
+                         {'role': 'model', 'parts': [{'text': resumed_actor.last_text}]},
+                         {'role': 'user', 'parts': [{'text': 'after-parked-bash'}]}]
+            rp_follow = submit(p2_follow, sess_park)
+            assert wait_done(rp_follow)[-1]['status'] == 'completed'
+            assert len(created_actors) == actors_before_follow, '预期停放恢复后下一轮复用同一热进程'
+        finally:
+            owner.close()
+"""
+        subprocess.run([sys.executable, '-I', '-c', program, str(candidate), str(artifact.REPO / 'services/orchestrator')],
+                       check=True, timeout=60)
+
     def test_tui_supervisor_no_tools_history_isolation_and_bidirectional_guards(self) -> None:
         """在真实 TuiSupervisor 状态机内验证 Bug #2：inherit_mcp=True 主会话下未识别的无工具带历史侧路切至隔离无工具工作区、
         主带工具下一轮零 agy_tui_history_mismatch 热命中、无工具子流续轮热命中、同分叉点多笔异文无工具侧路互不碰撞，

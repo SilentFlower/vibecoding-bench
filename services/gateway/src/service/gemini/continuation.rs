@@ -81,6 +81,8 @@ pub(super) struct ToolTurn {
     pub(super) client_args: bool,
     /// 原生 V2 内核随工具等待事件冻结下发的被调工具参数白名单；旧内核缺省为 `None` 以保持既有严格核对。
     pub(super) call_arg_schemas: Option<HashMap<String, ToolArgSchema>>,
+    /// 原生 V2 内核声明支持 Bash `cd <dir> && ` 单前缀剥离等价核对；旧内核缺省为 `false` 保障零停机滚动升级。
+    pub(super) bash_cd_strip: bool,
     pub(super) system_prompt_policy: AgySystemPromptPolicy,
     pub(super) receipt_body: Option<Value>,
     pub(super) retained: bool,

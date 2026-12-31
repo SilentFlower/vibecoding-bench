@@ -437,10 +437,97 @@ def _extract_call_arg_schemas(tool_definitions, calls):
     return schemas
 
 
-def _client_args_match(actual, expected, schema):
-    """按原工具轮冻结的参数白名单核对精确 ID 回填参数：允许补齐默认键、剥离非必填的 null 键及
-    未在 properties 中声明的额外键，但严格拒绝共有键值改写、必填键删除（含可空必填键）与已声明非空键删除。
+_BASH_CD_FORBIDDEN_UNQUOTED = frozenset(';|&<>$`()\'\"\\*?[]{}\x00')
+
+
+def _is_valid_bash_cd_dir(directory):
+    """核对被剥离的 Bash `cd` 目标仅限当前目录标识（`.` / `./`）或不含 `..` 穿越段的规范绝对路径
+    （POSIX `/...` 或 Windows 盘符 `X:/...` / `X:\\...`），严格拒绝相对子目录、父目录、`~` 展开与控制字符。
+    @param directory 从 `cd <dir> && ` 提取出的目录字符串。@return 是否允许作为等价剥离目标。
+    """
+    if (not directory or directory.startswith('//')
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in directory)):
+        return False
+    if directory in ('.', './'):
+        return True
+    is_windows_drive = (
+        len(directory) >= 3
+        and (('A' <= directory[0] <= 'Z') or ('a' <= directory[0] <= 'z'))
+        and directory[1] == ':'
+        and directory[2] in ('/', '\\')
+    )
+    if not directory.startswith('/') and not is_windows_drive:
+        return False
+    return '..' not in directory.replace('\\', '/').split('/')
+
+
+def _bash_cd_prefix_stripped(actual_cmd, expected_cmd):
+    """核对客户端是否仅从 Bash 命令头部剥离了单段无注入风险的 `cd <dir> && ` 前缀。
+    Claude Code 在当前工作目录执行 Bash 工具时会自动把前导 `cd <cwd> && ` 从落盘历史中剥除；
+    此处要求 `<dir>` 仅为 `.` / `./` 或无 `..` 穿越段的规范绝对路径且不含 shell 元字符与控制字符，
+    剩余命令逐字节完全一致。
+    @param actual_cmd 客户端回传的 command 字符串。@param expected_cmd 原工具轮下发的 command 字符串。
+    @return 仅剥离单段合法 `cd <dir> && ` 前缀时返回 True，否则 False。
+    """
+    if not isinstance(actual_cmd, str) or not isinstance(expected_cmd, str) or not actual_cmd:
+        return False
+    if not expected_cmd.startswith('cd'):
+        return False
+    idx = 2
+    length = len(expected_cmd)
+    # `cd` 后必须紧跟至少一个水平空白，禁止换行拆分命令。
+    ws_start = idx
+    while idx < length and expected_cmd[idx] in (' ', '\t'):
+        idx += 1
+    if idx == ws_start or idx >= length:
+        return False
+    quote = expected_cmd[idx]
+    if quote == "'":
+        end_quote = expected_cmd.find("'", idx + 1)
+        if end_quote < 0:
+            return False
+        directory = expected_cmd[idx + 1:end_quote]
+        if not _is_valid_bash_cd_dir(directory):
+            return False
+        idx = end_quote + 1
+    elif quote == '"':
+        end_quote = expected_cmd.find('"', idx + 1)
+        if end_quote < 0:
+            return False
+        directory = expected_cmd[idx + 1:end_quote]
+        if (any(ch in directory for ch in ('$', '`', '\\'))
+                or not _is_valid_bash_cd_dir(directory)):
+            return False
+        idx = end_quote + 1
+    else:
+        dir_start = idx
+        while idx < length and expected_cmd[idx] not in (' ', '\t', '\n', '\r'):
+            idx += 1
+        directory = expected_cmd[dir_start:idx]
+        if (any(ch in _BASH_CD_FORBIDDEN_UNQUOTED for ch in directory)
+                or not _is_valid_bash_cd_dir(directory)):
+            return False
+    # 目录与 `&&` 之间及 `&&` 之后必须有水平空白，且剩余子串与客户端回传逐字节相等。
+    sep_start = idx
+    while idx < length and expected_cmd[idx] in (' ', '\t'):
+        idx += 1
+    if idx == sep_start or not expected_cmd.startswith('&&', idx):
+        return False
+    idx += 2
+    after_start = idx
+    while idx < length and expected_cmd[idx] in (' ', '\t'):
+        idx += 1
+    if idx == after_start or idx >= length:
+        return False
+    return expected_cmd[idx:] == actual_cmd
+
+
+def _client_args_match(actual, expected, schema, *, tool_name=None):
+    """按原工具轮冻结的参数白名单核对精确 ID 回填参数：允许补齐默认键、剥离非必填的 null 键、
+    未在 properties 中声明的额外键，以及 Bash 工具仅剥离单段合法 `cd <dir> && ` 前缀，
+    但严格拒绝共有键值改写、必填键删除（含可空必填键）与已声明非空键删除。
     @param actual 客户端回填参数。@param expected 原工具轮参数。@param schema 该工具的参数白名单或空。
+    @param tool_name 原工具轮调用的工具名（仅精确匹配原始 ID 时传入）。
     @return 核对是否通过。
     """
     if not isinstance(schema, dict):
@@ -463,6 +550,9 @@ def _client_args_match(actual, expected, schema):
     for key, orig_val in right.items():
         if key in left:
             if not tui_caller_tools._match_arguments(left[key], orig_val):
+                if (tool_name == 'Bash' and key == 'command'
+                        and _bash_cd_prefix_stripped(left[key], orig_val)):
+                    continue
                 return False
             continue
         # 必填键优先拒绝：即使原值为 None，删除必填键也属于参数篡改。
@@ -512,7 +602,10 @@ def _native_model_turn(model, calls, *, call_arg_schemas=None):
                 # 无 ID 中转维持严格补齐核对。
                 if (has_inbound_id and original.get('id') == inbound_id
                         and isinstance(call_arg_schemas, dict)):
-                    matched = _client_args_match(args, original['args'], call_arg_schemas.get(original['name']))
+                    matched = _client_args_match(
+                        args, original['args'], call_arg_schemas.get(original['name']),
+                        tool_name=original['name'],
+                    )
                 elif has_args:
                     matched = tui_caller_tools._match_arguments(args, original['args'])
                 else:
@@ -4592,6 +4685,7 @@ class TuiSupervisor:
                            'native_tui_tool_text_followup': original.text_followup,
                            'native_tui_tool_client_args': True,
                            'native_tui_tool_arg_schemas': original.call_arg_schemas,
+                           'native_tui_tool_bash_cd_strip': True,
                            # 与 original.relay_enabled 保持同口径，仅向有会话作用域且启用受管刷新的工具轮声明该能力。
                            **({'native_tui_credential_relay': True} if original.relay_enabled else {}),
                            'tool_wait_expires_at_ms': expires, 'cli_model': value['model'], **observed})
